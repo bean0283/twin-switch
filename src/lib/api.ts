@@ -287,6 +287,71 @@ export function dataPathsSet(kind: string, path: string | null): Promise<{
   return invoke("data_paths_set", { kind, path });
 }
 
+/**
+ * WorkBuddy **官方**请求用量（逐条请求的积分消耗，账单级）。
+ *
+ * 与本地快照推算的区别：这是官方口径，能按天/按模型拆开。缓存 10 分钟，`force` 跳过。
+ */
+export function workbuddyOfficialUsage(accountId: string, days = 31, force = false): Promise<{
+  ok: boolean;
+  error?: string;
+  cached?: boolean;
+  fetchedAt?: number;
+  data?: {
+    days: number;
+    from: string;
+    to: string;
+    rows: number;
+    skippedRows: number;
+    truncated: boolean;
+    totals: { requests: number; credit: number };
+    byDay: {
+      date: string;
+      requests: number;
+      credit: number;
+      models: { model: string; requests: number; credit: number }[];
+    }[];
+  };
+}> {
+  return invoke("workbuddy_official_usage", { accountId, days, force });
+}
+
+/**
+ * Trae **官方**逐条用量（`query_user_usage_group_by_session`，v1）。
+ *
+ * 只有带 `oauth.json` 的账号才有逐条明细（纯切换载体没有网页凭证）。
+ */
+export function traeOfficialUsage(
+  clientKey: string,
+  accountId: string,
+  days = 7,
+  force = false,
+): Promise<{
+  ok: boolean;
+  error?: string;
+  cached?: boolean;
+  fetchedAt?: number;
+  data?: {
+    days: number;
+    from: string;
+    to: string;
+    rows: number;
+    skippedRows: number;
+    truncated: boolean;
+    totals: { requests: number; credit: number; inputTokens: number; outputTokens: number };
+    byDay: {
+      date: string;
+      requests: number;
+      credit: number;
+      inputTokens: number;
+      outputTokens: number;
+      models: { model: string; requests: number; credit: number }[];
+    }[];
+  };
+}> {
+  return invoke("trae_official_usage", { clientKey, accountId, days, force });
+}
+
 export function workbuddyDataRootGet(): Promise<{
   ok: boolean;
   current: string;
@@ -583,6 +648,8 @@ export interface SessionPackPreview {
   missingBody?: string[];
   /** 工作空间路径在本机不存在（只提示，仍按原路径写入）。 */
   workspacesMissing: string[];
+  /** 逐个工作区（仅 WorkBuddy 包）：路径 / 本机是否存在 / 会话数，用于导入时改路径。 */
+  workspaces?: { path: string; exists: boolean; sessions: number }[];
 }
 
 export interface SessionPackExportResult {
@@ -679,6 +746,7 @@ export function wbSessionPackPreview(zipPath: string): Promise<SessionPackPrevie
 export function wbSessionPackImport(
   zipPath: string,
   dstUid: string,
+  workspaceMap?: Record<string, string>,
 ): Promise<{
   ok: boolean;
   imported: string[];
@@ -686,7 +754,7 @@ export function wbSessionPackImport(
   noBody: string[];
   manifest: SessionPackManifest;
 }> {
-  return call("wb_session_pack_import", { zipPath, dstUid });
+  return call("wb_session_pack_import", { zipPath, dstUid, workspaceMap: workspaceMap ?? {} });
 }
 
 /** 导出目录绝对路径（提示 / 打开用）。 */

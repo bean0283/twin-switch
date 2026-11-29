@@ -1115,14 +1115,18 @@ pub async fn wb_session_pack_preview(zip_path: String) -> Result<Value, String> 
 }
 
 /// 导入 WorkBuddy 会话包到指定账号。
+///
+/// `workspace_map`：跨设备路径重映射（包里记录的源路径 → 本机路径）。
+/// 前端传 `{}` 或省略即按原路径导入。
 #[tauri::command]
 pub async fn wb_session_pack_import(
     app: tauri::AppHandle,
     zip_path: String,
     dst_uid: String,
+    workspace_map: Option<std::collections::HashMap<String, String>>,
 ) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        workbuddy_session_pack::import_pack(&zip_path, &dst_uid, Some(&|m| {
+        workbuddy_session_pack::import_pack(&zip_path, &dst_uid, workspace_map, Some(&|m| {
             let _ = app.emit("trae-import-progress", json!({ "line": m }));
         }))
     })
@@ -2368,6 +2372,48 @@ pub async fn data_paths_set(kind: String, path: Option<String>) -> Result<Value,
         Ok(json!({ "ok": true, "paths": wb_switch_core::modules::config::data_paths_snapshot() }))
     })
     .await?
+}
+
+/// WorkBuddy：官方请求用量（近 N 天，按天 × 模型）。
+///
+/// 这是**账单级**数据（逐条请求的积分消耗），不是我们自己的快照相减估算。
+/// 缓存 10 分钟；`force` 跳过缓存。
+#[tauri::command]
+pub async fn workbuddy_official_usage(account_id: String, days: Option<u32>, force: Option<bool>) -> Value {
+    match wb_switch_core::modules::workbuddy_usage::fetch(
+        &account_id,
+        days.unwrap_or(31),
+        force.unwrap_or(false),
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => json!({ "ok": false, "error": e }),
+    }
+}
+
+/// Trae：官方逐条用量（近 N 天，按天 × 模型）。
+///
+/// 接口：`POST /trae/api/v1/pay/query_user_usage_group_by_session`（**v1**，不是 v2）。
+/// 需要账号目录里有 `oauth.json`（只有网页凭证的账号才有逐条明细）。
+#[tauri::command]
+pub async fn trae_official_usage(
+    client_key: String,
+    account_id: String,
+    days: Option<u32>,
+    force: Option<bool>,
+) -> Value {
+    match wb_switch_core::modules::trae_usage::fetch(
+        &client_key,
+        &account_id,
+        days.unwrap_or(7),
+        force.unwrap_or(false),
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => json!({ "ok": false, "error": e }),
+    }
 }
 
 /// WorkBuddy：读取当前数据目录（含是否手动指定、缺什么）。

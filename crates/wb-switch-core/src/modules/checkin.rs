@@ -341,6 +341,28 @@ fn wb_tail(data: &Value) -> String {
     )
 }
 
+/// 从 `workbuddy_credits::query_one` 的返回里取**剩余积分**。
+///
+/// 单独抽出来是为了能单测：`ok:false`（没查到）与「真剩 0」必须是两种结果 ——
+/// 前者返回 `None`（界面写「未知」），压成 0 就是编数字。
+fn remaining_of(v: &Value) -> Option<f64> {
+    if v.get("ok").and_then(Value::as_bool) == Some(false) {
+        return None;
+    }
+    v.get("totalRemaining").and_then(Value::as_f64)
+}
+
+/// WB 签到结果里的「余额」= 当前**剩余积分**。
+///
+/// ⚠️ 别再拿签到状态接口的 `total_credits` 当余额：那是**活动累计获得**
+/// （`wb_tail()` 里就写着「活动累计 N 积分」），越签越大，跟账号管理页的
+/// 剩余积分对不上（2026-11-29 issue #27）。
+/// 这里走账号页同一个出口 `workbuddy_credits::query_one` → `totalRemaining`，
+/// 两处同源，同屏才对得上。查不到就 `None`，绝不用累计值兜底。
+async fn wb_remaining(account_id: &str) -> Option<f64> {
+    remaining_of(&crate::modules::workbuddy_credits::query_one(account_id).await)
+}
+
 async fn checkin_workbuddy(acc: &Value) -> Item {
     let id = workbuddy_vault::account_id(acc);
     let name = workbuddy_vault::display_name(acc);
@@ -393,7 +415,7 @@ async fn checkin_workbuddy(acc: &Value) -> Item {
         return it.done(status::INACTIVE, "当前没有进行中的签到活动，无需领取");
     }
     if wb_bool(&data, "today_checked_in") {
-        it.balance = wb_num(&data, "total_credits");
+        it.balance = wb_remaining(&id).await;
         let mut msg = format!(
             "今日已签到，获得 {} 积分{}",
             wb_num(&data, "today_credit").unwrap_or(0.0),
@@ -420,7 +442,7 @@ async fn checkin_workbuddy(acc: &Value) -> Item {
             .and_then(|d| wb_num(d, "credit"))
             .or_else(|| wb_num(&data, "daily_credit"));
         it.gained = gained;
-        it.balance = wb_num(&data, "total_credits");
+        it.balance = wb_remaining(&id).await;
         let extra = if wb_bool(&data, "is_streak_day") && wb_num(&data, "streak_bonus_credit").unwrap_or(0.0) > 0.0
         {
             format!("（含连签奖励 +{}）", wb_num(&data, "streak_bonus_credit").unwrap_or(0.0))
@@ -440,7 +462,7 @@ async fn checkin_workbuddy(acc: &Value) -> Item {
     }
     // 今天已签到：脚本里服务端回 HTTP 400 + code 10001，视为正常。
     if it.code == Some(10001) {
-        it.balance = wb_num(&data, "total_credits");
+        it.balance = wb_remaining(&id).await;
         return it.done(status::ALREADY, format!("今日已签到{}", wb_tail(&data)));
     }
     it.done(status::FAILED, format!("签到失败：{}", describe(&ck)))
@@ -1271,6 +1293,26 @@ mod tests {
         let v = item("trae").done(status::ALREADY, "今天签过了").to_value();
         assert!(v["gained"].is_null());
         assert_eq!(v["status"], json!("already"));
+    }
+
+    /// issue #27：WB 结果的「余额」必须是**剩余积分**（`totalRemaining`），
+    /// 不能拿活动累计 `total_credits` 冒充；查不到要留 `None`，不许变 0。
+    #[test]
+    fn wb_balance_uses_remaining_not_accumulated() {
+        // 正常：取剩余
+        assert_eq!(
+            remaining_of(&json!({ "ok": true, "totalRemaining": 123.45 })),
+            Some(123.45)
+        );
+        // 查询失败：不知道就是不知道（界面显示「未知」）
+        assert_eq!(remaining_of(&json!({ "ok": false, "error": "401" })), None);
+        // 成功但结构里没有该字段（接口换版）：同样是 None，不是 0
+        assert_eq!(remaining_of(&json!({ "ok": true })), None);
+        // 累计值绝不能兜底成余额
+        assert_eq!(
+            remaining_of(&json!({ "ok": true, "total_credits": 5200.0 })),
+            None
+        );
     }
 
     /// ⚠️ T68 的根因回归：**每个账号必须拿到自己的设备 ID**。

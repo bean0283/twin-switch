@@ -469,6 +469,126 @@ pub async fn refresh_profile(client_key: &str, id: &str, oauth: &Value) -> Optio
 }
 
 #[cfg(test)]
+mod usage_probe {
+    use super::*;
+
+    /// 找出 Trae 的「逐条用量」接口（真机探测，需本机有已登录账号）。
+    #[tokio::test]
+    #[ignore]
+    async fn probe_usage_endpoints() {
+        let key = "trae-cn";
+        let ids = crate::modules::trae_vault::list_vault_accounts(key);
+        let Some(id) = ids.first() else {
+            println!("没有 {key} 账号");
+            return;
+        };
+        let dir = account_dir(key, id);
+        let oauth: Value = std::fs::read_to_string(dir.join("oauth.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or(Value::Null);
+        let token = oauth.get("token").and_then(Value::as_str).unwrap_or("").to_string();
+        let device = oauth.get("deviceId").and_then(Value::as_str).unwrap_or("").to_string();
+        if token.is_empty() {
+            println!("账号没有 token");
+            return;
+        }
+        let mut headers = HashMap::new();
+        headers.insert("authorization".into(), format!("Cloud-IDE-JWT {token}"));
+        headers.insert("x-device-id".into(), device);
+        headers.insert("x-device-type".into(), "windows".into());
+        headers.insert("x-user-region".into(), "CN".into());
+        headers.insert("x-market-client-id".into(), "VSCode 1.107.1".into());
+        headers.insert("x-app-version".into(), "0.1.63".into());
+        headers.insert("app-version".into(), "0.1.63".into());
+        headers.insert("package-type".into(), "stable_cn".into());
+        headers.insert("accept-language".into(), "zh-CN".into());
+
+        // 抓到真接口（2026-11-27 抓包）：v1 + group_by_session
+        let now = chrono::Local::now().timestamp();
+        let body = json!({
+            "start_time": now - 7 * 86400,
+            "end_time": now,
+            "page_size": 20,
+            "page_num": 1,
+            "usage_type": [7],
+        });
+        let j = http_request(
+            "https://api.trae.cn/trae/api/v1/pay/query_user_usage_group_by_session",
+            "POST",
+            Some(body),
+            Some(&headers),
+        )
+        .await;
+        println!("=== query_user_usage_group_by_session ===");
+        if let Some(arr) = j.get("user_usage_group_by_sessions").and_then(Value::as_array) {
+            println!("total={:?} 条数={}", j.get("total"), arr.len());
+            if let Some(first) = arr.first() {
+                let keys: Vec<String> = first.as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
+                println!("session.keys={keys:?}");
+                println!("usage_time={:?}", first.get("usage_time"));
+                println!("user_input_preview={:?}", first.get("user_input_preview"));
+                println!("usage_source={:?}", first.get("usage_source"));
+                if let Some(d) = first.get("usage_group_details").and_then(Value::as_array) {
+                    println!("details 条数={}", d.len());
+                    for it in d.iter().take(2) {
+                        let dk: Vec<String> = it.as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
+                        println!("  detail.keys={dk:?}");
+                        println!("  detail.sample={}", it);
+                    }
+                }
+            }
+        }
+
+        let candidates = [
+            "/trae/api/v2/pay/user_usage_detail_list",
+            "/trae/api/v2/pay/user_usage_detail",
+            "/trae/api/v2/pay/usage_detail_list",
+            "/trae/api/v2/pay/user_usage_record",
+            "/trae/api/v2/pay/ent_usage_records",
+            "/trae/api/v2/pay/user_ent_usage_list",
+            "/trae/api/v2/pay/ide_user_ent_usage",
+            "/trae/api/v2/pay/ide_user_pay_status",
+            "/trae/api/v2/pay/user_usage_list",
+            "/trae/api/v2/pay/user_usage_record_list",
+            "/trae/api/v2/pay/user_usage_records",
+            "/trae/api/v2/pay/user_consumption_list",
+            "/trae/api/v2/pay/user_credit_usage_list",
+            "/trae/api/v2/pay/user_usage_detail_list",
+            "/trae/api/v2/pay/usage_list",
+            "/trae/api/v2/pay/user_current_usage_list",
+        ];
+        for path in candidates {
+            for host in ["https://api.trae.cn", "https://www.trae.cn"] {
+            let j = http_request(
+                &format!("{host}{path}"),
+                "POST",
+                Some(json!({"req_source": 2, "page": 1, "page_size": 5, "start_time": 0, "end_time": 0})),
+                Some(&headers),
+            )
+            .await;
+            let code = j.get("code").or_else(|| j.get("Code")).cloned().unwrap_or(Value::Null);
+            let msg = j.get("msg").or_else(|| j.get("Message")).cloned().unwrap_or(Value::Null);
+            let keys: Vec<String> = j
+                .as_object()
+                .map(|o| o.keys().cloned().collect())
+                .unwrap_or_default();
+            println!("{host}{path} → code={code} msg={msg} keys={keys:?}");
+            if let Some(r) = j.get("Result").and_then(Value::as_object) {
+                let rk: Vec<String> = r.keys().cloned().collect();
+                println!("    Result.keys={rk:?}");
+                for (k, v) in r.iter() {
+                    if let Some(arr) = v.as_array() {
+                        println!("    {k}: {} 条，首条={}", arr.len(), arr.first().cloned().unwrap_or(Value::Null));
+                    }
+                }
+            }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

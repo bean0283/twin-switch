@@ -655,6 +655,10 @@ fn build_router() -> Router {
         .route("/v1/chat/completions", post(chat))
         .route("/models", get(models))
         .route("/chat/completions", post(chat))
+        // Anthropic Messages 协议（Claude Code / Cursor 这类客户端）。
+        // 内部转成 OpenAI 请求后走**同一条** chat 管线：选号、冷却、计费全复用。
+        .route("/v1/messages", post(messages))
+        .route("/messages", post(messages))
         // 余额查询：dsh-pet 这类桌宠把 `{base_url}/user/balance` 当下游地址拼出来请求
         // （实测 `GET /v1/user/balance -> 404`，它会在 2 秒内重试十几次）。
         // 形状对齐 DeepSeek 官方 `/user/balance`，数值按 token 预算估算 —— 见 [`balance`]。
@@ -1008,6 +1012,150 @@ fn snapshot_request(req: &Value) {
     if let Ok(text) = serde_json::to_string_pretty(&trim(req, 2000)) {
         let _ = std::fs::write(path, text);
     }
+}
+
+/// Anthropic 的错误形状：`{"type":"error","error":{"type":...,"message":...}}`。
+fn anthropic_err(status: StatusCode, kind: &str, message: &str) -> axum::response::Response {
+    (
+        status,
+        Json(json!({ "type": "error", "error": { "type": kind, "message": message } })),
+    )
+        .into_response()
+}
+
+/// `POST /v1/messages`：Anthropic Messages 协议入口。
+///
+/// 只做协议翻译，**选号 / 冷却 / 计费全部复用 [`chat`]** —— 两条协议必须看到
+/// 同一套账号与同一份用量账本，否则「这个月用了多少」会出现两个答案。
+///
+/// 鉴权：Anthropic 客户端发的是 `x-api-key`，这里统一转成 `Authorization: Bearer`，
+/// 这样 `chat` 里的 Key 校验不需要为第二条协议再写一遍。
+async fn messages(headers: HeaderMap, body: Option<Json<Value>>) -> axum::response::Response {
+    let mut h = headers.clone();
+    if bearer(&h).is_none() {
+        if let Some(k) = h
+            .get("x-api-key")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        {
+            if let Ok(v) = axum::http::HeaderValue::from_str(&format!("Bearer {k}")) {
+                h.insert(axum::http::header::AUTHORIZATION, v);
+            }
+        }
+    }
+    let Some(Json(anth)) = body else {
+        return anthropic_err(StatusCode::BAD_REQUEST, "invalid_request_error", "请求体不是合法 JSON");
+    };
+    let want_stream = anth.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    let model = anth
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let openai = match crate::modules::gateway_anthropic::request_to_openai(&anth) {
+        Ok(v) => v,
+        Err(e) => return anthropic_err(StatusCode::BAD_REQUEST, "invalid_request_error", &e),
+    };
+
+    let resp = chat(h, Some(Json(openai))).await;
+    let status = resp.status();
+
+    if !want_stream {
+        let bytes = match axum::body::to_bytes(resp.into_body(), MAX_BODY_BYTES).await {
+            Ok(b) => b,
+            Err(e) => {
+                return anthropic_err(
+                    StatusCode::BAD_GATEWAY,
+                    "api_error",
+                    &format!("读取上游响应失败：{e}"),
+                )
+            }
+        };
+        let v: Value = match serde_json::from_slice(&bytes) {
+            Ok(v) => v,
+            Err(_) => {
+                return anthropic_err(
+                    status,
+                    "api_error",
+                    &String::from_utf8_lossy(&bytes).chars().take(300).collect::<String>(),
+                )
+            }
+        };
+        if let Some(err) = v.get("error") {
+            let msg = err
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("上游返回错误");
+            let kind = err
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("api_error");
+            return anthropic_err(status, kind, msg);
+        }
+        let conv = crate::modules::gateway_anthropic::response_from_openai(&v, &model);
+        return (StatusCode::OK, Json(conv)).into_response();
+    }
+
+    // 流式：把 OpenAI SSE 逐段翻译成 Anthropic 事件流（真增量，不攒到最后）。
+    if !status.is_success() {
+        // 流式但上游直接失败：错误体仍是 JSON，转成 Anthropic 错误形状。
+        let bytes = axum::body::to_bytes(resp.into_body(), MAX_BODY_BYTES)
+            .await
+            .unwrap_or_default();
+        let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        let msg = v
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or("上游返回错误");
+        return anthropic_err(status, "api_error", msg);
+    }
+
+    use futures_util::StreamExt;
+    let translator = crate::modules::gateway_anthropic::SseTranslator::new(&model);
+    let src = resp.into_body().into_data_stream();
+    let stream = futures_util::stream::unfold(Some((src, translator)), |state| async move {
+        let (mut src, mut translator) = state?;
+        loop {
+            match src.next().await {
+                Some(Ok(bytes)) => {
+                    let text = String::from_utf8_lossy(&bytes).to_string();
+                    let out = translator.push(&text);
+                    if out.is_empty() {
+                        continue;
+                    }
+                    return Some((
+                        Ok::<_, std::io::Error>(axum::body::Bytes::from(out)),
+                        Some((src, translator)),
+                    ));
+                }
+                Some(Err(e)) => {
+                    return Some((Err(std::io::Error::other(e.to_string())), None));
+                }
+                None => {
+                    let tail = translator.finish();
+                    if tail.is_empty() {
+                        return None;
+                    }
+                    return Some((Ok(axum::body::Bytes::from(tail)), None));
+                }
+            }
+        }
+    });
+    axum::response::Response::builder()
+        .status(StatusCode::OK)
+        .header(axum::http::header::CONTENT_TYPE, "text/event-stream")
+        .header(axum::http::header::CACHE_CONTROL, "no-cache")
+        .body(axum::body::Body::from_stream(stream))
+        .unwrap_or_else(|e| {
+            anthropic_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "api_error",
+                &format!("构造响应流失败：{e}"),
+            )
+        })
 }
 
 async fn chat(

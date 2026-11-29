@@ -55,6 +55,11 @@ function DialogContent({
 }) {
   if (typeof document === "undefined") return null;
 
+  // ⚠️ `[&>*]:min-w-0`（别删）：这里是 `display:grid`，**grid item 默认 `min-width:auto`**
+  //    = 内容的 min-content 宽度。只要某个子块里有不可断的长串（长路径、`truncate` 的
+  //    单行日志），列宽就会被撑到超过容器，弹窗右侧整体溢出、只能横向拖动才看得全
+  //    （2026-11-29 用户报「会话包导入弹窗横向范围显示不完整」）。让直接子项可收缩到 0，
+  //    实际宽度交回容器与内部换行规则决定。
   // ⚠️ 宽度写法（别改回去）：外层 `w-[calc(100%-2rem)]` 管「窄屏两边各留 1rem」，
   //    `max-w-lg` 只是**默认上限**，调用方传的 `max-w-2xl` / `max-w-6xl` 由 cn()
   //    （tailwind-merge）覆盖它。以前默认上限写成 `sm:max-w-lg`（带 sm: 变体），
@@ -78,7 +83,7 @@ function DialogContent({
         <DialogPrimitive.Content
           data-slot="dialog-content"
           className={cn(
-            "bg-background data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95 pointer-events-auto relative z-50 grid max-h-[85vh] w-[calc(100%-2rem)] max-w-lg gap-4 overflow-y-auto rounded-lg border p-6 shadow-lg duration-200",
+            "bg-background data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95 pointer-events-auto relative z-50 grid max-h-[85vh] w-[calc(100%-2rem)] max-w-lg gap-4 overflow-y-auto rounded-lg border p-6 shadow-lg duration-200 [&>*]:min-w-0",
             className,
           )}
           {...props}

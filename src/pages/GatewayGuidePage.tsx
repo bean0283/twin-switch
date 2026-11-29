@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import {
   ArrowLeft,
+  BarChart3,
   CheckCircle2,
   Copy,
   KeyRound,
@@ -9,6 +10,7 @@ import {
   MessageSquare,
   RefreshCw,
   Send,
+  Sparkles,
   XCircle,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -39,6 +41,8 @@ type Test = {
 
 const ENDPOINT_FULL = "http://127.0.0.1:57892/v1/chat/completions";
 const ENDPOINT_BASE = "http://127.0.0.1:57892/v1";
+/** Anthropic 协议入口（Claude Code 等客户端说的是这一套）。 */
+const ENDPOINT_ANTHROPIC = "http://127.0.0.1:57892/v1/messages";
 
 /** 三步里出现的可复制串：点一下进剪贴板。 */
 function CopyRow({ text, note }: { text: string; note?: string }) {
@@ -127,7 +131,8 @@ export default function GatewayGuidePage() {
         <div>
           <h1 className="text-xl font-semibold tracking-tight">积分共享 · 使用说明</h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            把三个产品的积分合成一个池子，用 OpenAI 兼容接口对外提供。
+            把三个产品的积分合成一个池子，同时对外提供 <span className="text-foreground">OpenAI 兼容</span>{" "}
+            与 <span className="text-foreground">Anthropic 兼容</span> 两种接口。
             下面每一步都能在本机现场验证，不需要你凭感觉猜。
           </p>
         </div>
@@ -138,6 +143,47 @@ export default function GatewayGuidePage() {
           </Link>
         </Button>
       </div>
+
+      {/* 本次更新：说明页要能自证"功能变了什么"，否则用户永远只看到老用法 */}
+      <Card className="border-primary/30">
+        <CardHeader className="pb-2">
+          <CardTitle className="flex items-center gap-2 text-base">
+            <Sparkles className="size-4" />
+            本次更新（0.4.17 → 0.4.19）
+          </CardTitle>
+          <CardDescription>
+            这一版新增了下面这些能力，本页对应的用法已经同步更新。
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
+          <ul className="space-y-1.5 text-xs text-muted-foreground">
+            <li>
+              · <span className="text-foreground">Anthropic 协议入口</span>：
+              <code className="font-mono">/v1/messages</code>，Claude Code / Cursor 这类客户端可直接接入（见下方专节）。
+            </li>
+            <li>
+              · <span className="text-foreground">官方用量（账单级）</span>：「账号管理」页新增「官方用量 × 本地快照」，
+              支持 <span className="text-foreground">WorkBuddy 与 Trae</span> 双平台（Qoder 暂无该接口），
+              逐条请求的积分消耗与余额变化并排对照，可按天 / 按模型看。
+            </li>
+            <li>
+              · <span className="text-foreground">积分趋势自动采样</span>：后台每小时记一次余额，
+              不再需要你手动刷新页面才有数据。
+            </li>
+            <li>
+              · <span className="text-foreground">会话概要</span>：会话管理首页新增会话总数 / 正文占用 / 近 7 天活跃 / 30 天未动。
+            </li>
+            <li>
+              · <span className="text-foreground">Trae 手动填 token</span>：不重走授权，粘贴现成 token 即可添加账号；
+              也支持导入第三方工具导出的凭据 JSON。
+            </li>
+            <li>
+              · <span className="text-foreground">数据目录可换盘</span>：缓存 / 备份 / 导出 / 回收站都能指到别的盘
+              （设置 → 数据目录）；WorkBuddy 数据目录也能手动指定（账号页 → 数据目录）。
+            </li>
+          </ul>
+        </CardContent>
+      </Card>
 
       {/* 现场自检 */}
       <Card>
@@ -302,6 +348,114 @@ export default function GatewayGuidePage() {
         </CardContent>
       </Card>
 
+      {/* Anthropic 协议：Claude Code / Cursor 这类客户端说的是这套 */}
+      <Card className="border-primary/30">
+        <CardHeader className="pb-2">
+          <CardTitle className="text-base">Anthropic 协议接入（Claude Code / Cursor）</CardTitle>
+          <CardDescription>
+            同一个网关、同一批账号、同一份用量账本；只是接口形状换成 Anthropic 的 Messages。
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-3 text-xs">
+          <div>
+            <div className="mb-1 text-[11px] font-medium text-foreground">接口地址</div>
+            <CopyRow text={ENDPOINT_ANTHROPIC} note="客户端把 /v1/messages 作为对话端点" />
+          </div>
+
+          <div className="rounded-lg border p-3">
+            <div className="mb-1.5 font-medium text-foreground">鉴权（两种都认）</div>
+            <ul className="space-y-1 text-muted-foreground">
+              <li>
+                · <code className="font-mono">x-api-key: sk-ts-…</code>（Anthropic 客户端默认这么发）
+              </li>
+              <li>
+                · <code className="font-mono">Authorization: Bearer sk-ts-…</code>（与 OpenAI 入口一致）
+              </li>
+            </ul>
+            <p className="mt-1.5 text-[11px] text-muted-foreground">
+              两种方式用的是**同一批发出去的 Key**，不需要另建。
+            </p>
+          </div>
+
+          <div className="rounded-lg border border-dashed border-border bg-muted/30 px-3 py-2 text-[11px]">
+            <div className="font-medium text-foreground">Claude Code 这样填</div>
+            <pre className="mt-1 overflow-x-auto font-mono text-[10px] leading-relaxed text-muted-foreground">
+{`set ANTHROPIC_BASE_URL=http://127.0.0.1:57892
+set ANTHROPIC_AUTH_TOKEN=sk-ts-你的Key`}
+            </pre>
+            <div className="mt-1 text-muted-foreground">
+              它会在 Base URL 后自己拼 <code className="font-mono">/v1/messages</code>。
+              在别的设备上用，把 <code className="font-mono">127.0.0.1</code> 换成本机局域网 IP（需先在「积分共享」里允许局域网）。
+            </div>
+          </div>
+
+          <div className="rounded-lg border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-[11px] text-amber-700 dark:text-amber-400">
+            <div className="font-medium">能力边界（现在支持的与不支持的）</div>
+            <ul className="mt-1 space-y-0.5">
+              <li>· 支持：文本对话、流式输出（逐段增量）、system 指令、stop 序列、max_tokens / temperature / top_p。</li>
+              <li>· 暂不支持：图片 / 文档等多模态块、Anthropic 原生 tool_use。</li>
+              <li>
+                · 遇到不支持的块类型会**明确报错**（<code className="font-mono">invalid_request_error</code>），
+                不会静默丢掉让你以为模型答非所问。
+              </li>
+            </ul>
+          </div>
+
+          <div>
+            <div className="mb-1 text-[11px] font-medium text-foreground">命令行验一下（可选）</div>
+            <pre className="overflow-x-auto rounded-lg border bg-muted/30 px-3 py-2 font-mono text-[10px] leading-relaxed text-muted-foreground">
+{`curl %ENDPOINT% ^
+  -H "x-api-key: sk-ts-你的Key" ^
+  -H "content-type: application/json" ^
+  -d "{\"model\":\"<模型名>\",\"max_tokens\":64,\"messages\":[{\"role\":\"user\",\"content\":\"你好\"}]}"`.replace("%ENDPOINT%", ENDPOINT_ANTHROPIC)}
+            </pre>
+            <div className="mt-1 text-[10px] text-muted-foreground">
+              模型名仍从「模型管理」复制 —— 两条协议共用同一个模型清单。
+            </div>
+          </div>
+        </CardContent>
+      </Card>
+
+      {/* 官方用量：说清它和积分趋势的区别 */}
+      <Card>
+        <CardHeader className="pb-2">
+          <CardTitle className="flex items-center gap-2 text-base">
+            <BarChart3 className="size-4" />
+            官方用量怎么看（与积分趋势的区别）
+          </CardTitle>
+          <CardDescription>两个数字长得像，来源完全不同 —— 混着看会得出错误结论。</CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-2 text-xs">
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs">
+              <thead className="text-muted-foreground">
+                <tr className="border-b border-border/60">
+                  <th className="py-1.5 pr-2 text-left font-medium">看哪个</th>
+                  <th className="px-2 py-1.5 text-left font-medium">数据来源</th>
+                  <th className="px-2 py-1.5 text-left font-medium">能回答什么</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr className="border-b border-border/40">
+                  <td className="py-1.5 pr-2">「账号管理」页 ·「官方用量」</td>
+                  <td className="px-2 py-1.5">官方账单接口（WorkBuddy / Trae 逐条请求）</td>
+                  <td className="px-2 py-1.5">哪天、哪个模型、花了多少积分（账单级）</td>
+                </tr>
+                <tr>
+                  <td className="py-1.5 pr-2">账号管理 ·「积分概要 / 趋势」</td>
+                  <td className="px-2 py-1.5">本机定时快照相减</td>
+                  <td className="px-2 py-1.5">这段时间余额变化（含充值 / 重置，不等于消耗）</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <p className="text-[11px] text-muted-foreground">
+            官方用量有 10 分钟缓存，卡片上会标「缓存 / 实时」与抓取时间；数据量超过上限时会明确提示
+            「只统计了前一部分」，不会假装是全部。
+          </p>
+        </CardContent>
+      </Card>
+
       {/* 真发一次 */}
       <Card>
         <CardHeader className="pb-2">
@@ -372,6 +526,19 @@ export default function GatewayGuidePage() {
           <p>
             <span className="font-medium text-foreground">401</span>
             ：Key 不对，或账号凭据已被服务端作废（账号在别处重新登录过）。前者重建 Key，后者到账号页重新登录。
+          </p>
+          <p>
+            <span className="font-medium text-foreground">Anthropic 客户端一直 401</span>
+            ：先确认 Key 是「积分共享 → 网关 Key」里那枚 <code className="font-mono">sk-ts-…</code>；
+            再确认客户端把 Key 放进了 <code className="font-mono">x-api-key</code> 或{" "}
+            <code className="font-mono">Authorization: Bearer</code>（本网关两种都认）。
+            注意 Base URL 只填到端口（<code className="font-mono">http://127.0.0.1:57892</code>），
+            <span className="text-foreground">不要</span>自己再拼一遍 <code className="font-mono">/v1/messages</code> 之外的东西。
+          </p>
+          <p>
+            <span className="font-medium text-foreground">Anthropic 报「暂不支持的 content 块类型」</span>
+            ：当前只翻译文本块。图片 / 文档等多模态输入还没做，报错是**故意**的 ——
+            静默丢掉会让你以为模型答非所问。
           </p>
           <p>
             <span className="font-medium text-foreground">响应很慢 / 超时</span>

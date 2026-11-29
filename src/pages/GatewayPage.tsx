@@ -1223,6 +1223,27 @@ export default function GatewayPage() {
                 <Copy className="size-3.5" /> 复制
               </Button>
             </div>
+
+            <div className="flex items-center gap-2 rounded-lg border border-border px-3 py-2">
+              <div className="min-w-0 flex-1">
+                <div className="font-medium">Claude Code / Cursor 这类 Anthropic 客户端</div>
+                <div className="truncate font-mono text-[11px] text-muted-foreground">
+                  {hostBase}/v1/messages
+                </div>
+                <div className="text-[11px] text-muted-foreground">
+                  鉴权用 <code className="font-mono">x-api-key</code>，Key 与上面同一批；
+                  具体填法见「使用说明 → Anthropic 协议接入」。
+                </div>
+              </div>
+              <Button
+                variant="outline"
+                size="sm"
+                className="gap-1.5"
+                onClick={() => void doCopy(`${hostBase}/v1/messages`, "Anthropic 协议的对话端点")}
+              >
+                <Copy className="size-3.5" /> 复制
+              </Button>
+            </div>
             <p className="text-[11px] text-muted-foreground">
               API Key 在下面「网关 Key」里创建；模型名在下方「模型管理」里勾选后点复制，填进客户端。
               {status?.lan && status.lanAddr && (

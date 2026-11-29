@@ -852,6 +852,16 @@ pub async fn refresh_account_token_info(account_id: &str, force: bool) -> Result
 // 请求编排
 // ---------------------------------------------------------------------------
 
+/// 供「官方用量」模块复用：按账号选主机（web 端点 vs billing 主机）。
+pub(crate) fn api_base_for_reuse(account: &Value) -> &'static str {
+    api_base_for(account)
+}
+
+/// 供「官方用量」模块复用：带账号凭据的 POST（内部会处理 token 与 UA/头）。
+pub(crate) async fn post_with_account_reuse(account: &Value, url: &str, body: Value) -> Value {
+    post_with_account(account, url, body).await
+}
+
 async fn post_with_account(account: &Value, url: &str, body: Value) -> Value {
     let base = api_base_for(account);
     let headers = resource_auth_headers(account, base);

@@ -1671,7 +1671,7 @@ fn edit_save_inner(
                 }
             }
             let now = now_ms();
-            wbs::insert_copy_row(&conn, &src_row, &new_cid, &dest_uid, now)?;
+            wbs::insert_copy_row(&conn, &src_row, &new_cid, &dest_uid, now, None)?;
             new_cid.clone()
         }
     };

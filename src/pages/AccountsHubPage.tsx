@@ -2,6 +2,7 @@ import { UserRound } from "lucide-react";
 
 import { CreditTrendCard } from "@/components/credit-trend-card";
 import { CreditsSummaryCard } from "@/components/credits-summary-card";
+import { OfficialUsageCard } from "@/components/workbuddy-usage-card";
 import { HubCard } from "@/components/hub-card";
 
 /**
@@ -47,6 +48,9 @@ export default function AccountsHubPage() {
 
       {/* 积分概要：三平台缓存积分 + 今日快照差值，全部离线读取。 */}
       <CreditsSummaryCard />
+
+      {/* 官方用量与积分概要同屏：一个是账单口径，一个是余额变化口径，并排才看得懂 */}
+      <OfficialUsageCard />
 
       {/* 每日积分收支趋势：数据来自本机快照差值（Trae / WorkBuddy / Qoder）。 */}
       <CreditTrendCard />

@@ -43,6 +43,7 @@ import {
 } from "@/components/ui/dialog";
 import { ResizableDialogContent } from "@/components/ui/resizable-dialog-content";
 import { SessionPackImportDialog } from "@/components/session-pack-import-dialog";
+import { ConfirmDialog, type ConfirmSpec } from "@/components/confirm-dialog";
 import { WorkbuddySessionEditor } from "@/components/workbuddy-session-editor";
 import { WorkbuddySessionGroups } from "@/components/workbuddy-session-groups";
 import { Separator } from "@/components/ui/separator";
@@ -50,6 +51,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Input } from "@/components/ui/input";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import * as api from "@/lib/api";
+import { revealExported } from "@/lib/reveal";
 import { cn } from "@/lib/utils";
 import { groupSizes, isOlderDup, newestIdByGroup } from "@/lib/wb-dup";
 import type {
@@ -134,6 +136,8 @@ export default function WorkbuddyRecordsPage() {
   /** 会话包导入弹窗（跨电脑迁移）。 */
   const [packOpen, setPackOpen] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
+  /** 「未选中就导出全部」的二次确认（误触一次就是几十 MB 明文包）。 */
+  const [confirmExportAll, setConfirmExportAll] = useState<ConfirmSpec | null>(null);
   const [detail, setDetail] = useState<WbSessionDetail | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<WbSessionItem[] | null>(null);
   const [deleteReport, setDeleteReport] = useState<WbSessionDeleteReport | null>(null);
@@ -563,11 +567,43 @@ export default function WorkbuddyRecordsPage() {
           (missing > 0 ? ` · ${missing} 个会话没有正文` : "") +
           " · 包内含明文对话内容，请妥善保管",
       });
+      // 导出完直接把文件夹弹出来（用户不必再去导出目录里翻）。
+      void revealExported(r.path);
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(null);
     }
+  };
+
+  /**
+   * 导出入口：**没勾选就导出全部**，因此必须先问一句。
+   *
+   * ⚠️ 这里的「全部」比界面看起来更大：后端在 `ids` 为空时走的是
+   * `list_sessions()` 整个库 + 过滤 deleted，**不限当前下拉选的账号**，
+   * 也不受搜索/工作空间筛选影响。误点一次就是几十 MB 的明文包
+   * （2026-11-29 用户要求加二次确认）。
+   */
+  const askExportPack = () => {
+    if (selected.size > 0) {
+      void onExportPack();
+      return;
+    }
+    setConfirmExportAll({
+      title: "没有勾选会话，将导出全部",
+      description: (
+        <>
+          会导出<b>全部未删除的会话</b>，包内含明文对话内容：
+          <ul className="mt-1.5 list-disc space-y-1 pl-5">
+            <li>不限当前选的账号 —— 所有 WorkBuddy 账号的会话都会进包</li>
+            <li>不受搜索框与工作空间筛选影响</li>
+          </ul>
+          <span className="mt-1.5 block">只想带走几条，请先在列表里勾选。</span>
+        </>
+      ),
+      confirmLabel: "导出全部",
+      run: () => void onExportPack(),
+    });
   };
 
   const openPackDialog = () => {
@@ -579,6 +615,7 @@ export default function WorkbuddyRecordsPage() {
     try {
       const r = await api.workbuddySessionExportMd(uid, item.id);
       toast.success(`已导出 ${r.turns} 个回合`, { description: r.path });
+      void revealExported(r.path);
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e));
     } finally {
@@ -850,7 +887,7 @@ export default function WorkbuddyRecordsPage() {
               <Button
                 variant="outline"
                 size="sm"
-                onClick={() => void onExportPack()}
+                onClick={askExportPack}
                 disabled={loading || refreshing || busy !== null}
                 title={
                   selected.size > 0
@@ -2242,6 +2279,8 @@ export default function WorkbuddyRecordsPage() {
       </Dialog>
 
       {/* 会话包导入（跨电脑迁移）：选包 → 预检 → 选目标账号 → 写库。 */}
+      <ConfirmDialog spec={confirmExportAll} onClose={() => setConfirmExportAll(null)} />
+
       <SessionPackImportDialog
         open={packOpen}
         onOpenChange={setPackOpen}

@@ -260,18 +260,37 @@ pub fn preview_pack(zip_path: &str) -> Result<Value, String> {
             .filter(|id| find_body_in(&chats, id).is_none())
             .cloned()
             .collect();
+        // 逐个工作区：路径 + 本机是否存在 + 会话数。界面据此让用户改成本机路径
+        // （跨设备时源路径必然不存在，不改就只能导入一堆「打不开」的会话）。
+        let workspaces: Vec<Value> = manifest
+            .workspaces
+            .iter()
+            .map(|w| {
+                json!({
+                    "path": w,
+                    "exists": Path::new(w).exists(),
+                    "sessions": manifest
+                        .sessions
+                        .iter()
+                        .filter(|s| &s.workspace_path == w)
+                        .count(),
+                })
+            })
+            .collect();
+        let workspaces_missing: Vec<String> = manifest
+            .workspaces
+            .iter()
+            .filter(|w| !Path::new(w).exists())
+            .cloned()
+            .collect();
         Ok(json!({
             "ok": true,
             "manifest": manifest,
             "sessionCount": ids.len(),
             "sessionIds": ids,
             "missingBody": missing,
-            "workspacesMissing": manifest
-                .workspaces
-                .iter()
-                .filter(|w| !Path::new(w).exists())
-                .cloned()
-                .collect::<Vec<_>>(),
+            "workspaces": workspaces,
+            "workspacesMissing": workspaces_missing,
         }))
     })();
     let _ = std::fs::remove_dir_all(&dir);
@@ -297,9 +316,11 @@ fn find_body_in(chats: &Path, cid: &str) -> Option<PathBuf> {
 /// 导入会话包到指定账号。
 ///
 /// `dst_uid`：目标账号 uid（WorkBuddy 的 `sessions.user_id`）。
+/// `workspace_map`：跨设备路径重映射（包里记录的源路径 → 本机路径）。留空即按原路径写。
 pub fn import_pack(
     zip_path: &str,
     dst_uid: &str,
+    workspace_map: Option<std::collections::HashMap<String, String>>,
     on_log: Option<&dyn Fn(&str)>,
 ) -> Result<Value, String> {
     let log = |m: &str| {
@@ -367,7 +388,21 @@ pub fn import_pack(
         }
 
         // 复用「本机跨账号复制」的写入路径，只把正文的根换成包里的 chats/。
-        let r = workbuddy_sessions::import_from_pack(&plan, &chats, &src_uid, dst_uid, Some(&log))?;
+        let map = workspace_map
+            .as_ref()
+            .filter(|m| m.values().any(|v| !v.trim().is_empty()));
+        if let Some(m) = map {
+            log(&format!("按指定路径改写 {} 个工作区", m.len()));
+        }
+        let r = workbuddy_sessions::import_from_pack(
+            &plan,
+            &pack_db,
+            &chats,
+            &src_uid,
+            dst_uid,
+            map,
+            Some(&log),
+        )?;
         Ok(json!({
             "ok": true,
             "imported": r.get("copied").cloned().unwrap_or(json!(0)),

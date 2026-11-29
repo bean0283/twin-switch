@@ -187,12 +187,16 @@ fn override_value(
 /// 把源行按「目标表列 ∩ 源行列」写成新行。
 ///
 /// 目标存在而源没有的列不写，交给库的默认值补齐——写 NULL 会破坏 NOT NULL 约束。
+///
+/// `cwd_override`：跨设备导入时用户指定的本机工作区路径。Some 就替换 `cwd`
+/// （正文目录随之按新路径重算，见 [`workspace_dir_name`]）。
 pub(crate) fn insert_copy_row(
     conn: &Connection,
     source: &[(String, SqlValue)],
     new_cid: &str,
     target_uid: &str,
     now: i64,
+    cwd_override: Option<&str>,
 ) -> Result<(), String> {
     let cols = target_columns(conn)?;
     let mut names: Vec<String> = Vec::with_capacity(cols.len());
@@ -202,7 +206,13 @@ pub(crate) fn insert_copy_row(
             continue;
         };
         names.push(col.clone());
-        vals.push(override_value(col, value, new_cid, target_uid, now));
+        let mut v = override_value(col, value, new_cid, target_uid, now);
+        if col == "cwd" {
+            if let Some(cwd) = cwd_override.map(str::trim).filter(|s| !s.is_empty()) {
+                v = SqlValue::Text(cwd.to_string());
+            }
+        }
+        vals.push(v);
     }
     if names.is_empty() {
         return Err("sessions 表没有任何可复制的列".to_string());
@@ -863,6 +873,82 @@ pub(crate) fn target_body_path_from(
     }
 }
 
+/// 客户端「工作区 → `projects/` 子目录名」的算法，**逐字复刻**客户端实现。
+///
+/// 出处：客户端 5.12.1 `resources/app.asar` 里的
+/// `normalizeWorkspacePathBase` + `compressWorkspacePathName`：
+///
+/// ```js
+/// p.replace(/[/\\:]/g, '-').replace(/^-+/, '').replace(/-+$/, '').replace(/-+/g, '-')
+/// // 超过 255 字节：truncateToByteLimitOnCodePoint(t, 180) + '-' + djb2Base36(t)
+/// ```
+///
+/// ⚠️ 空格与大小写都**保留**（`D:/Program Files/DnnBIM/eicad` → `d-Program Files-DnnBIM-eicad`
+/// 之外那条 `d-Program Files-…` 本机实测就是带空格的）。跨设备导入改了 `cwd` 之后，
+/// 正文目录必须按新路径用这套算法重算，否则客户端按 cwd 推导目录会找不到正文。
+pub fn workspace_dir_name(cwd: &str) -> String {
+    let mut dashed = String::with_capacity(cwd.len());
+    for ch in cwd.chars() {
+        dashed.push(if ch == '/' || ch == '\\' || ch == ':' { '-' } else { ch });
+    }
+    let body = dashed.trim_start_matches('-').trim_end_matches('-');
+    let mut out = String::with_capacity(body.len());
+    let mut prev_dash = false;
+    for ch in body.chars() {
+        if ch == '-' {
+            if prev_dash {
+                continue;
+            }
+            prev_dash = true;
+        } else {
+            prev_dash = false;
+        }
+        out.push(ch);
+    }
+    if out.is_empty() {
+        return "workspace".to_string();
+    }
+    if out.len() <= 255 {
+        return out;
+    }
+    format!("{}-{}", truncate_utf8(&out, 180), djb2_base36(&out))
+}
+
+/// 按 UTF-8 字节上限截断，且不切在字符中间（对应客户端 `truncateToByteLimitOnCodePoint`）。
+fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    let mut n = 0;
+    let mut out = String::new();
+    for ch in s.chars() {
+        let len = ch.len_utf8();
+        if n + len > max_bytes {
+            break;
+        }
+        n += len;
+        out.push(ch);
+    }
+    out
+}
+
+/// 客户端同名函数：`n = 5381; n = (n*33 ^ byte) | 0`，再取无符号 36 进制。
+fn djb2_base36(s: &str) -> String {
+    const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut n: i32 = 5381;
+    for b in s.as_bytes() {
+        n = n.wrapping_mul(33) ^ (*b as i32);
+    }
+    let mut v = n as u32;
+    if v == 0 {
+        return "0".to_string();
+    }
+    let mut buf = Vec::new();
+    while v > 0 {
+        buf.push(DIGITS[(v % 36) as usize]);
+        v /= 36;
+    }
+    buf.reverse();
+    String::from_utf8(buf).unwrap_or_else(|_| "0".to_string())
+}
+
 /// 正文里的会话 id 替换（纯函数）。
 ///
 /// 只替换与源 id 完全相同的字符串。UUID 是 36 位带连字符，正文中出现同形串的概率
@@ -963,13 +1049,29 @@ fn write_copies(
     // 源正文的根目录。`None` = 本机 `projects/`（手动复制 / 一键互通）；
     // `Some(chats)` = 会话包解压出来的 `chats/`（跨机导入）。
     body_root: Option<&Path>,
+    // 源行所在库。`None` = 目标库本身（本机复制：源与副本同库）。
+    // `Some(pack)` = 包里的 `pack.db`（跨机导入：包内会话 id 在本机库里**必然不存在**，
+    // 从目标库读源行会得到「在库里没有对应行」—— 曾经就是这里把整次导入打回去了）。
+    src_conn: Option<&Connection>,
+    // 跨设备路径重映射：包内 `cwd`（源机器路径）→ 本机路径。
+    // 命中就同时改「会话行的 cwd」和「正文所在的工作区子目录」——
+    // 两者必须一起改：客户端是按 cwd 推导正文目录的，只改一个必然找不到正文。
+    cwd_map: Option<&std::collections::HashMap<String, String>>,
 ) -> Result<(Vec<Value>, Vec<Value>), String> {
     let mut copied: Vec<Value> = Vec::new();
     let mut skipped: Vec<Value> = Vec::new();
     for item in plan {
         let cid = &item.cid;
-        let src_row = read_source_row(conn, cid)?
-            .ok_or_else(|| format!("会话 {cid} 在库里没有对应行"))?;
+        let row_conn = src_conn.unwrap_or(conn);
+        let src_row = read_source_row(row_conn, cid)?.ok_or_else(|| {
+            if src_conn.is_some() {
+                // 包库与清单不一致：包缺行 / 解包不完整，必须明说是包的问题，
+                // 不能复用「库里没有对应行」—— 那句话会让人以为本机会话被人删了。
+                format!("会话包内缺少会话 {cid} 的记录（pack.db 不完整，包可能已损坏）")
+            } else {
+                format!("会话 {cid} 在库里没有对应行")
+            }
+        })?;
         // 已建立过关联、且那份副本**还在** → 跳过，不制造第二个副本。
         //
         // ⚠️⚠️ 判据是「成员记录 + 会话存活」，不是只看成员记录：
@@ -990,9 +1092,25 @@ fn write_copies(
             }
         }
         let new_cid = uuid::Uuid::new_v4().to_string();
-        let dest = match body_root {
-            Some(root) => target_body_path_from(&item.src_path, &new_cid, root),
-            None => target_body_path(&item.src_path, &new_cid),
+        // 源 cwd（包里的行才有意义）：命中映射就换成用户指定的本机路径。
+        let src_cwd = src_row
+            .iter()
+            .find(|(col, _)| col == "cwd")
+            .and_then(|(_, v)| match v {
+                SqlValue::Text(t) => Some(t.clone()),
+                _ => None,
+            });
+        let new_cwd = cwd_map
+            .and_then(|m| src_cwd.as_ref().and_then(|c| m.get(c)).cloned())
+            .map(|s| s.trim().replace('\\', "/"))
+            .filter(|s| !s.is_empty());
+        let dest = match (&new_cwd, body_root) {
+            // 改了工作区：正文必须落到「新 cwd 推导出的目录」，否则客户端找不到。
+            (Some(cwd), Some(_)) => workbuddy_auth::projects_dir()
+                .join(workspace_dir_name(cwd))
+                .join(format!("{new_cid}.jsonl")),
+            (_, Some(root)) => target_body_path_from(&item.src_path, &new_cid, root),
+            (_, None) => target_body_path(&item.src_path, &new_cid),
         };
         if dest.exists() {
             return Err(format!("目标正文已存在同名文件，已停止复制：{}", dest.display()));
@@ -1007,9 +1125,9 @@ fn write_copies(
         std::fs::write(&dest, text.as_bytes())
             .map_err(|e| format!("写入副本正文失败: {e}"))?;
         done_files.push(dest.clone());
-        insert_copy_row(conn, &src_row, &new_cid, target_uid, now)?;
+        insert_copy_row(conn, &src_row, &new_cid, target_uid, now, new_cwd.as_deref())?;
         done_rows.push(new_cid.clone());
-        // 写后校验：新行必须存在、归属目标账号、未删除。
+        // 写后校验：新行必须存在、归属目标账号、未删除；改过 cwd 的连 cwd 一起核。
         match row_owner(conn, &new_cid) {
             Some(owner) if owner == target_uid => {}
             Some(owner) => {
@@ -1017,12 +1135,27 @@ fn write_copies(
             }
             None => return Err("副本写入后不可见，未按成功处理".to_string()),
         }
+        if let Some(cwd) = &new_cwd {
+            let written: Option<String> = conn
+                .query_row("SELECT cwd FROM sessions WHERE id = ?1", [new_cid.as_str()], |r| {
+                    r.get::<_, Option<String>>(0)
+                })
+                .ok()
+                .flatten();
+            if written.as_deref() != Some(cwd.as_str()) {
+                return Err(format!(
+                    "工作区路径没写进去：期望 {cwd}，实际 {}",
+                    written.unwrap_or_else(|| "空".to_string())
+                ));
+            }
+        }
         let group_id = upsert_group(store, source_uid, cid, target_uid, &new_cid, now);
         copied.push(json!({
             "sourceId": cid,
             "targetId": new_cid,
             "title": item.title,
             "bodyPath": dest.to_string_lossy(),
+            "cwd": new_cwd,
             "groupId": group_id,
         }));
     }
@@ -1345,6 +1478,8 @@ pub fn copy_sessions(source_uid: &str, target_uid: &str, ids: &[String]) -> Resu
             &mut done_rows,
             &mut done_files,
             None, // 本机复制：正文根就是 projects/
+            None, // 源行就在本机目标库里
+            None, // 本机复制不改工作区路径
         )?;
         save_links(&store)?;
         Ok(out)
@@ -1391,11 +1526,18 @@ pub fn copy_sessions(source_uid: &str, target_uid: &str, ids: &[String]) -> Resu
 ///
 /// `body_root`：包内正文的根（`chats/`）。传进 `write_copies` 用来算工作区子目录 ——
 /// 不传就会把正文全丢到 `projects/` 根下，工作区归类丢失。
+///
+/// `pack_db`：包内的 `pack.db`。源行必须**从这里读**：包里的会话 id 是另一台机器的，
+/// 在本机库里查不到（早期版本从目标库读，导入必然以「在库里没有对应行」失败）。
+///
+/// `cwd_map`：跨设备路径重映射（源 cwd → 本机 cwd）。命中时行里的 `cwd` 与正文目录同时改。
 pub fn import_from_pack(
     plan: &[CopyItem],
+    pack_db: &Path,
     body_root: &Path,
     source_uid: &str,
     target_uid: &str,
+    cwd_map: Option<&std::collections::HashMap<String, String>>,
     on_log: Option<&dyn Fn(&str)>,
 ) -> Result<Value, String> {
     let log = |m: &str| {
@@ -1423,6 +1565,12 @@ pub fn import_from_pack(
 
     let now = now_ms();
     let conn = open_rw(&db)?;
+    // 只读打开包库：源行从这里读（包内会话 id 在本机库里不存在）。
+    let pack_conn = Connection::open_with_flags(
+        pack_db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("打开包数据库失败（{}）: {e}", pack_db.display()))?;
     let mut done_rows: Vec<String> = Vec::new();
     let mut done_files: Vec<PathBuf> = Vec::new();
     // 包里带过来的会话在本机目标账号下**必然没有副本**（跨机），
@@ -1451,6 +1599,8 @@ pub fn import_from_pack(
             &mut done_rows,
             &mut done_files,
             Some(body_root),
+            Some(&pack_conn),
+            cwd_map,
         )?;
         save_links(&store)?;
         Ok((Vec::new(), Vec::new()))
@@ -1460,11 +1610,42 @@ pub fn import_from_pack(
         Ok(_) => {
             // `write_copies` 没回传明细（它的返回被上层各自加工），这里按实际写入数报。
             log(&format!("已写入 {} 个会话", done_rows.len()));
+            // 改过工作区的路径登记进 `workspaces`（客户端「最近工作区」读这张表）。
+            // 表可能不存在（老版本库）→ 失败不影响导入结论，也不报成功。
+            let mut mapped_ws: Vec<String> = Vec::new();
+            if let Some(map) = cwd_map {
+                for v in map.values() {
+                    let p = v.trim();
+                    if p.is_empty() || mapped_ws.iter().any(|x| x == p) {
+                        continue;
+                    }
+                    // `sessions.cwd` 用正斜杠（客户端就是这个写法），`workspaces.path`
+                    // 本机实测是反斜杠 —— 两张表各按各的写法存，别混。
+                    let row_path = if cfg!(windows) {
+                        p.replace('/', "\\")
+                    } else {
+                        p.to_string()
+                    };
+                    let ok = conn
+                        .execute(
+                            "INSERT OR IGNORE INTO workspaces (path, last_opened_at) VALUES (?1, ?2)",
+                            rusqlite::params![row_path, now],
+                        )
+                        .is_ok();
+                    if ok {
+                        mapped_ws.push(p.to_string());
+                    }
+                }
+                if !mapped_ws.is_empty() {
+                    log(&format!("已登记 {} 个工作区路径", mapped_ws.len()));
+                }
+            }
             Ok(json!({
                 "ok": true,
                 "targetUid": target_uid,
                 "copied": done_rows,
                 "count": done_rows.len(),
+                "mappedWorkspaces": mapped_ws,
                 "backup": backup.to_string_lossy(),
                 "edgeSyncSkipped": edge_sync_databases(),
                 "note": "云端映射库未做任何写入（写入会导致 edge-sync 跳过上传、云端缺会话）",
@@ -2485,6 +2666,8 @@ pub fn link_all(opt: LinkOptions) -> Result<Value, String> {
                 &mut done_rows,
                 &mut done_files,
                 None, // 一键互通：正文根就是 projects/
+                None, // 源行就在本机库里
+                None, // 一键互通不改工作区路径
             )?;
             // 先计数再 move（`extend` 会把 c 吃掉）。
             *per_target.entry(dst.clone()).or_insert(0) += c.len();
@@ -2659,6 +2842,10 @@ pub fn unlink_group(group_id: &str) -> Result<Value, String> {
 mod tests {
     use super::*;
 
+    /// 改 `TWIN_WB_DATA_ROOT` 的测试必须共用这把锁：`set_var` 是进程级的，
+    /// 并行跑会互相踩（两个用例同时指到不同临时根 = 写错地方）。
+    static WB_ROOT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// 真机探针（`#[ignore]`）：对着本机真实数据跑一次正文搜索，只读。
     ///
     /// 跑法：`cargo test -p wb-switch-core --lib wb_search_probe -- --ignored --nocapture`
@@ -2791,7 +2978,7 @@ mod tests {
         let db = make_db(&dir);
         let conn = Connection::open(&db).unwrap();
         let src = read_source_row(&conn, "aaa").unwrap().expect("源行应存在");
-        insert_copy_row(&conn, &src, "new-id", "u2", 12345).unwrap();
+        insert_copy_row(&conn, &src, "new-id", "u2", 12345, None).unwrap();
 
         let owner = row_owner(&conn, "new-id").expect("副本应存在且未删除");
         assert_eq!(owner, "u2");
@@ -2823,8 +3010,8 @@ mod tests {
         let db = make_db(&dir);
         let conn = Connection::open(&db).unwrap();
         let src = read_source_row(&conn, "aaa").unwrap().unwrap();
-        insert_copy_row(&conn, &src, "new-id", "u2", 1).unwrap();
-        let err = insert_copy_row(&conn, &src, "new-id", "u2", 2).unwrap_err();
+        insert_copy_row(&conn, &src, "new-id", "u2", 1, None).unwrap();
+        let err = insert_copy_row(&conn, &src, "new-id", "u2", 2, None).unwrap_err();
         assert!(!err.is_empty(), "同 id 二次插入必须失败，不能悄悄覆盖");
         let n: i64 = conn
             .query_row("SELECT COUNT(*) FROM sessions WHERE id='new-id'", [], |r| r.get(0))
@@ -3208,5 +3395,211 @@ mod tests {
         let text = std::fs::read_to_string(&tgt).unwrap();
         assert!(text.contains("TGT") && !text.contains("SRC"), "{text}");
         assert!(text.contains("next"));
+    }
+
+    /// 回归（2026-11-28 用户实测）：跨机导入会话包必须成功。
+    ///
+    /// 包里的会话 id 属于**另一台机器**，在本机库里 `SELECT *` 必然查不到；
+    /// 早期版本拿目标库去读源行 ⇒ 每次导入都以「会话 <id> 在库里没有对应行」告终
+    /// （回滚 0 条，等于一次都没成功）。源行只能从包里的 `pack.db` 读。
+    #[test]
+    fn pack_import_reads_source_row_from_pack_db() {
+        let _g = WB_ROOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = temp_dir("packimport");
+        // 本机目标库：只有 aaa / bbb，没有包里的 pack-1。
+        let _ = make_db(&root);
+        std::fs::create_dir_all(root.join("projects")).unwrap();
+
+        let pack_dir = root.join("pack");
+        let chats = pack_dir.join("chats");
+        std::fs::create_dir_all(chats.join("ws")).unwrap();
+        let pack_db = pack_dir.join("pack.db");
+        {
+            let c = Connection::open(&pack_db).unwrap();
+            c.execute_batch(
+                "CREATE TABLE sessions (
+                    id TEXT PRIMARY KEY, cwd TEXT, user_id TEXT, title TEXT,
+                    created_at INTEGER, updated_at INTEGER, deleted_at INTEGER, space_id TEXT
+                );",
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO sessions (id, cwd, user_id, title, created_at, updated_at, space_id)
+                 VALUES ('pack-1', 'D:/ws', 'src-u', '来自包', 10, 20, 'sp-of-src')",
+                [],
+            )
+            .unwrap();
+        }
+        let body = chats.join("ws").join("pack-1.jsonl");
+        std::fs::write(&body, "{\"id\":\"pack-1\"}\n{\"t\":\"hi\"}\n").unwrap();
+
+        // 写入位置随数据根：指到临时目录，绝不碰真实 ~/.workbuddy。
+        std::env::set_var("TWIN_WB_DATA_ROOT", &root);
+        let outcome = (|| -> Result<(Vec<String>, Vec<PathBuf>), String> {
+            let conn = open_rw(&db_path())?;
+            let pack_conn = Connection::open_with_flags(
+                &pack_db,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .map_err(|e| e.to_string())?;
+            let plan = vec![CopyItem {
+                cid: "pack-1".to_string(),
+                title: "来自包".to_string(),
+                src_path: body.clone(),
+            }];
+            let mut store = LinkStore::default();
+            let mut rows = Vec::new();
+            let mut files = Vec::new();
+            write_copies(
+                &conn,
+                &mut store,
+                "src-u",
+                "dst-u",
+                &plan,
+                777,
+                &Default::default(),
+                &mut rows,
+                &mut files,
+                Some(&chats),
+                Some(&pack_conn),
+                None,
+            )?;
+            // 写后核对：新行归属目标账号、标题保留。
+            let (owner, title): (String, String) = conn
+                .query_row(
+                    "SELECT user_id, title FROM sessions WHERE id = ?1",
+                    [rows[0].as_str()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(|e| e.to_string())?;
+            if owner != "dst-u" || title != "来自包" {
+                return Err(format!("副本行不对：owner={owner} title={title}"));
+            }
+            Ok((rows, files))
+        })();
+        std::env::remove_var("TWIN_WB_DATA_ROOT");
+
+        let (rows, files) = outcome.expect("从包库读源行不应失败");
+        assert_eq!(rows.len(), 1, "应当写入 1 条新会话行");
+        assert_eq!(files.len(), 1, "应当落 1 份新正文");
+        // 正文按包里 <工作区>/ 归位，且会话 id 已换成新 id。
+        assert!(
+            files[0].ends_with(Path::new("ws").join(format!("{}.jsonl", rows[0]))),
+            "正文应落在 projects/ws/ 下：{}",
+            files[0].display()
+        );
+        let text = std::fs::read_to_string(&files[0]).unwrap();
+        assert!(!text.contains("pack-1") && text.contains(&rows[0]), "{text}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 工作区目录名必须与客户端逐字一致(客户端 5.12.1 `normalizeWorkspacePathBase`)。
+    ///
+    /// ⚠️ 这些期望值**不是推导出来的**，是从本机 `~/.workbuddy/projects/` 反查到的实测对应
+    /// （按会话 id 找到正文文件所在目录）。空格保留、大小写不动、连续分隔符折成一个。
+    #[test]
+    fn workspace_dir_name_matches_client() {
+        assert_eq!(workspace_dir_name("D:/htw/签到"), "D-htw-签到");
+        assert_eq!(workspace_dir_name("D:\\工具包\\rea"), "D-工具包-rea");
+        assert_eq!(workspace_dir_name("D:/Glodon/SzDl2023"), "D-Glodon-SzDl2023");
+        assert_eq!(
+            workspace_dir_name("D:/Program Files/DnnBIM/eicad"),
+            "D-Program Files-DnnBIM-eicad",
+            "空格必须保留"
+        );
+        assert_eq!(
+            workspace_dir_name("C:/Users/11970/WorkBuddy/2026-10-27-22-07-54"),
+            "C-Users-11970-WorkBuddy-2026-10-27-22-07-54"
+        );
+        // 连续分隔符折成一个 + 首尾 '-' 去掉。
+        assert_eq!(workspace_dir_name("D:\\\\a//b"), "D-a-b");
+        // 超长路径：截断到 180 字节 + '-' + djb2 base36（客户端兜底）。
+        let long = format!("D:/{}/深", "x".repeat(240));
+        let name = workspace_dir_name(&long);
+        assert!(name.len() < 255, "必须压到 255 字节内：{}", name.len());
+        assert!(name.contains('-'), "超长时应带 hash 后缀：{name}");
+    }
+
+    /// 跨设备导入：指定本机路径后，行的 `cwd` 与正文目录必须同时改。
+    ///
+    /// 只改一个会出现「客户端按 cwd 推导目录 → 找不到正文」的空会话。
+    #[test]
+    fn pack_import_remaps_workspace_path() {
+        let _g = WB_ROOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        let root = temp_dir("packremap");
+        let _ = make_db(&root);
+        std::fs::create_dir_all(root.join("projects")).unwrap();
+
+        let pack_dir = root.join("pack");
+        let chats = pack_dir.join("chats");
+        std::fs::create_dir_all(chats.join("old-ws")).unwrap();
+        let pack_db = pack_dir.join("pack.db");
+        {
+            let c = Connection::open(&pack_db).unwrap();
+            c.execute_batch(
+                "CREATE TABLE sessions (
+                    id TEXT PRIMARY KEY, cwd TEXT, user_id TEXT, title TEXT,
+                    created_at INTEGER, updated_at INTEGER, deleted_at INTEGER
+                );",
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO sessions (id, cwd, user_id, title, created_at, updated_at)
+                 VALUES ('pack-2', 'D:/old/ws', 'src-u', '跨机会话', 10, 20)",
+                [],
+            )
+            .unwrap();
+        }
+        let body = chats.join("old-ws").join("pack-2.jsonl");
+        std::fs::write(&body, "{\"id\":\"pack-2\"}\n").unwrap();
+
+        std::env::set_var("TWIN_WB_DATA_ROOT", &root);
+        let outcome = (|| -> Result<(String, PathBuf), String> {
+            let conn = open_rw(&db_path())?;
+            let pack_conn = Connection::open_with_flags(
+                &pack_db,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .map_err(|e| e.to_string())?;
+            let plan = vec![CopyItem {
+                cid: "pack-2".to_string(),
+                title: "跨机会话".to_string(),
+                src_path: body.clone(),
+            }];
+            let mut map = std::collections::HashMap::new();
+            map.insert("D:/old/ws".to_string(), "D:/本机/新项目".to_string());
+            let mut store = LinkStore::default();
+            let mut rows = Vec::new();
+            let mut files = Vec::new();
+            write_copies(
+                &conn,
+                &mut store,
+                "src-u",
+                "dst-u",
+                &plan,
+                777,
+                &Default::default(),
+                &mut rows,
+                &mut files,
+                Some(&chats),
+                Some(&pack_conn),
+                Some(&map),
+            )?;
+            let cwd: String = conn
+                .query_row("SELECT cwd FROM sessions WHERE id = ?1", [rows[0].as_str()], |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+            Ok((cwd, files[0].clone()))
+        })();
+        std::env::remove_var("TWIN_WB_DATA_ROOT");
+
+        let (cwd, file) = outcome.expect("改工作区路径不应失败");
+        assert_eq!(cwd, "D:/本机/新项目", "行里的 cwd 必须是本机路径");
+        assert!(
+            file.ends_with(Path::new("D-本机-新项目").join(file.file_name().unwrap())),
+            "正文必须落在新路径推导出的目录：{}",
+            file.display()
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

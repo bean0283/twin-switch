@@ -924,6 +924,12 @@ export default function WorkbuddySwitchPage() {
       )}
 
       {/* 手动添加 token：不走授权流程，不消耗 re 额度 */}
+      {/* 官方用量已移到「账号管理」页（与积分概要同屏对照）——
+          这里不能什么都不说：功能"消失"和"坏了"在用户眼里是一样的。 */}
+      <p className="mt-3 text-[11px] text-muted-foreground">
+        官方用量（账单级）已移到「账号管理」页，与积分概要并排对照；本页只保留账号与积分卡。
+      </p>
+
       {/* 数据目录（issue #26）：默认 ~/.workbuddy；C 盘紧张/做过 junction 时手动指过去 */}
       <Dialog open={dirOpen} onOpenChange={(v) => (v ? null : setDirOpen(false))}>
         <DialogContent className="max-w-lg">

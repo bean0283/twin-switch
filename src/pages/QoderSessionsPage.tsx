@@ -28,6 +28,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { SessionPackImportDialog } from "@/components/session-pack-import-dialog";
+import { ConfirmDialog, type ConfirmSpec } from "@/components/confirm-dialog";
 import type { SessionTextHitSession } from "@/lib/trae-types";
 import {
   asError,
@@ -42,6 +43,7 @@ import {
 } from "@/lib/api";
 import { Input } from "@/components/ui/input";
 import { toast } from "sonner";
+import { revealExported } from "@/lib/reveal";
 import { cn } from "@/lib/utils";
 
 type SessionRow = {
@@ -136,6 +138,8 @@ export default function QoderSessionsPage() {
   const [pending, setPending] = useState<SessionRow[]>([]);
   /** 勾选的会话 id（批量删除 / 导出选中用）。 */
   const [selected, setSelected] = useState<Set<string>>(new Set());
+  /** 「未选中就导出全部」的二次确认（该版本整库，误触一次就是几十 MB 明文包）。 */
+  const [confirmExportAll, setConfirmExportAll] = useState<ConfirmSpec | null>(null);
   /** 会话包导入弹窗。 */
   const [packOpen, setPackOpen] = useState(false);
   const [packBusy, setPackBusy] = useState(false);
@@ -291,11 +295,42 @@ export default function QoderSessionsPage() {
       toast.success(ids ? `已导出选中的 ${r.sessions} 个会话` : `已导出 ${r.sessions} 个会话`, {
         description: `${r.filename}（${mb} MB）· 包内含明文对话内容，请妥善保管`,
       });
+      void revealExported(r.path);
     } catch (e) {
       toast.error("导出会话包失败", { description: asError(e) });
     } finally {
       setPackBusy(false);
     }
+  }
+
+  /**
+   * 导出入口：没勾选就导出**该版本全部会话**，先问一句再动手。
+   *
+   * 后端 `ids = None` 是整库（只排已删除），与搜索/工作空间筛选无关。
+   */
+  function askExportPack() {
+    if (selected.size > 0) {
+      void onExportPack();
+      return;
+    }
+    const total = rows.length;
+    const visible = shown.length;
+    setConfirmExportAll({
+      title: `没有勾选会话，将导出全部 ${total} 个`,
+      description: (
+        <>
+          会导出该版本<b>全部 {total} 个会话</b>，包内含明文对话内容。
+          {visible !== total && (
+            <span className="mt-1.5 block">
+              当前筛选只显示 {visible} 个 —— 导出<b>不受筛选影响</b>，仍是全部 {total} 个。
+            </span>
+          )}
+          <span className="mt-1.5 block">只想带走几条，请先在列表里勾选。</span>
+        </>
+      ),
+      confirmLabel: "导出全部",
+      run: () => void onExportPack(),
+    });
   }
 
   const shown = useMemo(() => {
@@ -494,7 +529,7 @@ export default function QoderSessionsPage() {
               <Button
                 variant="outline"
                 size="sm"
-                onClick={() => void onExportPack()}
+                onClick={askExportPack}
                 disabled={packBusy || rows.length === 0}
                 title={
                   selected.size > 0
@@ -1143,6 +1178,8 @@ export default function QoderSessionsPage() {
 
       {/* 会话包导入：目标不是「账号」而是**版本** —— Qoder 的会话没有账号归属字段，
           每个版本各读各的库，所以这里把两个库当成两个落点。 */}
+      <ConfirmDialog spec={confirmExportAll} onClose={() => setConfirmExportAll(null)} />
+
       <SessionPackImportDialog
         open={packOpen}
         onOpenChange={setPackOpen}

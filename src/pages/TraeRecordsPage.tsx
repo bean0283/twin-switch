@@ -34,6 +34,7 @@ import { listen } from "@tauri-apps/api/event";
 import { TraeClientSwitcher, type TraeClientOption } from "@/components/trae-client-switcher";
 import { TraeSessionEditor } from "@/components/trae-session-editor";
 import { SessionLinkGroups } from "@/components/session-link-groups";
+import { ConfirmDialog, type ConfirmSpec } from "@/components/confirm-dialog";
 import {
   SessionPackImportDialog,
   type PackTarget,
@@ -56,6 +57,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import * as api from "@/lib/api";
+import { revealExported } from "@/lib/reveal";
 import { resolveSelectableKey } from "@/lib/trae-client-list";
 import { readStored, STORAGE_PREFIX, writeStored } from "@/lib/storage-keys";
 import { cn } from "@/lib/utils";
@@ -196,6 +198,8 @@ export default function TraeRecordsPage() {
    * 不叫 `selected`：本页已有的 `selected` 是「当前选中的客户端」，同名会撞。
    */
   const [recordSel, setRecordSel] = useState<Set<string>>(new Set());
+  /** 「未选中就导出全部」的二次确认（误触一次就是几十 MB 明文包）。 */
+  const [confirmExportAll, setConfirmExportAll] = useState<ConfirmSpec | null>(null);
 
   // 跨账号关联（同客户端、两个账号之间的会话副本关系）
   const [linkSrcUid, setLinkSrcUid] = useState<string>("");
@@ -461,16 +465,45 @@ export default function TraeRecordsPage() {
         toast.success(
           ids ? `已导出选中的 ${res.sessions} 个会话` : `已导出 ${res.sessions} 个会话`,
           {
-          description: `${res.filename}（${mb} MB）· 包内含明文对话内容，请妥善保管`,
-          action: {
-            label: "打开所在目录",
-            onClick: () => void api.traeRevealPath(res.path),
-          },
+            description: `${res.filename}（${mb} MB）· 包内含明文对话内容，请妥善保管`,
           },
         );
+        // 导出完直接把文件夹弹到用户面前（所有平台统一，见 lib/reveal.ts）。
+        void revealExported(res.path);
       } catch (cause) {
         toast.error("导出会话包失败", { description: api.asError(cause) });
       }
+    });
+  }
+
+  /**
+   * 导出入口：没勾选就导出**该客户端全部会话**，先问一句再动手。
+   *
+   * 后端 `session_ids = None` 走的是该客户端整库（只排 deleted），
+   * 与界面上的搜索/工作空间筛选无关 —— 不确认的话很容易以为导的是眼前这几条。
+   */
+  function askExportPack() {
+    if (recordSel.size > 0) {
+      void onExportPack();
+      return;
+    }
+    const total = sessions?.length ?? 0;
+    const shown = visibleSessions?.length ?? total;
+    setConfirmExportAll({
+      title: `没有勾选会话，将导出全部 ${total} 个`,
+      description: (
+        <>
+          会导出该客户端<b>全部 {total} 个会话</b>，包内含明文对话内容。
+          {shown !== total && (
+            <span className="mt-1.5 block">
+              当前筛选只显示 {shown} 个 —— 导出<b>不受筛选影响</b>，仍是全部 {total} 个。
+            </span>
+          )}
+          <span className="mt-1.5 block">只想带走几条，请先在列表里勾选。</span>
+        </>
+      ),
+      confirmLabel: "导出全部",
+      run: () => void onExportPack(),
     });
   }
 
@@ -481,8 +514,8 @@ export default function TraeRecordsPage() {
         const res = await api.traeExportSession(clientKey, s.id);
         toast.success("已导出会话", {
           description: `${res.filename}（${res.size_kb} KB）\n${res.path}`,
-          action: { label: "打开所在目录", onClick: () => void api.traeRevealPath(res.path) },
         });
+        void revealExported(res.path);
       } catch (cause) {
         toast.error("导出失败", { description: api.asError(cause) });
       }
@@ -1300,7 +1333,7 @@ export default function TraeRecordsPage() {
               <Button
                 variant="outline"
                 size="sm"
-                onClick={() => void onExportPack()}
+                onClick={askExportPack}
                 disabled={busy || !status?.exists || !sessions?.length}
                 title={
                   recordSel.size > 0
@@ -2816,6 +2849,8 @@ export default function TraeRecordsPage() {
       ) : null}
 
       {/* 会话包导入（跨电脑迁移）：选包 → 预检 → 选目标账号 → 写库。 */}
+      <ConfirmDialog spec={confirmExportAll} onClose={() => setConfirmExportAll(null)} />
+
       <SessionPackImportDialog
         open={packOpen}
         onOpenChange={setPackOpen}

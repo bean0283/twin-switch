@@ -70,7 +70,10 @@ pub fn auth_file_path() -> PathBuf {
 
 /// 客户端数据根 `~/.workbuddy`。
 pub fn data_root() -> PathBuf {
-    crate::modules::config::home_dir().join(DATA_ROOT_NAME)
+    // ⚠️ 必须与 `workbuddy_source::data_root()` **同一个出口**：读（列表 / 搜索）认用户手改的
+    // 数据根，写（导入 / 复制 / 会话编辑）却仍写 `~/.workbuddy` 的话，界面上的数字与
+    // 实际落盘位置就分家了（issue #26 的手动数据根就是这么暴露出来的）。
+    crate::modules::workbuddy_source::data_root()
 }
 
 /// 会话正文目录 `~/.workbuddy/projects`。
