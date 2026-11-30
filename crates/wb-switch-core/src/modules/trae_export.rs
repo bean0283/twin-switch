@@ -36,6 +36,81 @@ pub fn decrypted_view_path(client_key: &str) -> PathBuf {
         .join(format!("{client_key}.view.db"))
 }
 
+/// 把**旧位置**的解密副本搬到当前缓存根下（换盘后用）。
+///
+/// 为什么需要单独一个动作：`data_dir(Cache)` 只决定**新文件写到哪里**，不会搬已有文件
+/// （搬几十万文件是另一件事，中途失败会留下半套数据）。但对解密副本来说不搬的代价很实在：
+/// 用户改了缓存目录，Trae 会话页仍显示旧的 1 GB 文件，还得重新解密一次才能用新路径。
+///
+/// 只搬「默认位置 → 当前缓存根」这一个方向，且**目标已存在就跳过**（不覆盖）。
+/// 同盘时 `rename` 是毫秒级；跨盘退化成复制 + 删除。
+pub fn move_decrypted_to_cache_root(client_key: &str) -> Result<serde_json::Value, String> {
+    let old_dir = store_dir().join("trae").join("decrypted");
+    let new_dir = decrypted_db_path(client_key)
+        .parent()
+        .map(|p| p.to_path_buf())
+        .ok_or("无法解析缓存根目录")?;
+    if old_dir == new_dir {
+        return Ok(serde_json::json!({
+            "ok": true, "moved": 0, "bytes": 0,
+            "note": "缓存目录就是默认位置，无需搬移",
+        }));
+    }
+    std::fs::create_dir_all(&new_dir).map_err(|e| format!("创建目标目录失败：{e}"))?;
+
+    let mut moved = 0usize;
+    let mut bytes = 0u64;
+    let mut skipped: Vec<String> = Vec::new();
+    let mut failed: Vec<String> = Vec::new();
+
+    // 只搬这个客户端的两个文件：`<key>.db` 与 `<key>.db.meta.json`。
+    // 不能整目录搬 —— 目录里还有别的客户端的快照，各自可能指向不同缓存根。
+    for name in [
+        format!("{client_key}.db"),
+        format!("{client_key}.db.meta.json"),
+        format!("{client_key}.view.db"),
+    ] {
+        let src = old_dir.join(&name);
+        if !src.is_file() {
+            continue;
+        }
+        let dst = new_dir.join(&name);
+        if dst.exists() {
+            skipped.push(name);
+            continue;
+        }
+        let size = std::fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
+        match std::fs::rename(&src, &dst) {
+            Ok(()) => {
+                moved += 1;
+                bytes += size;
+            }
+            Err(_) => {
+                // 跨盘 rename 会失败（EXDEV）：复制过去再删源。
+                match std::fs::copy(&src, &dst) {
+                    Ok(n) => {
+                        let _ = std::fs::remove_file(&src);
+                        moved += 1;
+                        bytes += n;
+                    }
+                    Err(e) => failed.push(format!("{name}: {e}")),
+                }
+            }
+        }
+    }
+
+    Ok(serde_json::json!({
+        "ok": true,
+        "moved": moved,
+        "bytes": bytes,
+        "skipped": skipped,
+        "failed": failed,
+        "from": old_dir.to_string_lossy(),
+        "to": new_dir.to_string_lossy(),
+        "note": "只搬当前客户端的解密副本；别的客户端的快照各自处理",
+    }))
+}
+
 /// 实时库当前状态的签名。Trae 的库跑在 WAL 模式，**未 checkpoint 前实时库文件字节不变**，
 /// 所以「大小 + mtime + 首页 salt + 首页关键字段」一致 ⇒ 解密快照依然等于 `decrypt(实时库)`。
 #[derive(Debug, Clone, PartialEq, Eq)]

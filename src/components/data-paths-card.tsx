@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { FolderCog, Loader2, RotateCcw, Save } from "lucide-react";
+import { FolderCog, Loader2, MoveRight, RotateCcw, Save } from "lucide-react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
@@ -74,13 +74,47 @@ export function DataPathsCard() {
       const list = (r.paths?.kinds ?? []) as Kind[];
       setKinds(list);
       setDraft(Object.fromEntries(list.map((k) => [k.key, k.current])));
+      const target = list.find((x) => x.key === key)?.current ?? path ?? "";
       toast.success(path ? "目录已更新" : "已恢复默认目录", {
-        description: "只影响新写入的文件；旧目录里的内容需要你自己搬",
+        // ⚠️ 把「实际生效的路径」打出来：以前只说「已更新」，用户看不出到底写没写进去
+        // （2026-11-30 反馈「改了没生效」就是卡在这一步）。
+        description: path
+          ? `新文件将写入 ${target}；旧目录里的不会自动搬`
+          : `已回到默认 ${target}`,
       });
     } catch (e) {
       toast.error("保存失败", { description: api.asError(e).split("\n")[0] });
     } finally {
       setBusy((b) => ({ ...b, [key]: false }));
+    }
+  };
+
+  /** 把旧位置的解密副本搬到当前缓存目录（Trae 国内版 / 国际版都试一次）。 */
+  const moveDecrypted = async () => {
+    setBusy((b) => ({ ...b, "cache-move": true }));
+    try {
+      const out: string[] = [];
+      for (const key of ["trae-cn", "trae-global"]) {
+        try {
+          const r = await api.traeMoveDecrypted(key);
+          if (r.moved > 0) {
+            out.push(`${key}：搬了 ${(r.bytes / 1024 / 1024).toFixed(1)} MB`);
+          } else if (r.failed?.length) {
+            out.push(`${key}：${r.failed.length} 个文件失败`);
+          }
+        } catch {
+          // 没装这个客户端：正常，跳过
+        }
+      }
+      if (out.length) {
+        toast.success("解密副本已搬移", { description: out.join("；") });
+      } else {
+        toast.info("没有需要搬的解密副本", {
+          description: "旧位置已经是空的，或新旧目录相同",
+        });
+      }
+    } finally {
+      setBusy((b) => ({ ...b, "cache-move": false }));
     }
   };
 
@@ -156,6 +190,28 @@ export function DataPathsCard() {
                       保存
                     </Button>
                   </div>
+
+                  {/* 解密副本：换盘后旧的那份不会自己过去（`data_dir` 只管新文件写哪），
+                      而它是最大的一块（实测 1 GB）。不搬的话会话页仍指着旧路径、还得重新解密一次。 */}
+                  {k.key === "cache" && k.custom ? (
+                    <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
+                      <span>旧位置的解密副本不会自动搬（Trae 那份实测 1 GB）</span>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="h-7"
+                        disabled={!!busy["cache-move"]}
+                        onClick={() => void moveDecrypted()}
+                      >
+                        {busy["cache-move"] ? (
+                          <Loader2 className="size-3 animate-spin" />
+                        ) : (
+                          <MoveRight className="size-3" />
+                        )}
+                        搬到新目录
+                      </Button>
+                    </div>
+                  ) : null}
                 </div>
               ))}
             </div>

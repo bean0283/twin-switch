@@ -2374,6 +2374,15 @@ pub async fn data_paths_set(kind: String, path: Option<String>) -> Result<Value,
     .await?
 }
 
+/// 换缓存盘之后，把**旧位置**的解密副本搬到新目录（不搬就得重新解密一次）。
+#[tauri::command]
+pub async fn trae_move_decrypted(client_key: String) -> Result<Value, String> {
+    off_main(move || {
+        wb_switch_core::modules::trae_export::move_decrypted_to_cache_root(&client_key)
+    })
+    .await?
+}
+
 /// WorkBuddy：官方请求用量（近 N 天，按天 × 模型）。
 ///
 /// 这是**账单级**数据（逐条请求的积分消耗），不是我们自己的快照相减估算。

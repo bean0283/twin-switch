@@ -265,6 +265,26 @@ export function traeExportPack(clientKey: string): Promise<{
  *
  * 只校验「目录存在」；是否为可用数据根看返回的 `available` / `hasProjects` / `hasDb`。
  */
+/**
+ * 换缓存盘之后，把**旧位置**的解密副本搬到新目录。
+ *
+ * `data_dir(Cache)` 只决定新文件写到哪里，不会搬已有文件；不搬的代价是 Trae 会话页
+ * 仍指着旧位置那 1 GB，而且下次读会话要重新解密一遍。
+ */
+export function traeMoveDecrypted(clientKey: string): Promise<{
+  ok: boolean;
+  moved: number;
+  bytes: number;
+  skipped?: string[];
+  failed?: string[];
+  from?: string;
+  to?: string;
+  note?: string;
+  error?: string;
+}> {
+  return invoke("trae_move_decrypted", { clientKey });
+}
+
 /** 数据目录：缓存 / 备份 / 导出 / 回收站 的默认值与当前值（核心数据不在此列）。 */
 export function dataPathsGet(): Promise<{
   ok: boolean;

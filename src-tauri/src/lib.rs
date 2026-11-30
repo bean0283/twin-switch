@@ -490,6 +490,7 @@ pub fn run() {
             commands::workbuddy_import_local,
             commands::data_paths_get,
             commands::data_paths_set,
+            commands::trae_move_decrypted,
             commands::trae_official_usage,
             commands::workbuddy_official_usage,
             commands::workbuddy_data_root_get,
