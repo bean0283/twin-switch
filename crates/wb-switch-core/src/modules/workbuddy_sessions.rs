@@ -30,7 +30,7 @@ use crate::modules::{
     workbuddy_accounts, workbuddy_auth, workbuddy_source, workbuddy_switch, workbuddy_vault,
 };
 use rusqlite::types::Value as SqlValue;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -158,30 +158,112 @@ pub(crate) fn target_columns(conn: &Connection) -> Result<Vec<String>, String> {
 
 /// 复制行的列值改写规则。
 ///
-/// `group_id` / `group_title` 置空是**推断**：客户端用这两列做会话分组展示，
-/// 副本是独立会话，沿用源值会让客户端把副本与源混进同一组（本机 `sessions` 表实测
-/// 确实有这两列）。置空不影响会话本身，只影响分组归属。
+/// `space_id`：**不能照抄源值**（2026-11-15 修复）。`spaces` 表按 `user_id` 归属，
+/// 同一工作区在每个账号下是不同的 space id；照抄会让副本挂在别人账号的空间上，
+/// 客户端空间视图按「本账号 spaces 表」过滤 ⇒ 这些行全部隐身
+/// （实测：寰宇 6 个 twin-switch 会话同步过去只显示 1 个，其余 5 个全消失）。
 ///
-/// `space_id` 置空是**修复**（2026-11-15）：`spaces` 表按 `user_id` 归属，同一工作区
-/// 在每个账号下是不同的 space id。把源账号的 `space_id` 原样抄进副本，副本会挂在
-/// 别人账号的空间上——客户端空间视图按「本账号 spaces 表」过滤，这些行全部隐身
-/// （实测：寰宇 6 个 twin-switch 会话同步过去只显示 1 个，其余 5 个全部消失）。
-/// 置空后客户端启动 seed 时会按 `cwd` 自动补挂**本账号**的空间（已实测验证）。
+/// 但直接置空又会让会话**掉出分组**（2026-11-30 用户反馈：分组不同步，只有内容过来了）。
+/// 所以现在改成「先按名字映射到目标账号的空间」—— 见 [`map_space_for_target`]：
+/// 目标账号有同名空间就复用，没有就复制一份。映射不到（源本来没分组 / 空间已删）
+/// 才置空，交给客户端按 `cwd` 自己补挂。
+///
+/// `group_id` / `group_title`：**原样保留**。早先置空的理由是「怕副本与源混进同一组」，
+/// 但分组只在**单个账号的侧栏**里展示，副本和源本来就不同账号、不会同时出现。
+/// 置空反而把用户手工分好的组丢掉（同一条 `2026-11-30` 反馈）。
 fn override_value(
     col: &str,
     value: &SqlValue,
     new_cid: &str,
     target_uid: &str,
     now: i64,
+    space_id: &SqlValue,
 ) -> SqlValue {
     match col {
         "id" => SqlValue::Text(new_cid.to_string()),
         "user_id" => SqlValue::Text(target_uid.to_string()),
         "created_at" | "updated_at" | "last_activity_at" => SqlValue::Integer(now),
         "deleted_at" => SqlValue::Null,
-        "group_id" | "group_title" | "space_id" => SqlValue::Null,
+        "space_id" => space_id.clone(),
         _ => value.clone(),
     }
+}
+
+/// 把源账号的空间映射到目标账号：同名复用，没有就复制一份。
+///
+/// 返回 `Ok(None)` 表示「源会话本来就没有分组」或「源空间已删除」——
+/// 那种情况下副本该落在「未分组」，而不是硬造一个空组。
+///
+/// ⚠️ 只在**同名**时复用。用户可能在两个账号下建了同名但不同用途的空间，但那种情况
+/// 无法从数据上区分（`spaces` 里只有 name 和文件夹路径）；按名字合并是可预期的最优解，
+/// 也是客户端自己的语义（侧栏按名字显示）。
+pub(crate) fn map_space_for_target(
+    conn: &Connection,
+    src_conn: Option<&Connection>,
+    src_space: Option<&str>,
+    target_uid: &str,
+    now: i64,
+) -> Result<Option<String>, String> {
+    let Some(sid) = src_space.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    // ⚠️ 跨机导入时源空间在**包库**里（`src_conn`），不在目标库里 —— 用错库查必然 None，
+    // 副本就会挂着空 space_id 落进「未分组」，客户端再按 cwd 自动建一个以目录名命名的空间
+    // （用户看到的 `2026_11_27_14-56-54` 就是这么来的，2026-11-30 实测）。
+    let src_db = src_conn.unwrap_or(conn);
+    // ⚠️ 旧会话包 / 精简库里可能没有 `spaces` 表（包只导 `sessions`）。
+    // 那种情况不是错误，只是「这份数据没有分组信息」—— 当成未分组，别让导入整单失败。
+    if !table_exists(src_db, "spaces") || !table_exists(conn, "spaces") {
+        return Ok(None);
+    }
+    // 源空间行。`deleted_at = -1` 才是活的（这张表的删除标记用 -1 表示未删，与
+    // sessions 的 NULL 不同 —— 两套语义都实测确认过）。
+    let src = src_db
+        .query_row(
+            "select name, create_folder_path, sort_order, device_id, pinned
+             from spaces where id = ?1 and deleted_at = -1",
+            [sid],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| format!("读取源空间失败：{e}"))?;
+    let Some((name, folder, sort, device, pinned)) = src else {
+        return Ok(None);
+    };
+    if name.trim().is_empty() {
+        return Ok(None);
+    }
+
+    let existing: Option<String> = conn
+        .query_row(
+            "select id from spaces where user_id = ?1 and name = ?2 and deleted_at = -1 limit 1",
+            rusqlite::params![target_uid, name],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("查询目标账号同名空间失败：{e}"))?;
+    if let Some(id) = existing {
+        return Ok(Some(id));
+    }
+
+    let new_id = uuid::Uuid::new_v4().to_string();
+    conn.execute(
+        "insert into spaces (
+            id, user_id, device_id, name, create_folder_path, pinned, sort_order,
+            status, transport, deleted_at, created_at, updated_at, source_kind
+         ) values (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', 'local', -1, ?8, ?8, 'copied')",
+        rusqlite::params![new_id, target_uid, device, name, folder, pinned, sort, now],
+    )
+    .map_err(|e| format!("为目标账号创建同名空间失败：{e}"))?;
+    Ok(Some(new_id))
 }
 
 /// 把源行按「目标表列 ∩ 源行列」写成新行。
@@ -197,8 +279,13 @@ pub(crate) fn insert_copy_row(
     target_uid: &str,
     now: i64,
     cwd_override: Option<&str>,
+    space_override: Option<&str>,
 ) -> Result<(), String> {
     let cols = target_columns(conn)?;
+    let space_val = match space_override.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(id) => SqlValue::Text(id.to_string()),
+        None => SqlValue::Null,
+    };
     let mut names: Vec<String> = Vec::with_capacity(cols.len());
     let mut vals: Vec<SqlValue> = Vec::with_capacity(cols.len());
     for col in &cols {
@@ -206,7 +293,7 @@ pub(crate) fn insert_copy_row(
             continue;
         };
         names.push(col.clone());
-        let mut v = override_value(col, value, new_cid, target_uid, now);
+        let mut v = override_value(col, value, new_cid, target_uid, now, &space_val);
         if col == "cwd" {
             if let Some(cwd) = cwd_override.map(str::trim).filter(|s| !s.is_empty()) {
                 v = SqlValue::Text(cwd.to_string());
@@ -1125,7 +1212,30 @@ fn write_copies(
         std::fs::write(&dest, text.as_bytes())
             .map_err(|e| format!("写入副本正文失败: {e}"))?;
         done_files.push(dest.clone());
-        insert_copy_row(conn, &src_row, &new_cid, target_uid, now, new_cwd.as_deref())?;
+        // 分组同步（2026-11-30）：算目标账号该挂哪个空间 —— 同名复用 / 没有就建。
+        let src_space = src_row
+            .iter()
+            .find(|(c, _)| c == "space_id")
+            .and_then(|(_, v)| match v {
+                SqlValue::Text(t) if !t.trim().is_empty() => Some(t.clone()),
+                _ => None,
+            });
+        let space_id = map_space_for_target(
+            conn,
+            src_conn,
+            src_space.as_deref(),
+            target_uid,
+            now,
+        )?;
+        insert_copy_row(
+            conn,
+            &src_row,
+            &new_cid,
+            target_uid,
+            now,
+            new_cwd.as_deref(),
+            space_id.as_deref(),
+        )?;
         done_rows.push(new_cid.clone());
         // 写后校验：新行必须存在、归属目标账号、未删除；改过 cwd 的连 cwd 一起核。
         match row_owner(conn, &new_cid) {
@@ -2973,12 +3083,13 @@ mod tests {
     }
 
     #[test]
-    fn copy_row_rewrites_identity_and_clears_group() {
+    fn copy_row_rewrites_identity_keeps_group_and_takes_space() {
         let dir = temp_dir("copyrow");
         let db = make_db(&dir);
         let conn = Connection::open(&db).unwrap();
         let src = read_source_row(&conn, "aaa").unwrap().expect("源行应存在");
-        insert_copy_row(&conn, &src, "new-id", "u2", 12345, None).unwrap();
+        // 显式给一个「目标账号的空间」：模拟 map_space_for_target 的结果。
+        insert_copy_row(&conn, &src, "new-id", "u2", 12345, None, Some("space-of-u2")).unwrap();
 
         let owner = row_owner(&conn, "new-id").expect("副本应存在且未删除");
         assert_eq!(owner, "u2");
@@ -2991,10 +3102,15 @@ mod tests {
             .unwrap();
         assert_eq!(title, "标题A", "正文内容列必须原样保留");
         assert_eq!(updated, 12345, "时间戳必须刷新为写入时刻");
-        assert_eq!(group, None, "副本的分组必须置空，避免与源会话混组");
         assert_eq!(
-            space, None,
-            "副本的 space_id 必须置空：spaces 按 user_id 归属，跨账号照抄会让副本在客户端空间视图隐身"
+            group.as_deref(),
+            Some("g1"),
+            "group_id 必须保留：分组只在单个账号的侧栏展示，副本与源不同账号、不会同时出现"
+        );
+        assert_eq!(
+            space.as_deref(),
+            Some("space-of-u2"),
+            "space_id 必须换成目标账号自己的空间 id（不能照抄源值，否则客户端空间视图里隐身）"
         );
 
         // 源行必须一字未改。
@@ -3004,14 +3120,120 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 分组同步的三条规则：同名复用 / 没有就建 / 源没分组就不建。
+    #[test]
+    fn map_space_reuses_or_creates_by_name() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE spaces (
+                id TEXT PRIMARY KEY, user_id TEXT NOT NULL, device_id TEXT NOT NULL,
+                name TEXT NOT NULL, primary_folder_path TEXT, create_folder_path TEXT,
+                pinned INTEGER NOT NULL DEFAULT 0, sort_order INTEGER,
+                status TEXT NOT NULL DEFAULT 'active', transport TEXT NOT NULL DEFAULT 'local',
+                conversation_origin TEXT, deleted_at INTEGER NOT NULL DEFAULT -1,
+                created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+                source_kind TEXT, last_activity_at INTEGER
+            );",
+        )
+        .unwrap();
+        // 源账号的「cad」空间
+        conn.execute(
+            "INSERT INTO spaces (id,user_id,device_id,name,create_folder_path,pinned,sort_order,deleted_at,created_at,updated_at,source_kind)
+             VALUES ('sp-src','u1','dev','cad','D:/cad',1,3,-1,1,1,'seed')",
+            [],
+        )
+        .unwrap();
+
+        // ① 目标账号没有同名空间 → 新建一份，字段照抄
+        let a = map_space_for_target(&conn, None, Some("sp-src"), "u2", 999).unwrap();
+        let a = a.expect("应当新建一个空间");
+        assert_ne!(a, "sp-src", "不能复用源账号的空间 id");
+        let (uid, name, folder, pinned, deleted, kind): (String, String, Option<String>, i64, i64, Option<String>) =
+            conn.query_row(
+                "SELECT user_id,name,create_folder_path,pinned,deleted_at,source_kind FROM spaces WHERE id=?1",
+                [&a],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .unwrap();
+        assert_eq!(uid, "u2");
+        assert_eq!(name, "cad", "空间名必须照抄，用户看到的分组名才一致");
+        assert_eq!(folder.as_deref(), Some("D:/cad"));
+        assert_eq!(pinned, 1, "置顶状态一起带过去");
+        assert_eq!(deleted, -1, "新建的空间必须是活的（这张表用 -1 表示未删）");
+        assert_eq!(kind.as_deref(), Some("copied"), "来源标成 copied，便于以后区分");
+
+        // ② 再映射一次 → 复用刚才那个（幂等，不会建第二个）
+        let b = map_space_for_target(&conn, None, Some("sp-src"), "u2", 1000).unwrap();
+        assert_eq!(b.as_deref(), Some(a.as_str()), "同名空间必须复用");
+        let n: i64 = conn
+            .query_row("SELECT count(*) FROM spaces WHERE user_id='u2'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1, "不该重复建空间");
+
+        // ③ 源会话没有分组 → 不建任何东西
+        assert!(map_space_for_target(&conn, None, None, "u2", 1).unwrap().is_none());
+        assert!(map_space_for_target(&conn, None, Some("  "), "u2", 1).unwrap().is_none());
+
+        // ④ 源空间已被删除 → 当成没有分组
+        assert!(map_space_for_target(&conn, None, Some("not-exist"), "u2", 1).unwrap().is_none());
+    }
+
+    /// 跨机导入：源空间在**包库**里，目标库没有 —— 必须从源库读、在目标库建。
+    ///
+    /// 这是 2026-11-30 那个「分组名变成时间戳」的直接回归测试：
+    /// 用错库查源空间会得到 None，副本落进未分组，客户端随后按 cwd 建一个目录名空间。
+    #[test]
+    fn map_space_reads_source_from_pack_conn() {
+        let schema = "CREATE TABLE spaces (
+            id TEXT PRIMARY KEY, user_id TEXT NOT NULL, device_id TEXT NOT NULL,
+            name TEXT NOT NULL, primary_folder_path TEXT, create_folder_path TEXT,
+            pinned INTEGER NOT NULL DEFAULT 0, sort_order INTEGER,
+            status TEXT NOT NULL DEFAULT 'active', transport TEXT NOT NULL DEFAULT 'local',
+            conversation_origin TEXT, deleted_at INTEGER NOT NULL DEFAULT -1,
+            created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+            source_kind TEXT, last_activity_at INTEGER
+        );";
+        // 目标库（本机实时库）：一开始没有任何空间
+        let target = Connection::open_in_memory().unwrap();
+        target.execute_batch(schema).unwrap();
+        // 包库：只有源账号那个「cad插件组」
+        let pack = Connection::open_in_memory().unwrap();
+        pack.execute_batch(schema).unwrap();
+        pack.execute(
+            "INSERT INTO spaces (id,user_id,device_id,name,create_folder_path,deleted_at,created_at,updated_at,source_kind)
+             VALUES ('sp-in-pack','src-uid','dev','cad插件组','D:/spaces/x',-1,1,1,'user')",
+            [],
+        )
+        .unwrap();
+
+        let got = map_space_for_target(&target, Some(&pack), Some("sp-in-pack"), "dst-uid", 5000)
+            .unwrap()
+            .expect("应当为目标账号建一个同名空间");
+        let (name, uid): (String, String) = target
+            .query_row("SELECT name,user_id FROM spaces WHERE id=?1", [&got], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(name, "cad插件组", "分组名必须照抄源库里的名字，不能变成目录名");
+        assert_eq!(uid, "dst-uid");
+
+        // 对照：用错库（只给目标库当源）必然拿不到 —— 防止以后再写回这个 bug
+        assert!(
+            map_space_for_target(&target, None, Some("sp-in-pack"), "dst-uid", 6000)
+                .unwrap()
+                .is_none(),
+            "目标库里没有这个 space id，不传 src_conn 就应当返回 None"
+        );
+    }
+
     #[test]
     fn duplicate_uuid_insert_fails_instead_of_overwriting() {
         let dir = temp_dir("dupid");
         let db = make_db(&dir);
         let conn = Connection::open(&db).unwrap();
         let src = read_source_row(&conn, "aaa").unwrap().unwrap();
-        insert_copy_row(&conn, &src, "new-id", "u2", 1, None).unwrap();
-        let err = insert_copy_row(&conn, &src, "new-id", "u2", 2, None).unwrap_err();
+        insert_copy_row(&conn, &src, "new-id", "u2", 1, None, None).unwrap();
+        let err = insert_copy_row(&conn, &src, "new-id", "u2", 2, None, None).unwrap_err();
         assert!(!err.is_empty(), "同 id 二次插入必须失败，不能悄悄覆盖");
         let n: i64 = conn
             .query_row("SELECT COUNT(*) FROM sessions WHERE id='new-id'", [], |r| r.get(0))

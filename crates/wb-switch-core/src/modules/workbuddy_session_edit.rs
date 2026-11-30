@@ -1671,7 +1671,26 @@ fn edit_save_inner(
                 }
             }
             let now = now_ms();
-            wbs::insert_copy_row(&conn, &src_row, &new_cid, &dest_uid, now, None)?;
+            // 「另存为副本」同样要把分组带过去（2026-11-30）：源会话在哪个空间，
+            // 副本就跟到目标账号的同名空间里；目标没有就去建一个。
+            let src_space = src_row
+                .iter()
+                .find(|(c, _)| c == "space_id")
+                .and_then(|(_, v)| match v {
+                    rusqlite::types::Value::Text(t) if !t.trim().is_empty() => Some(t.clone()),
+                    _ => None,
+                });
+            let space_id =
+                wbs::map_space_for_target(&conn, None, src_space.as_deref(), &dest_uid, now)?;
+            wbs::insert_copy_row(
+                &conn,
+                &src_row,
+                &new_cid,
+                &dest_uid,
+                now,
+                None,
+                space_id.as_deref(),
+            )?;
             new_cid.clone()
         }
     };

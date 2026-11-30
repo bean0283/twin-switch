@@ -99,6 +99,32 @@ pub fn export_pack(
                 [],
             )
             .map_err(|e| format!("复制 sessions 行失败: {e}"))?;
+        // 1b) 分组（spaces）：把选中会话引用到的空间行一起打进去。
+        //
+        // ⚠️ 不带这一步，跨机导入时分组**必然丢失**：包里没有源空间的 name / 文件夹路径，
+        //    目标机无法据此重建同名分组，副本会被客户端按 cwd 自动挂到一个以目录名命名的
+        //    新空间上（用户实测看到的是 `2026_11_27_14-56-54` 而不是自己的「cad插件组」）。
+        //
+        // 只带「被这些会话引用到的」空间，不整表搬 —— 包是给用户传的，多带无关分组没意义。
+        let spaces_ddl: Option<String> = pack
+            .query_row(
+                "SELECT sql FROM src.sqlite_master WHERE type='table' AND name='spaces'",
+                [],
+                |r| r.get(0),
+            )
+            .ok();
+        if let Some(ddl) = spaces_ddl {
+            let stmt = ddl.replacen("CREATE TABLE", "CREATE TABLE IF NOT EXISTS", 1);
+            if pack.execute_batch(&stmt).is_ok() {
+                let _ = pack.execute(
+                    "INSERT INTO main.spaces SELECT * FROM src.spaces WHERE id IN (
+                         SELECT DISTINCT space_id FROM main.sessions
+                         WHERE space_id IS NOT NULL AND space_id <> ''
+                     )",
+                    [],
+                );
+            }
+        }
         let _ = pack.execute_batch("DETACH DATABASE src");
         n
     };
@@ -114,7 +140,7 @@ pub fn export_pack(
         source_uid: None,
         sessions: Vec::new(),
         workspaces: Vec::new(),
-        tables: vec!["sessions".to_string()],
+        tables: vec!["sessions".to_string(), "spaces".to_string()],
         kind: "workbuddy".to_string(),
     };
     let mut uids: Vec<String> = Vec::new();
