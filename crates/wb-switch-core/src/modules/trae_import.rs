@@ -31,7 +31,6 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use crate::modules::config::store_dir;
 use crate::modules::trae_decrypt::{
     decrypt_database, decrypt_page, derive_mac_key, hex_to_bytes, verify_page1_hmac,
 };
@@ -2037,9 +2036,7 @@ pub fn heal_session_projects(client_key: &str, on_log: Option<&dyn Fn(&str)>) ->
     }
 
     // 2) 实时库 → 明文副本（合并 WAL，保证看到客户端刚写入的状态）
-    let work = store_dir()
-        .join("trae")
-        .join("heal_tmp")
+    let work = crate::modules::trae_export::work_dir("heal_tmp")
         .join(format!("{client_key}-{}", chrono::Local::now().timestamp()));
     std::fs::create_dir_all(&work).map_err(|e| format!("创建工作目录失败: {e}"))?;
     let orig_plain = work.join("live-orig.db");
@@ -2327,9 +2324,7 @@ pub fn heal_project_uid(client_key: &str, on_log: Option<&dyn Fn(&str)>) -> Resu
     }
 
     // 3) 实时库 → 明文副本（合并 WAL，别丢掉客户端刚写的内容）
-    let work = store_dir()
-        .join("trae")
-        .join("heal_uid_tmp")
+    let work = crate::modules::trae_export::work_dir("heal_uid_tmp")
         .join(format!("{client_key}-{}", chrono::Local::now().timestamp()));
     std::fs::create_dir_all(&work).map_err(|e| format!("创建工作目录失败: {e}"))?;
     let orig_plain = work.join("live-orig.db");
@@ -2596,9 +2591,7 @@ pub fn heal_zero_token_usage(
     }
 
     // 2) 实时库 → 明文副本（含 WAL 合并；否则回写后会丢掉客户端刚写入的内容）
-    let work = store_dir()
-        .join("trae")
-        .join("usage_heal_tmp")
+    let work = crate::modules::trae_export::work_dir("usage_heal_tmp")
         .join(format!("{client_key}-{}", chrono::Local::now().timestamp()));
     std::fs::create_dir_all(&work).map_err(|e| format!("创建工作目录失败：{e}"))?;
     let orig_plain = work.join("live-orig.db");
@@ -3298,9 +3291,7 @@ pub fn apply_sql(
         Err(e) => return Err(e),
     };
 
-    let work = store_dir()
-        .join("trae")
-        .join("sql_tmp")
+    let work = crate::modules::trae_export::work_dir("sql_tmp")
         .join(format!("{client_key}-{}", chrono::Local::now().timestamp()));
     std::fs::create_dir_all(&work).map_err(|e| format!("创建工作目录失败：{e}"))?;
     let orig_plain = work.join("live-orig.db");
@@ -3429,9 +3420,7 @@ pub fn clone_session_diag(
         Err(e) => return Err(e),
     };
 
-    let work = store_dir()
-        .join("trae")
-        .join("clone_diag")
+    let work = crate::modules::trae_export::work_dir("clone_diag")
         .join(format!("{client_key}-{}", chrono::Local::now().timestamp()));
     std::fs::create_dir_all(&work).map_err(|e| format!("创建工作目录失败：{e}"))?;
     let orig_plain = work.join("live-orig.db");
@@ -4105,9 +4094,7 @@ fn import_sessions_from(
     //
     // ⚠️ 这里解出的是**原库明文**（orig），要原样保留到第 4 步：增量回写靠它做字节比对，
     // 才能免掉「再解密一遍原密文」这一整轮开销。真正用来改数据的是它的**副本** plain。
-    let work = store_dir()
-        .join("trae")
-        .join("import_tmp")
+    let work = crate::modules::trae_export::work_dir("import_tmp")
         .join(format!("{dst_client_key}-{}.db", chrono::Local::now().timestamp()));
     std::fs::create_dir_all(work.parent().unwrap_or(Path::new(".")))
         .map_err(|e| format!("创建工作目录失败: {e}"))?;
@@ -4444,8 +4431,10 @@ fn import_sessions_from(
 /// 多组时**先把所有组校验完**再动写，任何一组不合规则整体放弃 ——
 /// 绝不做「前两组成功、第三组失败」的局部产物。
 ///
-/// `group_id`：关联组 id；`direction`：`"sourceToTarget"` 或 `"targetToSource"`，
-/// 表示**把哪一端当作最新**去覆盖另一端。
+/// `group_id`：关联组 id；`direction`：`"sourceToTarget"` / `"targetToSource"`，
+/// 表示**把哪一端当作最新**去覆盖另一端；也接受 `"from:<uid>"` =
+/// 「以这个账号的副本为准，覆盖组内其它**全部**成员」（多账号关联组用这条，
+/// 见 [`plan_pairs`]——两端写法表达不出第三份）。
 pub fn sync_group(
     client_key: &str,
     group_id: &str,
@@ -4457,15 +4446,30 @@ pub fn sync_group(
         &[(group_id.to_string(), direction.to_string())],
         on_log,
     )?;
+    // ⚠️ 一组可能写出多对（`from:<uid>` 覆盖组内全部其它副本），
+    // 所以 keptSid / removedRows / writtenRows 都是**合计口径**，并附逐份 `groups[]`。
+    // 界面文案据 `count` 说「覆盖 N 份」，别把第一份的数字当成全部。
     let g = &r.outcomes[0];
+    let kept_sid = if r.outcomes.len() == 1 {
+        json!(g.kept_sid)
+    } else {
+        Value::Null
+    };
     Ok(json!({
         "ok": true,
         "groupId": g.group_id,
         "direction": g.direction,
-        "keptSid": g.kept_sid,
+        "keptSid": kept_sid,
         "fromSid": g.from_sid,
-        "removedRows": g.removed_rows,
-        "writtenRows": g.written_rows,
+        "count": r.outcomes.len(),
+        "removedRows": r.outcomes.iter().map(|o| o.removed_rows).sum::<usize>(),
+        "writtenRows": r.outcomes.iter().map(|o| o.written_rows).sum::<usize>(),
+        "groups": r.outcomes.iter().map(|o| json!({
+            "keptSid": o.kept_sid,
+            "fromSid": o.from_sid,
+            "removedRows": o.removed_rows,
+            "writtenRows": o.written_rows,
+        })).collect::<Vec<_>>(),
         "pages": r.pages,
         "relaunched": r.relaunched,
         "backupDir": if r.backup_mode == "skipped" { Value::Null } else { json!(r.backup_dir.to_string_lossy()) },
@@ -4568,8 +4572,101 @@ fn plan_roles(
     match direction {
         "sourceToTarget" => Ok((src_uid, src_sid, tgt_uid, tgt_sid)),
         "targetToSource" => Ok((tgt_uid, tgt_sid, src_uid, src_sid)),
-        other => Err(format!("未知同步方向: {other}")),
+        other => Err(format!(
+            "同步方向「{other}」不被识别（只认 sourceToTarget / targetToSource / from:<uid> / from:<uid>@<uid>）"
+        )),
     }
+}
+
+/// 「以谁为准」→ **成对清单**（每组可能不止一对）。
+///
+/// `direction` 的三种写法：
+/// * `sourceToTarget` / `targetToSource`：按关联组的规范角色（`linked_at` 最早的为源），
+///   只在**两端**之间同步 —— 切号后的分叉提醒走这条。
+/// * `from:<uid>`：显式指定「以这个账号的副本为准」，一次覆盖组内**其它全部**成员。
+/// * `from:<uid>@<uid>`：以第一个为准，**只覆盖第二个这一份**（切号时用：
+///   把当前账号的内容写到要切过去的那个账号，不牵连组里的第三份）。
+///
+/// ⚠️⚠️ 为什么必须有 `from:`：3 份以上的关联组用两端写法表达不出「以第三份为准」，
+/// 而 `group_members` 里唯一的 `role == "target"` 只是**列表里第一个非源成员** ——
+/// 旧实现 `.find(role == "target")` 会把第三个账号静默漏掉（点了「同步」看着成功、
+/// 那份却仍是旧的）。
+///
+/// ⚠️⚠️ 为什么必须有 `@` 这一半：切号流程曾经传 `to_target`，而这里只认两端方向词 ⇒
+/// 100% 报「未知同步方向: to_target」，一组都没同步，可「新建副本」那条路照常成功，
+/// 界面于是出现「切换成功 / 但会话没同步上」这种自相矛盾的提示（2026-12-01 用户截图）。
+/// 切号时必须精确到「源 → 目标这一份」，不能用 `from:` 波及第三份。
+fn plan_pairs(
+    client_key: &str,
+    links: &[crate::modules::trae_session_links::GroupMemberView],
+    direction: &str,
+) -> Result<Vec<(String, String, String, String)>, String> {
+    if let Some(want) = direction.strip_prefix("from:") {
+        let (from_part, kept_part) = match want.split_once('@') {
+            Some((f, k)) => (f.trim(), Some(k.trim())),
+            None => (want.trim(), None),
+        };
+        if from_part.is_empty() {
+            return Err("同步方向缺少账号 uid（应为 from:<uid> 或 from:<uid>@<uid>）".into());
+        }
+        let from = find_member(client_key, links, from_part)
+            .ok_or_else(|| format!("这个账号（{from_part}）不在这条关联里，刷新后再试"))?;
+        // 指定了「只覆盖哪一份」就只写它；没指定就覆盖其它全部。
+        let kepts: Vec<&crate::modules::trae_session_links::GroupMemberView> = match kept_part {
+            Some(k) => {
+                if k.is_empty() {
+                    return Err("同步方向里的目标账号是空的（from:<uid>@<uid>）".into());
+                }
+                let kept = find_member(client_key, links, k)
+                    .ok_or_else(|| format!("目标账号（{k}）不在这条关联里，刷新后再试"))?;
+                vec![kept]
+            }
+            None => links.iter().filter(|m| m.uid != from.uid).collect(),
+        };
+        let pairs: Vec<(String, String, String, String)> = kepts
+            .into_iter()
+            .filter(|m| m.uid != from.uid)
+            .map(|m| {
+                (
+                    from.uid.clone(),
+                    from.session_id.clone(),
+                    m.uid.clone(),
+                    m.session_id.clone(),
+                )
+            })
+            .collect();
+        if pairs.is_empty() {
+            return Err("组里只有这一份副本（或来源与目标是同一份），没有可覆盖的对象".into());
+        }
+        return Ok(pairs);
+    }
+    let (src_uid, src_sid) = links
+        .iter()
+        .find(|m| m.role == "source")
+        .map(|m| (m.uid.clone(), m.session_id.clone()))
+        .ok_or("关联组缺少源成员")?;
+    let (tgt_uid, tgt_sid) = links
+        .iter()
+        .find(|m| m.role == "target")
+        .map(|m| (m.uid.clone(), m.session_id.clone()))
+        .ok_or("关联组缺少目标成员")?;
+    Ok(vec![plan_roles(src_uid, src_sid, tgt_uid, tgt_sid, direction)?])
+}
+
+/// 在组成员里按 uid 找一个，**容忍两种 uid 写法**（内部 id ↔ 库内真实 uid）。
+///
+/// 比较口径只有 [`trae_session_links::uid_aliases`] 一处（切号时前端传哪种都可能）。
+/// 返回的成员仍是 store 里的原始 uid —— 后续归属校验要用它，不许拿请求里的写法替代。
+fn find_member<'a>(
+    client_key: &str,
+    links: &'a [crate::modules::trae_session_links::GroupMemberView],
+    want: &str,
+) -> Option<&'a crate::modules::trae_session_links::GroupMemberView> {
+    if let Some(m) = links.iter().find(|m| m.uid == want) {
+        return Some(m);
+    }
+    let alts = crate::modules::trae_session_links::uid_aliases(client_key, want);
+    links.iter().find(|m| alts.iter().any(|a| a == &m.uid))
 }
 
 fn sync_groups_inner(
@@ -4602,6 +4699,12 @@ fn sync_groups_inner_ex(
 
     // 归属校验只读一次会话库 —— 别每组调两次 `session_owner_uid`，
     // 那会按组数重复整库解密（N 组 ⇒ 2N 次全量解密）。
+    //
+    // ⚠️⚠️ 读之前必须先把快照刷新到实时库：这里拿旧快照去判「会话还在不在预期账号下」，
+    // 会把刚同步过的会话判成错位并整批中止；反过来也可能放过已经改归属的数据。
+    // 刷不出来就中止 —— 这是写库操作，不能拿过期数据做依据。
+    crate::modules::trae_export::ensure_decrypted(client_key, None)
+        .map_err(|e| format!("刷新会话快照失败，已中止同步（不会改动任何数据）：{e}"))?;
     let probe = open_decrypted(client_key).map_err(|e| format!("打开会话库失败: {e}"))?;
     let owner_of = |sid: &str| -> Option<String> {
         let v: rusqlite::types::Value = probe
@@ -4621,56 +4724,53 @@ fn sync_groups_inner_ex(
 
     let mut plans: Vec<SyncPlan> = Vec::with_capacity(requests.len());
     for (group_id, direction) in requests {
-        if plans.iter().any(|p| p.group_id == *group_id) {
-            return Err(format!("关联组 {group_id} 重复出现在本次同步里"));
-        }
-        // 1) 定位关联组的两端成员
+        // 1) 定位关联组的成员（多账号组的成员数可以 > 2）
         let links = crate::modules::trae_session_links::group_members(client_key, group_id)?
             .ok_or_else(|| format!("没有找到关联组 {group_id}"))?;
-        let (src_uid, src_sid) = links
-            .iter()
-            .find(|m| m.role == "source")
-            .map(|m| (m.uid.clone(), m.session_id.clone()))
-            .ok_or("关联组缺少源成员")?;
-        let (tgt_uid, tgt_sid) = links
-            .iter()
-            .find(|m| m.role == "target")
-            .map(|m| (m.uid.clone(), m.session_id.clone()))
-            .ok_or("关联组缺少目标成员")?;
-
-        // 「新的一端」= 保留它的内容；「旧的一端」= 被覆盖，但**占据会话 id 与账号归属**。
-        let (from_uid, from_sid, kept_uid, kept_sid) =
-            plan_roles(src_uid, src_sid, tgt_uid, tgt_sid, direction)?;
-        if from_sid == kept_sid {
-            return Err(format!("关联组 {group_id}：两端是同一条会话，无需同步"));
-        }
-        //
-        // ⚠️ 归属校验：**from 端按 from_uid 校验，kept 端按 kept_uid 校验**。
-        //    这两个 uid 随 `direction` 互换 —— 一旦按 role 写死成「校验 src_uid」，
-        //    跨账号（两端 uid 必然不同）的**每一次**同步都会被这一句判死。
-        //    历史 bug：正是这个分支写反了，导致同步 100% 报「会话已不在预期账号下」。
-        if owner_of(&from_sid).as_deref() != Some(from_uid.as_str()) {
-            return Err(format!(
-                "关联组 {group_id}：较新一端的会话已不在预期账号下，请先刷新关联状态"
+        // 2) 方向 → 成对清单。`from:<uid>` 会展开成「以它为准覆盖其它每一份」，
+        //    所以一个关联组可能贡献多个 plan（旧的「同组只许出现一次」检查必须放宽）。
+        let pairs = plan_pairs(client_key, &links, direction)
+            .map_err(|e| format!("关联组 {group_id}：{e}"))?;
+        for (from_uid, from_sid, kept_uid, kept_sid) in pairs {
+            if plans
+                .iter()
+                .any(|p| p.group_id == *group_id && p.kept_sid == kept_sid)
+            {
+                return Err(format!(
+                    "关联组 {group_id}：目标会话 {kept_sid} 在本次同步里重复出现"
+                ));
+            }
+            if from_sid == kept_sid {
+                return Err(format!("关联组 {group_id}：两端是同一条会话，无需同步"));
+            }
+            //
+            // ⚠️ 归属校验：**from 端按 from_uid 校验，kept 端按 kept_uid 校验**。
+            //    这两个 uid 随 `direction` 互换 —— 一旦按 role 写死成「校验 src_uid」，
+            //    跨账号（两端 uid 必然不同）的**每一次**同步都会被这一句判死。
+            //    历史 bug：正是这个分支写反了，导致同步 100% 报「会话已不在预期账号下」。
+            if owner_of(&from_sid).as_deref() != Some(from_uid.as_str()) {
+                return Err(format!(
+                    "关联组 {group_id}：较新一端的会话已不在预期账号下，请先刷新关联状态"
+                ));
+            }
+            if owner_of(&kept_sid).as_deref() != Some(kept_uid.as_str()) {
+                return Err(format!(
+                    "关联组 {group_id}：被覆盖的会话已不在预期账号下，请先刷新关联状态"
+                ));
+            }
+            log(&format!(
+                "同步方向：{}（较新）→ {}（覆盖）",
+                uid_suffix(&from_uid),
+                uid_suffix(&kept_uid)
             ));
+            plans.push(SyncPlan {
+                group_id: group_id.clone(),
+                direction: direction.clone(),
+                from_sid,
+                kept_uid,
+                kept_sid,
+            });
         }
-        if owner_of(&kept_sid).as_deref() != Some(kept_uid.as_str()) {
-            return Err(format!(
-                "关联组 {group_id}：被覆盖的会话已不在预期账号下，请先刷新关联状态"
-            ));
-        }
-        log(&format!(
-            "同步方向：{}（较新）→ {}（覆盖）",
-            uid_suffix(&from_uid),
-            uid_suffix(&kept_uid)
-        ));
-        plans.push(SyncPlan {
-            group_id: group_id.clone(),
-            direction: direction.clone(),
-            from_sid,
-            kept_uid,
-            kept_sid,
-        });
     }
     // 同一批里两组若「互为来源 / 目标」，串行执行会让后一组读到前一组的写入结果。
     for p in &plans {
@@ -4733,9 +4833,7 @@ fn sync_groups_inner_ex(
     }
 
     // 4) 解密目标库 → 明文副本（orig 留作增量比对基准）
-    let work = store_dir()
-        .join("trae")
-        .join("import_tmp")
+    let work = crate::modules::trae_export::work_dir("import_tmp")
         .join(format!("{client_key}-sync-{}.db", chrono::Local::now().timestamp()));
     std::fs::create_dir_all(work.parent().unwrap_or(Path::new(".")))
         .map_err(|e| format!("创建工作目录失败: {e}"))?;
@@ -4948,7 +5046,7 @@ fn sync_groups_inner_ex(
 
 /// 备份目录清理（导入前旧临时目录）。
 pub fn clean_stale_import_dirs() -> Result<(), String> {
-    let dir = store_dir().join("trae").join("import_tmp");
+    let dir = crate::modules::trae_export::work_dir("import_tmp");
     if dir.exists() {
         std::fs::remove_dir_all(&dir).map_err(|e| format!("清理导入临时目录失败: {e}"))?;
     }
@@ -5940,6 +6038,64 @@ mod tests {
         assert!(r.is_err(), "未知方向必须被拒，不能悄悄当成某一边");
     }
 
+    fn member(role: &'static str, uid: &str, sid: &str) -> crate::modules::trae_session_links::GroupMemberView {
+        crate::modules::trae_session_links::GroupMemberView {
+            role,
+            client_key: "trae".to_string(),
+            uid: uid.to_string(),
+            session_id: sid.to_string(),
+        }
+    }
+
+    /// 回归护栏：**3 份以上的关联组**用「以此为准」必须覆盖到其它每一份。
+    ///
+    /// 旧实现只认 `role == "target"` 的那一个成员，第三个账号会被静默跳过
+    /// （界面显示「已同步」，那份却还是旧内容）。`from:<uid>` 必须展开成 N-1 对。
+    #[test]
+    fn plan_pairs_from_uid_covers_every_other_member() {
+        let links = vec![
+            member("source", "u1", "s1"),
+            member("target", "u2", "s2"),
+            member("target", "u3", "s3"),
+        ];
+        // 以第三份（u3）为准 ⇒ 它当 from，u1/u2 各被覆盖一次。
+        let pairs = plan_pairs("trae", &links, "from:u3").unwrap();
+        assert_eq!(pairs.len(), 2, "组里 3 份 ⇒ 应产生 2 对，缺一份就是静默漏同步");
+        assert!(pairs.iter().all(|(fu, fs, _, _)| fu == "u3" && fs == "s3"));
+        let kept: Vec<&str> = pairs.iter().map(|(_, _, ku, _)| ku.as_str()).collect();
+        assert_eq!(kept, vec!["u1", "u2"]);
+        // 以源那份为准也一样能表达（不再依赖方向词）。
+        let pairs = plan_pairs("trae", &links, "from:u1").unwrap();
+        assert_eq!(pairs.len(), 2);
+        assert_eq!(pairs[0].0, "u1");
+        // 切号用的精确写法：只覆盖指定那一份，不牵连第三份。
+        let pairs = plan_pairs("trae", &links, "from:u3@u1").unwrap();
+        assert_eq!(pairs.len(), 1, "带 @ 时只能写目标那一份");
+        assert_eq!(pairs[0].0, "u3");
+        assert_eq!(pairs[0].2, "u1");
+    }
+
+    /// `from:<uid>` 的边界：uid 不在组里 / 只有一份 —— 都必须报错，不能静默成功。
+    #[test]
+    fn plan_pairs_from_uid_rejects_unknown_and_lonely() {
+        let links = vec![member("source", "u1", "s1"), member("target", "u2", "s2")];
+        assert!(plan_pairs("trae", &links, "from:u9").is_err(), "不在组里的账号必须报错");
+        assert!(plan_pairs("trae", &links, "from:").is_err(), "空 uid 必须报错");
+        assert!(plan_pairs("trae", &links, "from:u1@").is_err(), "空的 @ 目标必须报错");
+        assert!(plan_pairs("trae", &links, "from:u1@u9").is_err(), "@ 目标不在组里必须报错");
+        // 只有一份时没有任何可覆盖对象（关联组理论上不会有，但别 panic/空转）。
+        let solo = vec![member("source", "u1", "s1")];
+        assert!(plan_pairs("trae", &solo, "from:u1").is_err());
+        // 两端写法仍按规范角色走，且只产生一对。
+        let two = plan_pairs("trae", &links, "sourceToTarget").unwrap();
+        assert_eq!(two.len(), 1);
+        assert_eq!(two[0].0, "u1");
+        assert_eq!(two[0].2, "u2");
+        // ⚠️ `to_target` 是界面语义，不是这里的方向词：必须**报错**而不是当成某一边，
+        // 否则会拿错了方向去覆盖（切号曾经就是被这个值整批判死）。
+        assert!(plan_pairs("trae", &links, "to_target").is_err());
+    }
+
     // --- 同库复制：消息 id ↔ 内容/引用的对齐（zip 错位的回归护栏）----------------
 
     /// ⚠️ 回归护栏：同库复制时，「源 `message_id` → 新 id」的映射必须**按行自带的
@@ -6113,7 +6269,7 @@ mod tests {
             return;
         };
         // 关联组的第一组；角色（source / target）由 `group_members` 推导。
-        let store = store_dir().join("trae-session-links.json");
+        let store = crate::modules::config::store_dir().join("trae-session-links.json");
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&store).expect("读关联表"))
             .expect("解析关联表");
         let Some(gid) = v["groups"][0]["id"].as_str().map(str::to_string) else {

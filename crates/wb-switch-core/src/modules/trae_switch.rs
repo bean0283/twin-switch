@@ -505,13 +505,20 @@ pub fn describe_account(client_key: &str) -> Value {
                     out["tokenExp"] = json!(exp);
                     if exp > 0 {
                         let d = chrono::DateTime::from_timestamp_millis(exp);
-                        out["tokenExpText"] = json!(d.map(|t| t.format("%Y-%m-%d %H:%M").to_string()));
+                        // 与 Trae 会话时间同一坑：`from_timestamp_millis` 是 UTC，
+                        // 不换时区会早 8 小时（东八区）。
+                        out["tokenExpText"] = json!(d
+                            .map(|t| t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string()));
                     }
                 }
                 if let Some(exp_str) = auth.get("refreshExpiredAt").and_then(|v| v.as_str()) {
                     if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(exp_str) {
                         out["refreshExp"] = json!(dt.timestamp_millis());
-                        out["refreshExpText"] = json!(dt.format("%Y-%m-%d %H:%M").to_string());
+                        // RFC3339 自带偏移（常见 `Z`），也要落到本机时区再显示。
+                        out["refreshExpText"] = json!(dt
+                            .with_timezone(&chrono::Local)
+                            .format("%Y-%m-%d %H:%M")
+                            .to_string());
                     }
                 }
                 if let Some(acc) = auth.get("account") {
@@ -755,17 +762,32 @@ pub fn switch_to_with(
                     // ── 先做「就地同步」：已关联的会话必须在**原会话 id** 上更新，
                     //    绝不能再新建一份（用户 2026-10-31 实测：每切一次号就多出一个
                     //    「新对话」，就是这里走了复制而不是同步）。
+                    //
+                    // ⚠️⚠️ 方向必须是 `from:<源>@<目标>`：`switch_plan` 给出的 `to_target`
+                    //    只是**界面语义**，`plan_roles` 只认两端方向词 ⇒ 之前整批同步 100%
+                    //    报「未知同步方向: to_target」，一组都没写成，而「新建副本」那条路
+                    //    照常成功，界面于是显示「切换成功 / 但会话没同步上」
+                    //    （2026-12-01 用户截图）。这里用真实 uid 精确到「源 → 目标这一份」，
+                    //    不波及组里的第三份账号。
                     let syncs: Vec<(String, String)> = plan
                         .items
                         .iter()
                         .filter(|it| it.mode == SwitchItemMode::Sync)
-                        .filter_map(|it| match (&it.group_id, &it.direction) {
-                            (Some(g), Some(d)) if !g.is_empty() && !d.is_empty() => {
-                                Some((g.clone(), d.clone()))
-                            }
+                        .filter_map(|it| {
+                            let g = it.group_id.as_deref().filter(|s| !s.is_empty())?;
                             // 缺 group/direction 的「同步」**绝不下发**：那是覆盖数据的操作，
                             // 猜方向 = 拿旧内容盖掉新内容。
-                            _ => None,
+                            it.direction.as_deref().filter(|s| !s.is_empty())?;
+                            if plan.source_uid.trim().is_empty() {
+                                // 不知道源是谁就说不清方向 —— 不下发，也不假装成功。
+                                log(&format!(
+                                    "会话 {} 缺来源账号，跳过就地同步（不猜方向）",
+                                    it.session_id
+                                ));
+                                return None;
+                            }
+                            let dir = format!("from:{}@{}", plan.source_uid.trim(), dst_uid.trim());
+                            Some((g.to_string(), dir))
                         })
                         .collect();
                     let mut synced = 0usize;

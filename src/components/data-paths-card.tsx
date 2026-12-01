@@ -119,7 +119,8 @@ export function DataPathsCard() {
   };
 
   return (
-    <Card>
+    // id 供别的页面「改目录」按钮跳转定位（`/settings#data-paths`）
+    <Card id="data-paths" className="scroll-mt-20">
       <CardHeader className="pb-3">
         <CardTitle className="flex items-center gap-2 text-base">
           <FolderCog className="size-4" />

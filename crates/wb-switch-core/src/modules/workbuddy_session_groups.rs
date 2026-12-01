@@ -28,7 +28,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, Read, Write};
 use std::path::Path;
 
-use crate::modules::config::store_dir;
 use crate::modules::workbuddy_source::WbSession;
 use crate::modules::{
     workbuddy_accounts, workbuddy_auth, workbuddy_sessions, workbuddy_source, workbuddy_switch,
@@ -1097,10 +1096,11 @@ fn unify_locked(group_key: &str, source_session_id: &str) -> Result<Value, Strin
 
     // 备份目录：正文与库都要能回滚。
     let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
-    let backup_dir = store_dir()
-        .join("workbuddy")
-        .join("session-backups")
-        .join(format!("unify-{stamp}"));
+    let backup_dir = crate::modules::config::data_subdir(
+        crate::modules::config::DataKind::Backups,
+        &["workbuddy", "session-backups"],
+    )
+    .join(format!("unify-{stamp}"));
     std::fs::create_dir_all(&backup_dir)
         .map_err(|e| format!("创建正文备份目录失败: {e}"))?;
     let db_backup = workbuddy_sessions::backup_db("unify")?;

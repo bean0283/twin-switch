@@ -399,7 +399,7 @@ fn scan_tool_residue() -> Value {
         (import_backup_dir(), "分批导入的整库备份", "import_backup"),
         (wb_import_backup_dir(), "WorkBuddy 导入的整库备份", "wb_import_backup"),
         (
-            crate::modules::config::data_dir(crate::modules::config::DataKind::Backups).join("workbuddy_export_backup"),
+            crate::modules::trae_export::wb_export_backup_dir(),
             "导出到 WorkBuddy 前的整库备份",
             "wb_export_backup",
         ),
@@ -504,18 +504,44 @@ fn scan_tool_residue() -> Value {
     //
     // ⚠️ T62 补了 `trae/heal_tmp` 与 `trae/edit_tmp`：这两个目录原来**完全没被列出**，
     //    所以用户点「清理」也清不到它们（本机实测 626 MB + 379 MB 一直躺着）。
-    //    同一个功能里攒中间产物的目录有四五个，加新目录时务必一起加进来。
-    let tool_dirs: [(PathBuf, &str, &str, bool); 9] = [
-        (store_dir().join("workbuddy_import"), "WorkBuddy 导入的中间产物", "导入时写库暂存，可随时重建", true),
-        (store_dir().join("workbuddy_scan"), "WorkBuddy 库扫描快照", "为避免与客户端争 WAL 锁而复制，可随时重建", true),
-        (store_dir().join("trae").join("import_tmp"), "分批导入临时目录", "导入中断留下的中间文件", true),
-        (store_dir().join("trae").join("delete_tmp"), "删除临时目录", "删除中断留下的中间文件", true),
-        (store_dir().join("trae").join("edit_tmp"), "编辑回写临时目录", "改回合中断留下的中间文件", true),
-        (store_dir().join("trae").join("heal_tmp"), "修复临时目录", "修复整库中断留下的中间文件", true),
-        (crate::modules::config::data_dir(crate::modules::config::DataKind::Cache).join("trae").join("decrypted"), "解密快照", "读取会话时的解密副本，删后下次读取自动重建", true),
+    //    同一个功能里攒中间产物的目录有七八个，加新目录时务必一起加进来。
+    //
+    // ⚠️ issue #26：这里的路径**必须**走 `data_subdir(Cache, ..)`，与真正写盘的
+    //    `trae_export::work_dir()` / `workbuddy_import` 同源。写死 `store_dir()` 时
+    //    用户把缓存改到 D 盘，页面还在扫 C 盘 —— 显示 0 B，实际几十 MB 躺在新位置。
+    let cache = crate::modules::config::DataKind::Cache;
+    let csub = |parts: &[&str]| crate::modules::config::data_subdir(cache, parts);
+    let mut tool_dirs: Vec<(PathBuf, &str, &str, bool)> = vec![
+        (csub(&["workbuddy_import"]), "WorkBuddy 导入的中间产物", "导入时写库暂存，可随时重建", true),
+        (csub(&["workbuddy_scan"]), "WorkBuddy 库扫描快照", "为避免与客户端争 WAL 锁而复制，可随时重建", true),
+        (csub(&["trae", "import_tmp"]), "分批导入临时目录", "导入中断留下的中间文件", true),
+        (csub(&["trae", "delete_tmp"]), "删除临时目录", "删除中断留下的中间文件", true),
+        (csub(&["trae", "edit_tmp"]), "编辑回写临时目录", "改回合中断留下的中间文件", true),
+        (csub(&["trae", "heal_tmp"]), "修复临时目录", "修复整库中断留下的中间文件", true),
+        (csub(&["trae", "usage_heal_tmp"]), "用量修复临时目录", "修复用量中断留下的中间文件", true),
+        (csub(&["trae", "heal_uid_tmp"]), "归属修复临时目录", "修复账号归属中断留下的中间文件", true),
+        (csub(&["trae", "sql_tmp"]), "手工 SQL 临时目录", "执行 SQL 中断留下的中间文件", true),
+        (csub(&["trae", "clone_diag"]), "克隆诊断临时目录", "诊断克隆中断留下的中间文件", true),
+        (csub(&["trae", "decrypted"]), "解密快照", "读取会话时的解密副本，删后下次读取自动重建", true),
         (store_dir().join("trae").join("logs"), "工具运行日志", "", true),
-        (export_dir(), "导出产物（Markdown）", "「导出」功能生成的文件", false),
+        (export_dir(), "导出产物（会话包 / Markdown）", "「导出」功能生成的文件", false),
     ];
+    // 旧位置残留：用户把某一类数据改到别的盘之后，原盘里那批**不会被自动搬迁**
+    // （改目录只影响新写入），所以仍然列出来，让他自己决定删不删。
+    let legacy: [(PathBuf, &str); 7] = [
+        (store_dir().join("workbuddy_import"), "WorkBuddy 导入的中间产物（旧位置）"),
+        (store_dir().join("workbuddy_scan"), "WorkBuddy 库扫描快照（旧位置）"),
+        (store_dir().join("trae").join("import_tmp"), "分批导入临时目录（旧位置）"),
+        (store_dir().join("trae").join("delete_tmp"), "删除临时目录（旧位置）"),
+        (store_dir().join("trae").join("edit_tmp"), "编辑回写临时目录（旧位置）"),
+        (store_dir().join("trae").join("heal_tmp"), "修复临时目录（旧位置）"),
+        (store_dir().join("trae").join("decrypted"), "解密快照（旧位置）"),
+    ];
+    for (p, title) in legacy {
+        if p.exists() && !tool_dirs.iter().any(|(q, ..)| *q == p) {
+            tool_dirs.push((p, title, "改数据目录前留在原位置的文件，可随时删", true));
+        }
+    }
     for (p, title, detail, rec) in tool_dirs {
         if p.exists() {
             items.push(file_item(
@@ -804,9 +830,21 @@ fn tool_category(id: &str, title: &str, desc: &str, items: Vec<Value>) -> Value 
 }
 
 fn dir_label(p: &Path) -> String {
-    p.strip_prefix(store_dir())
-        .map(|r| r.to_string_lossy().replace('\\', "/"))
-        .unwrap_or_else(|_| p.to_string_lossy().into_owned())
+    // 备份目录可能已经不在核心目录下（用户在设置里改到别的盘），
+    // 所以逐个数据根试一遍，相对路径比一长串绝对路径好读。
+    let roots = [
+        store_dir(),
+        crate::modules::config::data_dir(crate::modules::config::DataKind::Cache),
+        crate::modules::config::data_dir(crate::modules::config::DataKind::Backups),
+        crate::modules::config::data_dir(crate::modules::config::DataKind::Exports),
+        crate::modules::config::data_dir(crate::modules::config::DataKind::Trash),
+    ];
+    for r in roots {
+        if let Ok(rel) = p.strip_prefix(&r) {
+            return rel.to_string_lossy().replace('\\', "/");
+        }
+    }
+    p.to_string_lossy().into_owned()
 }
 
 /// `20261005_093156` → `2026-10-05 09:31`

@@ -127,7 +127,6 @@ use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::modules::config::store_dir;
 use crate::modules::trae_decrypt::{hex_to_bytes, verify_page1_hmac};
 use crate::modules::trae_delete::merge_wal_into_plain;
 use crate::modules::trae_discover::{database_path, get_client};
@@ -2523,9 +2522,11 @@ pub fn import_sessions(
     }
     let snapshot = std::path::PathBuf::from(&ensure.path);
 
-    let work = store_dir()
-        .join("workbuddy_import")
-        .join(format!("{dst_client_key}-{}", chrono::Local::now().timestamp()));
+    let work = crate::modules::config::data_subdir(
+        crate::modules::config::DataKind::Cache,
+        &["workbuddy_import"],
+    )
+    .join(format!("{dst_client_key}-{}", chrono::Local::now().timestamp()));
     std::fs::create_dir_all(&work).map_err(|e| format!("创建工作目录失败: {e}"))?;
     let plain = work.join("target-plain.db");
 

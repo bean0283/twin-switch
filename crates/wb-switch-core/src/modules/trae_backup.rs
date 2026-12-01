@@ -812,6 +812,16 @@ pub fn swap_in_place(new_db: &Path, live: &Path) -> Result<Value, String> {
     let _ = std::fs::remove_file(&old_db);
     let _ = std::fs::remove_file(&old_wal);
     let _ = std::fs::remove_file(&old_shm);
+
+    // ⚠️⚠️ 写库后**必须**让解密快照失效，且放在这个公共出口做。
+    //
+    // 快照 meta 记着「实时库的 size/mtime/change-counter」，库被换掉后 meta 就过期了；
+    // 若先被读到，界面拿到的是**写入前**的会话。2026-12-01 实测：关联会话同步完立刻打开
+    // 切号弹窗，弹窗里还是旧内容，用户照着又同步了一次，把刚写好的内容盖回去。
+    // 逐个调用点补 `drop_snapshot_meta` 一定会再漏（同步这条就漏了），所以认库路径统一失效。
+    // 认不出是哪个 Trae 客户端（例如 WorkBuddy 的库）时什么都不做。
+    crate::modules::trae_export::invalidate_for_live_db(live);
+
     Ok(json!({ "replaced": true, "copied": copied, "wal": moved_wal, "shm": moved_shm }))
 }
 

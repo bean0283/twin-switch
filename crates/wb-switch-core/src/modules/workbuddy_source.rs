@@ -1805,7 +1805,10 @@ fn copy_shared(src: &Path, dst: &Path) -> Result<(), String> {
 ///    并发天然安全，也不需要一把全局锁（那把锁还会因为重入而卡死）。
 pub fn snapshot_db() -> Result<PathBuf, String> {
     let root = data_root();
-    let dir = store_dir().join("workbuddy_scan");
+    let dir = crate::modules::config::data_subdir(
+        crate::modules::config::DataKind::Cache,
+        &["workbuddy_scan"],
+    );
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建 WorkBuddy 快照目录失败: {e}"))?;
     prune_old_snapshots(&dir);
     let main = root.join("workbuddy.db");

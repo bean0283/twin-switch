@@ -261,9 +261,10 @@ fn layout_for_version(v: &str) -> KeyLayout {
 /// 为什么缓存：版本号只代表「厂商改结构的那一刻」，而真正命中的是哪条路才是事实。
 /// 下次同版本直接走已验证的那条，不再多花一趟。
 fn layout_cache_path() -> PathBuf {
-    crate::modules::config::store_dir()
-        .join("trae")
-        .join("scan-layout.json")
+    crate::modules::config::data_subdir(
+        crate::modules::config::DataKind::Cache,
+        &["trae", "scan-layout.json"],
+    )
 }
 
 fn read_cached_layout(client_key: &str) -> Option<(String, KeyLayout)> {

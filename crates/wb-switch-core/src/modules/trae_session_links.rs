@@ -295,6 +295,34 @@ fn upsert_group(
     id
 }
 
+/// 登记**一条** (源会话, 目标会话) 的关联，返回它所属的组 id（已有组则复用同一个）。
+///
+/// 与 [`register_batch`] 的区别只有批量和「要不要知道 groupId」：
+/// 切号弹窗里的「TRAE 宝」会话必须**就地覆盖**目标账号自己那份助理会话，
+/// 而就地同步只能按关联组下发 —— 所以这里先把这一对登记成组，界面拿到 id 才能同步。
+pub fn register_pair(
+    client_key: &str,
+    source_uid: &str,
+    source_sid: &str,
+    target_uid: &str,
+    target_sid: &str,
+) -> Result<String, String> {
+    let src_uid = canonical_uid(client_key, source_uid);
+    let dst_uid = canonical_uid(client_key, target_uid);
+    let mut store = load_links()?;
+    let id = upsert_group(
+        &mut store,
+        client_key,
+        &src_uid,
+        source_sid,
+        &dst_uid,
+        target_sid,
+        crate::modules::config::now_ms(),
+    );
+    save_links(&store)?;
+    Ok(id)
+}
+
 /// 批量登记一组关联（一次导入的所有成功会话）。
 ///
 /// 入参 `pairs` 是 `(源会话 id, 目标会话 id)`，目标 uid 对整批相同。
@@ -601,6 +629,36 @@ fn status_text(status: &str) -> &'static str {
     }
 }
 
+/// 同一个账号在系统里有两个标识的**唯一归一出口**：返回 `uid` 的候选写法
+/// （原样在首位），用于「关联记录 vs 会话库归属」的所有比较。
+///
+/// ⚠️⚠️ 为什么必须有它：账号库内部 id 形如 `oauth_882023`，而库里 `project.user_id`
+/// 存的是客户端真正认的 uid（形如 `925158341882023`）。2026-10-31 之前写错的关联记录
+/// 里存的是内部 id ⇒ 直接字符串比较永远对不上，明明是「已关联」的会话被判成「未关联」，
+/// 界面只提示「新建副本」，用户看到的正是「每次复制都出现新对话，没有按同步关联走」。
+///
+/// ⚠️ 同步方向里给 uid（`direction = "from:<uid>@<uid>"`）也走这里匹配成员，
+/// 别再各写一套比较（切号时前端传的是哪一种写法都可能）。
+pub fn uid_aliases(client_key: &str, uid: &str) -> Vec<String> {
+    let uid = uid.trim();
+    let mut out = vec![uid.to_string()];
+    if let Some(real) = crate::modules::trae_vault::uid_of_account(client_key, uid) {
+        let real = real.trim().to_string();
+        if !real.is_empty() && real != uid {
+            out.push(real);
+        }
+    }
+    // 反向：传进来的是真实 uid，也要能找到对应的内部 id。
+    for id in crate::modules::trae_vault::list_vault_accounts(client_key) {
+        if let Some(real) = crate::modules::trae_vault::uid_of_account(client_key, &id) {
+            if real.trim() == uid && id != uid {
+                out.push(id);
+            }
+        }
+    }
+    out
+}
+
 /// 切号弹窗用：列出**当前账号**的全部会话 + 每一条与目标账号的关联状态。
 ///
 /// 与 WorkBuddy 的 `workbuddy_sessions::switch_plan` **同名同义、同一套四态口径**：
@@ -625,8 +683,21 @@ pub fn switch_plan(client_key: &str, source_uid: &str, target_uid: &str) -> Valu
     if target_uid.is_empty() || target_uid == source_uid {
         return json!({ "ok": false, "error": "目标账号无效（为空或与当前账号相同）" });
     }
-    // 与关联总览同一条纪律：先让快照跟上实时库，否则刚复制/刚聊过的会话查不到。
-    let _ = crate::modules::trae_export::ensure_decrypted(client_key, None);
+    // 与关联总览同一条纪律：先让快照跟上实时库，否则刚同步/刚复制/刚聊过的会话查不到。
+    //
+    // ⚠️⚠️ 这里**不能**像从前那样 `let _ =` 吞掉失败继续读旧快照。
+    // 切号弹窗里勾选的每一条都会按「同步」去**覆盖**目标账号的副本 —— 拿一份
+    // 写入前的旧内容当标准，等于把用户刚同步好的内容盖回去（2026-12-01 实测：
+    // 在关联会话里「以此为准」同步完、立刻切号，弹窗里还是旧会话）。
+    // 刷不出来就**明说**，让人重试，不许拿过期数据当依据。
+    if let Err(e) = crate::modules::trae_export::ensure_decrypted(client_key, None) {
+        return json!({
+            "ok": false,
+            "error": format!(
+                "会话快照已过期且刷新失败（{e}）。为避免按旧内容覆盖账号，本次没有列出会话，请稍后重试（客户端刚重启时库还在写入）"
+            ),
+        });
+    }
     let all = match crate::modules::trae_export::list_sessions(client_key) {
         Ok(v) => v,
         Err(e) => return json!({ "ok": false, "error": e }),
@@ -645,29 +716,50 @@ pub fn switch_plan(client_key: &str, source_uid: &str, target_uid: &str) -> Valu
     // 而库里 `project.user_id` 是真实 uid ⇒ 直接字符串比较永远对不上，
     // 结果明明是「已关联」的会话被判成「未关联」，界面就只会提示「新建副本」，
     // 用户看到的正是「每次复制都出现新对话，并没有按同步关联的思路再走」。
-    let uid_aliases = |uid: &str| -> Vec<String> {
-        let mut out = vec![uid.to_string()];
-        if let Some(real) = crate::modules::trae_vault::uid_of_account(client_key, uid) {
-            let real = real.trim().to_string();
-            if !real.is_empty() && real != uid {
-                out.push(real);
-            }
-        }
-        // 反向：传进来的是真实 uid，也要能找到对应的内部 id。
-        for id in crate::modules::trae_vault::list_vault_accounts(client_key) {
-            if let Some(real) = crate::modules::trae_vault::uid_of_account(client_key, &id) {
-                if real.trim() == uid && id != uid {
-                    out.push(id);
-                }
-            }
-        }
-        out
-    };
-    let target_ids = uid_aliases(target_uid);
+    let target_ids = uid_aliases(client_key, target_uid);
     let target_alive = |sid: &str| -> bool {
         all.iter().any(|t| {
             t.id == sid && !t.owner_uid.is_empty() && target_ids.iter().any(|u| *u == t.owner_uid)
         })
+    };
+
+    // ── 先认出「TRAE 宝」会话（个人助理）────────────────────────────────
+    //
+    // 判据：`chat_session.session_type = 'assistant_chat'` 或所属项目
+    // `project.project_kind = 'global_assistant'`。用客户端自己的标记，比标题可靠 ——
+    // 助理会话的标题固定叫「我的助理 / TRAE宝」，每个账号天生自带一份。
+    //
+    // ⚠️⚠️ 为什么必须单独处理：目标账号**本来就有**一份助理会话，两边标题相同、
+    // 条数也常常相同 ⇒ 被 `twin` 判据（同标题 + 同条数）当成「同一段对话的副本」
+    // ⇒ 只登记关联、**不复制内容** ⇒ 切号后客户端里看到的还是目标账号原来那份
+    // （2026-12-01 用户反馈「TRAE 宝的会话同步不过去」）。
+    let assistant_sids: std::collections::HashSet<String> = {
+        let mut set = std::collections::HashSet::new();
+        if let Ok(conn) = crate::modules::trae_export::open_decrypted(client_key) {
+            let q = "SELECT s.session_id FROM chat_session s \
+                     LEFT JOIN project p ON s.project_id = p.project_id \
+                     WHERE ifnull(s.deleted_at, 0) = 0 \
+                       AND (COALESCE(s.session_type, '') = 'assistant_chat' \
+                            OR COALESCE(p.project_kind, '') = 'global_assistant')";
+            if let Ok(mut stmt) = conn.prepare(q) {
+                if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                    for sid in rows.flatten() {
+                        set.insert(sid);
+                    }
+                }
+            }
+        }
+        set
+    };
+    // 目标账号自己那份助理会话（用来就地覆盖；没有才需要新建副本）。
+    let target_assistant_sid: Option<String> = if assistant_sids.is_empty() {
+        None
+    } else {
+        all.iter()
+            .filter(|t| assistant_sids.contains(&t.id))
+            .filter(|t| !t.owner_uid.is_empty() && target_ids.iter().any(|u| *u == t.owner_uid))
+            .max_by(|a, b| a.updated.cmp(&b.updated))
+            .map(|t| t.id.clone())
     };
 
     // 当前账号名下的会话（与「会话记录」页同源）。
@@ -675,7 +767,7 @@ pub fn switch_plan(client_key: &str, source_uid: &str, target_uid: &str) -> Valu
     // ⚠️ 同样要接受两种 uid 写法：库里 `project.user_id` 可能是真实 uid，
     // 而界面传进来的 `source_uid` 也可能已经是真实 uid（一致）；但老数据里
     // 可能有写成内部 id 的会话，一并纳入。
-    let source_ids = uid_aliases(source_uid);
+    let source_ids = uid_aliases(client_key, source_uid);
     let mine: Vec<&crate::modules::trae_export::SessionInfo> = all
         .iter()
         .filter(|s| source_ids.iter().any(|u| *u == s.owner_uid))
@@ -683,7 +775,10 @@ pub fn switch_plan(client_key: &str, source_uid: &str, target_uid: &str) -> Valu
 
     let mut sessions: Vec<Value> = Vec::with_capacity(mine.len());
     let mut counts = (0usize, 0usize, 0usize, 0usize, 0usize);
+    // 助理会话需要「先登记关联才能就地同步」：这里攒批，循环后一次性写关联表。
+    let mut pending_register: Vec<(String, String)> = Vec::new();
     for s in mine {
+        let is_assistant = assistant_sids.contains(&s.id);
         // 这条会话在哪一组里、该组里目标账号那一份的 id
         let group = store.groups.iter().find(|g| {
             g.members.iter().any(|m| {
@@ -693,7 +788,7 @@ pub fn switch_plan(client_key: &str, source_uid: &str, target_uid: &str) -> Valu
             })
         });
         // 组里目标账号那一份：成员的 uid 可能写成内部 id，用别名集合匹配。
-        let member_sid = group
+        let mut member_sid = group
             .and_then(|g| {
                 g.members.iter().find(|m| {
                     m.client_key == client_key
@@ -702,6 +797,16 @@ pub fn switch_plan(client_key: &str, source_uid: &str, target_uid: &str) -> Valu
                 })
             })
             .map(|m| m.session_id.clone());
+        // 「TRAE 宝」没有关联记录时的正确归属：目标账号自己那份助理会话
+        // （就地覆盖，绝不新建第二份 —— 客户端只认它自己那条）。
+        if is_assistant && member_sid.is_none() {
+            if let Some(dst) = target_assistant_sid.as_deref() {
+                if dst != s.id {
+                    member_sid = Some(dst.to_string());
+                    pending_register.push((s.id.clone(), dst.to_string()));
+                }
+            }
+        }
         // 组里目标账号那一份的「当前状态」（条数 / 更新时间），用来算同步方向。
         let target_session = member_sid
             .as_deref()
@@ -712,10 +817,13 @@ pub fn switch_plan(client_key: &str, source_uid: &str, target_uid: &str) -> Valu
         // 没有关联记录时，看目标账号里有没有「疑似同一段对话」的副本。
         // ⚠️ 只用「同标题 + 同条数」这条弱判据，且只在**标题非空**时才敢用：
         //    空标题的会话（`Untitled Task`）一抓一大把，按标题匹配必然错配。
-        let twin = if member_sid.is_none() && !s.title.trim().is_empty() {
+        // ⚠️ **助理会话绝不走这条**：每个账号都自带一份「我的助理」，标题与条数
+        //    天生可能完全相同，判成 twin 就只会登记关联、不搬内容（TRAE 宝 同步不过去）。
+        let twin = if !is_assistant && member_sid.is_none() && !s.title.trim().is_empty() {
             all.iter()
                 .find(|t| {
-                    target_ids.iter().any(|u| *u == t.owner_uid)
+                    !assistant_sids.contains(&t.id)
+                        && target_ids.iter().any(|u| *u == t.owner_uid)
                         && t.title == s.title
                         && t.messages == s.messages
                         && t.messages > 0
@@ -782,9 +890,12 @@ pub fn switch_plan(client_key: &str, source_uid: &str, target_uid: &str) -> Valu
             "targetSessionId": member_sid.or(twin),
             // 关联组 id + 处理方式 + 同步方向：界面原样回传，后端据此决定
             // 是「就地同步」还是「新建副本」。
+            // ⚠️ 助理会话（TRAE 宝）的组是**本次现登记**的，groupId 在循环后回填。
             "groupId": group.map(|g| g.id.clone()),
             "syncMode": sync_mode,
             "direction": direction,
+            // 「这是一条 TRAE 宝（个人助理）会话」—— 界面据此加标签、走就地覆盖。
+            "assistant": is_assistant,
             // 目标那份比源新（会覆盖用户更想留的那一份）⇒ 提醒用。
             "targetAhead": target_session
                 .map(|t| t.messages > s.messages)
@@ -792,6 +903,53 @@ pub fn switch_plan(client_key: &str, source_uid: &str, target_uid: &str) -> Valu
             // 没有正文的会话复制过去也是空壳，不参与勾选。
             "disabled": s.messages <= 0,
         }));
+    }
+
+    // 助理会话的对子必须登记成关联组：就地同步只能按组下发（没有组就没有「覆盖谁」）。
+    // 登记失败就**如实降级**成「新建副本」并写明原因 —— 不许留「已勾选、却同步不了」。
+    if !pending_register.is_empty() {
+        match register_batch(client_key, source_uid, target_uid, &pending_register) {
+            Ok(_) => {
+                if let Ok(store2) = load_links() {
+                    for v in sessions.iter_mut() {
+                        let sid = v["sessionId"].as_str().unwrap_or("").to_string();
+                        if !pending_register.iter().any(|(s, _)| *s == sid) {
+                            continue;
+                        }
+                        let gid = store2
+                            .groups
+                            .iter()
+                            .find(|g| {
+                                g.members.iter().any(|m| {
+                                    m.client_key == client_key && m.session_id == sid
+                                })
+                            })
+                            .map(|g| g.id.clone());
+                        if let (Some(o), Some(gid)) = (v.as_object_mut(), gid) {
+                            o.insert("groupId".into(), json!(gid));
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                for v in sessions.iter_mut() {
+                    let sid = v["sessionId"].as_str().unwrap_or("").to_string();
+                    if !pending_register.iter().any(|(s, _)| *s == sid) {
+                        continue;
+                    }
+                    if let Some(o) = v.as_object_mut() {
+                        o.insert("groupId".into(), Value::Null);
+                        o.insert("syncMode".into(), json!("copy"));
+                        o.insert("state".into(), json!("unlinked"));
+                        o.insert("stateText".into(), json!("未关联（关联记录写入失败）"));
+                        o.insert(
+                            "reason".into(),
+                            json!(format!("关联记录写入失败，这次只能新建副本：{e}")),
+                        );
+                    }
+                }
+            }
+        }
     }
     sessions.sort_by(|a, b| {
         b["updated"]

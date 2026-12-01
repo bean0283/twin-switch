@@ -113,9 +113,9 @@ impl DataKind {
 
     pub fn label(self) -> &'static str {
         match self {
-            DataKind::Cache => "缓存（解密副本 / 扫描结果，可重建）",
+            DataKind::Cache => "缓存（解密副本 / 导入临时文件 / 扫描结果，可重建）",
             DataKind::Backups => "备份（写库前、清理前、导入前）",
-            DataKind::Exports => "导出包（账号包 / 会话包）",
+            DataKind::Exports => "导出（账号包 / 会话包 / Markdown）",
             DataKind::Trash => "回收站（清理后可恢复）",
         }
     }
@@ -153,13 +153,32 @@ fn read_data_paths() -> serde_json::Map<String, serde_json::Value> {
 /// ⚠️ 只改**新文件写到哪里**，不搬迁已有文件 —— 搬几十万个文件是另一件事，
 /// 而且中途失败会留下半套数据。界面必须把这句话说清楚。
 pub fn data_dir(kind: DataKind) -> PathBuf {
-    if let Some(v) = read_data_paths().get(kind.key()).and_then(|v| v.as_str()) {
+    resolve_data_dir(&read_data_paths(), kind, store_dir())
+}
+
+/// `data_dir` 的纯函数部分（单独抽出来便于单测：`data_dir` 依赖进程级家目录，
+/// 直接测它要改环境变量，会串到并行跑的其它用例上）。
+fn resolve_data_dir(map: &serde_json::Map<String, serde_json::Value>, kind: DataKind, fallback: PathBuf) -> PathBuf {
+    if let Some(v) = map.get(kind.key()).and_then(|v| v.as_str()) {
         let t = v.trim();
         if !t.is_empty() {
             return PathBuf::from(t);
         }
     }
-    store_dir()
+    fallback
+}
+
+/// 某一类数据根下的子路径：`data_dir(kind)/<parts…>`。
+///
+/// 存在的意义是**别再让调用方自己拼 `store_dir().join(..)`** —— 那样这些目录会
+/// 永远钉在核心目录（C 盘）里，用户在「数据目录」里改了也看不见变化
+/// （2026-11-29 issue #26：导出目录、临时工作目录都还是 C 盘）。
+pub fn data_subdir(kind: DataKind, parts: &[&str]) -> PathBuf {
+    let mut p = data_dir(kind);
+    for s in parts {
+        p.push(s);
+    }
+    p
 }
 
 /// 写入 / 清除某一类数据的目录。`None` = 恢复默认（`store_dir/<key>`）。
@@ -876,6 +895,62 @@ pub async fn http_request_raw(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// issue #26 回归：导出的根被改到 D 盘后，`data_dir(Exports)` 必须返回 D 盘，
+    /// 而不是回落到核心目录（导出目录、账号包都跟着走）。
+    #[test]
+    fn resolve_data_dir_honours_configured_root() {
+        let fallback = PathBuf::from("/core");
+        let mut map = serde_json::Map::new();
+        map.insert("exports".into(), json!("D:/TwinSwitch/export"));
+        map.insert("backups".into(), json!("  ")); // 空白 = 没配置
+
+        assert_eq!(
+            resolve_data_dir(&map, DataKind::Exports, fallback.clone()),
+            PathBuf::from("D:/TwinSwitch/export")
+        );
+        assert_eq!(
+            resolve_data_dir(&map, DataKind::Backups, fallback.clone()),
+            fallback,
+            "空白值必须当没配置，回落到默认根"
+        );
+        assert_eq!(
+            resolve_data_dir(&map, DataKind::Trash, fallback.clone()),
+            fallback,
+            "没配的类别回落到默认根（=核心目录，老布局不变）"
+        );
+    }
+
+    /// 目录拼装：`data_subdir` 必须等于「该类的根 + 子路径」。
+    ///
+    /// 这条盯的是 issue #26 的根因 —— 以前调用方自己拼 `store_dir().join(..)`，
+    /// 用户在设置里改了目录也不生效。本机改过数据目录时，这条会直接失败。
+    #[test]
+    fn dirs_hang_under_their_data_root() {
+        use crate::modules::trae_export as te;
+
+        assert_eq!(
+            te::export_dir(),
+            data_subdir(DataKind::Exports, &["trae", "export"])
+        );
+        assert_eq!(
+            te::backup_dir(),
+            data_subdir(DataKind::Backups, &["trae", "backup"])
+        );
+        assert_eq!(
+            te::import_backup_dir(),
+            data_subdir(DataKind::Backups, &["trae", "import_backup"])
+        );
+        assert_eq!(
+            te::deleted_sessions_dir(),
+            data_subdir(DataKind::Trash, &["trae", "deleted_sessions"])
+        );
+        // 临时工作目录属于「缓存」，默认在核心目录下，但必须能跟着缓存根走
+        assert_eq!(
+            te::work_dir("import_tmp"),
+            data_subdir(DataKind::Cache, &["trae", "import_tmp"])
+        );
+    }
 
     /// 造一个一次性的假家目录（不碰真实 `~`）。
     fn temp_home(tag: &str) -> PathBuf {

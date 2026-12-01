@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { Link, useSearchParams } from "react-router-dom";
+import { Link, useLocation, useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 import {
   AlertTriangle,
@@ -422,6 +422,14 @@ export default function SettingsPage() {
    * 状态放 URL 的 `?t=`：刷新、从清理页退回来都不会跳回第一段。
    */
   const [search, setSearch] = useSearchParams();
+  // 从别的页面（如 Trae 会话记录页的「改目录」）带 `#data-paths` 跳过来时滚到那张卡，
+  // 否则用户还得自己往下翻才能找到「数据目录」。
+  const { hash } = useLocation();
+  useEffect(() => {
+    if (!hash) return;
+    const el = document.getElementById(hash.slice(1));
+    if (el) el.scrollIntoView({ block: "start", behavior: "smooth" });
+  }, [hash]);
   const rawTab = search.get("t");
   const tab: SettingTab = SETTING_TABS.some((t) => t.id === rawTab)
     ? (rawTab as SettingTab)

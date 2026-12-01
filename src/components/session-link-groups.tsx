@@ -563,7 +563,7 @@ export function SessionLinkGroups({
                                 m={m}
                                 busy={busyGroup}
                                 groupKey={detail.key}
-                                canUnify={detail.canUnify && detail.pairwise !== false}
+                                canUnify={detail.canUnify}
                                 onUnify={() => onUnify(detail, m)}
                                 onView={() => void openViewer(m)}
                                 onUnlink={() => onUnlinkMember(detail, m)}
@@ -595,7 +595,7 @@ export function SessionLinkGroups({
                                 m={m}
                                 busy={busyGroup}
                                 groupKey={detail.key}
-                                canUnify={detail.canUnify && detail.pairwise !== false}
+                                canUnify={detail.canUnify}
                                 onUnify={() => onUnify(detail, m)}
                                 onView={() => void openViewer(m)}
                                 onUnlink={() => onUnlinkMember(detail, m)}

@@ -16,7 +16,6 @@
 use serde_json::{json, Value};
 use std::path::Path;
 
-use crate::modules::config::store_dir;
 use crate::modules::trae_carriers::{expand_entries, overwrite_entry};
 use crate::modules::trae_discover::{get_client, storage_json_path, user_data_dir, TraeClient};
 use crate::modules::trae_switch::{effective_entries, is_running, launch, quit_client};
@@ -80,7 +79,10 @@ fn auth_keys_of(client: &TraeClient) -> Vec<String> {
 }
 
 fn backup_root() -> std::path::PathBuf {
-    store_dir().join("trae").join("backups")
+    crate::modules::config::data_subdir(
+        crate::modules::config::DataKind::Backups,
+        &["trae", "backups"],
+    )
 }
 
 /// AI 命令执行记录目录：`ModularData/ai-agent/command-execution/`。

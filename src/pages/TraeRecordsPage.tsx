@@ -1,4 +1,5 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useNavigate } from "react-router-dom";
 import { toast } from "sonner";
 import {
   AlertTriangle,
@@ -12,6 +13,7 @@ import {
   Database,
   Eye,
   FileDown,
+  FolderCog,
   FolderOpen,
   HardDrive,
   KeyRound,
@@ -158,6 +160,7 @@ export default function TraeRecordsPage() {
   const [contentInfo, setContentInfo] = useState<{ scanned: number; elapsedMs: number } | null>(null);
   // 导出目录（默认路径提示 + 打开按钮）
   const [exportDir, setExportDir] = useState("");
+  const navigate = useNavigate();
   // 解密库的表清单默认收起（~180 张表的标签墙会占掉半屏）
   const [tablesOpen, setTablesOpen] = useState(false);
   const tableRows = useMemo(
@@ -950,17 +953,23 @@ export default function TraeRecordsPage() {
     }
   }
 
-  /** 以某个成员为准覆盖其它副本（方向由后端的规范 source 决定，不猜）。 */
+  /** 以某个成员为准覆盖其它副本（多账号组一次覆盖到其它每一份）。 */
   async function linkUnifyFrom(group: TraeLinkGroupRow, member: TraeLinkMemberRow) {
     if (!clientKey) return;
-    const direction =
-      member.uid === group.canonicalUid ? "sourceToTarget" : "targetToSource";
+    // ⚠️ 用 `from:<uid>`，不用 sourceToTarget / targetToSource：那两种是「两端之间」
+    // 的方向，3 份以上的关联组表达不出「以第三份为准」，后端只会覆盖第一个 target，
+    // 界面看着成功、第三份却还是旧内容。`from:<uid>` 由后端展开覆盖其它每一份。
+    const others = Math.max(0, (group.members?.length ?? 2) - 1);
     setLinkOvBusy(group.key);
-    setLinkOvBusyNote(`正在以「${member.accountName}」的副本为准覆盖…`);
+    setLinkOvBusyNote(
+      others > 1
+        ? `正在以「${member.accountName}」的副本为准，覆盖另外 ${others} 份…`
+        : `正在以「${member.accountName}」的副本为准覆盖…`,
+    );
     try {
-      const r = await api.traeSessionSyncGroup(clientKey, group.groupId, direction);
+      const r = await api.traeSessionSyncGroup(clientKey, group.groupId, `from:${member.uid}`);
       toast.success("已同步", {
-        description: `保留 ${String(r.keptSid ?? "").slice(0, 8)} · 清理 ${r.removedRows ?? 0} 行`,
+        description: `以「${member.accountName}」为准，覆盖 ${r.count ?? 1} 份 · 清理 ${r.removedRows ?? 0} 行`,
       });
       await loadLinkOverview();
     } catch (cause) {
@@ -1292,7 +1301,7 @@ export default function TraeRecordsPage() {
       const res = await api.traeSessionSyncGroup(clientKey, g.groupId, direction);
       toast.success("同步完成", {
         description:
-          `已用${fromLabel}的内容覆盖${toLabel}（会话 id 保持 ${shortId(res.keptSid)}）` +
+          `已用${fromLabel}的内容覆盖${toLabel}（会话 id 保持 ${shortId(res.keptSid ?? "")}）` +
           ` · 重写 ${res.writtenRows} 行 · ${res.relaunched ? "客户端已自动重启" : "请手动启动客户端"}`,
       });
       await loadLinks();
@@ -1388,10 +1397,12 @@ export default function TraeRecordsPage() {
         </CardHeader>
       </Card>
 
-      {/* 导出目录提示（默认路径 + 打开按钮） */}
+      {/* 导出目录提示（当前生效路径 + 打开 / 改目录）。
+          ⚠️ 路径来自后端 `trae_export_dir`，它读的是「设置 → 数据目录」里的导出根，
+          所以这里显示什么，文件就真写在哪里（别再本地拼 `~/.twin-switch/trae/export`）。 */}
       {exportDir ? (
         <div className="flex flex-wrap items-center gap-2 rounded-lg border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
-          <span>
+          <span className="min-w-0 flex-1 break-all">
             导出目录：
             <code className="ml-1 font-mono">{exportDir}</code>
           </span>
@@ -1402,6 +1413,15 @@ export default function TraeRecordsPage() {
             onClick={() => void api.traeRevealPath(exportDir)}
           >
             <FolderOpen className="size-3.5" />打开
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            className="h-6 gap-1 px-2 text-xs"
+            onClick={() => navigate("/settings#data-paths")}
+            title="到「设置 → 数据目录」把导出目录换到别的盘"
+          >
+            <FolderCog className="size-3.5" />改目录
           </Button>
         </div>
       ) : null}

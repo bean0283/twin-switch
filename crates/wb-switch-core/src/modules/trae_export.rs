@@ -11,7 +11,6 @@ use rusqlite::Connection;
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use crate::modules::config::store_dir;
 use crate::modules::trae_discover::get_client;
 
 /// 解密库路径：`<工具目录>/trae/decrypted/<clientKey>.db`。
@@ -45,7 +44,9 @@ pub fn decrypted_view_path(client_key: &str) -> PathBuf {
 /// 只搬「默认位置 → 当前缓存根」这一个方向，且**目标已存在就跳过**（不覆盖）。
 /// 同盘时 `rename` 是毫秒级；跨盘退化成复制 + 删除。
 pub fn move_decrypted_to_cache_root(client_key: &str) -> Result<serde_json::Value, String> {
-    let old_dir = store_dir().join("trae").join("decrypted");
+    // ⚠️ 这里要的是**默认位置**（`store_dir`），不是 `data_dir(Cache)` ——
+    // 搬的正是「以前写在默认位置、现在该去新缓存根」的那份。
+    let old_dir = crate::modules::config::store_dir().join("trae").join("decrypted");
     let new_dir = decrypted_db_path(client_key)
         .parent()
         .map(|p| p.to_path_buf())
@@ -63,12 +64,17 @@ pub fn move_decrypted_to_cache_root(client_key: &str) -> Result<serde_json::Valu
     let mut skipped: Vec<String> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
 
-    // 只搬这个客户端的两个文件：`<key>.db` 与 `<key>.db.meta.json`。
+    // 只搬这个客户端自己的文件（快照 / 元信息 / 读取视图 / 视图来源标记）。
     // 不能整目录搬 —— 目录里还有别的客户端的快照，各自可能指向不同缓存根。
+    //
+    // ⚠️ `.view.json` 必须一起搬：它现在也落在缓存根下（见 `view_meta_path`），
+    // 漏掉就会「数据搬走了、来源标记还留在旧盘」，下次读取要么白判一次、
+    // 要么在旧位置留个永不再用的孤儿文件。
     for name in [
         format!("{client_key}.db"),
         format!("{client_key}.db.meta.json"),
         format!("{client_key}.view.db"),
+        format!("{client_key}.view.json"),
     ] {
         let src = old_dir.join(&name);
         if !src.is_file() {
@@ -209,6 +215,32 @@ pub fn write_snapshot_meta(client_key: &str, meta: &SnapshotMeta) {
 /// 丢弃元信息：快照内容不再可信时调用（下次使用会重新解密）。
 pub fn drop_snapshot_meta(client_key: &str) {
     let _ = std::fs::remove_file(snapshot_meta_path(client_key));
+}
+
+/// 写库后的**统一失效出口**：按实时库路径认出是哪个 Trae 客户端，丢弃它的解密快照元信息。
+///
+/// 由 [`crate::modules::trae_backup::swap_in_place`] 在替换成功后调用 ——
+/// 那里是**所有**写库操作（同步 / 导入 / 删除 / 会话编辑 / 轨迹）的唯一出口。
+///
+/// ⚠️⚠️ 为什么必须这么收口：快照元信息记着实时库的 `size / mtime / change-counter`，
+/// 库被换掉后元信息就过期了。谁在读之前没重新解密，读到的就是**写入前**的会话。
+/// 2026-12-01 实测的坏结果：在关联会话里点「以此为准」同步完、立刻打开切号弹窗，
+/// 弹窗里还是旧内容，用户照着又同步一次，把刚写好的新内容盖了回去。
+/// 逐个调用点补 `drop_snapshot_meta` 已经漏过（同步这条就漏了），所以按路径统一失效。
+///
+/// 认不出是哪个客户端（例如 WorkBuddy 的库）时**什么都不做**，不误删别人的快照。
+pub fn invalidate_for_live_db(live: &Path) {
+    let norm = |p: &Path| p.to_string_lossy().to_lowercase().replace('/', "\\");
+    let want = norm(live);
+    for c in crate::modules::trae_discover::CLIENTS.iter() {
+        if norm(&crate::modules::trae_discover::database_path(c)) == want {
+            drop_snapshot_meta(c.key);
+            // 读取视图（`.view.db`）是快照的副本，元信息也一并丢掉：
+            // 它自己的 provenance 判据能兜住，但留着旧标记只会让人以为还能用。
+            let _ = std::fs::remove_file(view_meta_path(c.key));
+            return;
+        }
+    }
 }
 
 /// 快照是否仍是「实时库的纯解密结果」。
@@ -359,29 +391,58 @@ pub fn promote_snapshot(client_key: &str, plain: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// 导出目录：`<工具目录>/trae/export/`。
+/// 导出目录：`<导出根>/trae/export/`（导出根见「设置 → 数据目录」）。
+///
+/// ⚠️ 必须走 `data_dir(Exports)`：写死 `store_dir()` 时用户在设置里改的导出目录
+/// 对这里无效，界面还照样显示 C 盘路径（2026-11-29 issue #26）。
 pub fn export_dir() -> PathBuf {
-    store_dir().join("trae").join("export")
+    crate::modules::config::data_subdir(crate::modules::config::DataKind::Exports, &["trae", "export"])
 }
 
 /// 整库备份目录（删除会话前）。
 pub fn backup_dir() -> PathBuf {
-    store_dir().join("trae").join("backup")
+    crate::modules::config::data_subdir(crate::modules::config::DataKind::Backups, &["trae", "backup"])
 }
 
 /// 会话回收站目录（删除会话后文件移入，可恢复）。
 pub fn deleted_sessions_dir() -> PathBuf {
-    store_dir().join("trae").join("deleted_sessions")
+    crate::modules::config::data_subdir(
+        crate::modules::config::DataKind::Trash,
+        &["trae", "deleted_sessions"],
+    )
 }
 
 /// 分批导入（`trae_import`）的整库备份目录。
 pub fn import_backup_dir() -> PathBuf {
-    store_dir().join("trae").join("import_backup")
+    crate::modules::config::data_subdir(
+        crate::modules::config::DataKind::Backups,
+        &["trae", "import_backup"],
+    )
 }
 
 /// WorkBuddy → Trae 导入的整库备份目录。
 pub fn wb_import_backup_dir() -> PathBuf {
-    crate::modules::config::data_dir(crate::modules::config::DataKind::Backups).join("workbuddy_import_backup")
+    crate::modules::config::data_subdir(
+        crate::modules::config::DataKind::Backups,
+        &["workbuddy_import_backup"],
+    )
+}
+
+/// WorkBuddy → WorkBuddy（导入清单）与「导出前整库备份」的目录。
+pub fn wb_export_backup_dir() -> PathBuf {
+    crate::modules::config::data_subdir(
+        crate::modules::config::DataKind::Backups,
+        &["workbuddy_export_backup"],
+    )
+}
+
+/// Trae 的**工作临时目录**（解密副本、回写中间产物）：`<缓存根>/trae/<name>`。
+///
+/// 这些目录都可随时重建，属于「缓存」那一类。⚠️ 新增临时目录一律走这里，
+/// 别再 `store_dir().join("trae").join(..)` —— 那样会绕过用户的缓存目录设置，
+/// 把几十 MB 的中间产物继续堆在 C 盘。
+pub fn work_dir(name: &str) -> PathBuf {
+    crate::modules::config::data_subdir(crate::modules::config::DataKind::Cache, &["trae", name])
 }
 
 /// 递归统计一个路径的字节数（文件即自身大小，目录累加）。
@@ -755,9 +816,16 @@ pub fn label_of(client_key: &str) -> String {
 fn format_ts(ts: &rusqlite::types::Value) -> String {
     match ts {
         rusqlite::types::Value::Integer(i) => {
+            // ⚠️ 库里存的是**真实 UTC 时刻**（秒或毫秒），显示前必须换成本机时区。
+            // `from_timestamp` 返回的是 UTC，直接 `format` 出来的就是 UTC 墙钟 ——
+            // 东八区会整整早 8 小时（2026-12-01 反馈：21:04 改过的会话显示成 13:04）。
             let secs = if *i > 1_000_000_000_000 { *i / 1000 } else { *i };
             chrono::DateTime::from_timestamp(secs, 0)
-                .map(|d| d.format("%Y-%m-%d %H:%M:%S").to_string())
+                .map(|d| {
+                    d.with_timezone(&chrono::Local)
+                        .format("%Y-%m-%d %H:%M:%S")
+                        .to_string()
+                })
                 .unwrap_or_else(|| i.to_string())
         }
         rusqlite::types::Value::Text(s) => s.clone(),
@@ -809,10 +877,12 @@ struct ViewProvenance {
 }
 
 fn view_meta_path(client_key: &str) -> PathBuf {
-    store_dir()
-        .join("trae")
-        .join("decrypted")
-        .join(format!("{client_key}.view.json"))
+    // 与 `decrypted_db_path` / `decrypted_view_path` 必须同一个根：
+    // 元信息落在 C 盘、数据落在 D 盘时，换电脑/清缓存会「数据还在、元信息没了」。
+    crate::modules::config::data_subdir(
+        crate::modules::config::DataKind::Cache,
+        &["trae", "decrypted", &format!("{client_key}.view.json")],
+    )
 }
 
 fn current_view_provenance(snap: &Path, wal: &Path, frames: usize) -> Option<ViewProvenance> {
@@ -2656,5 +2726,41 @@ mod tests {
                 println!("   {} | {}", it["role"].as_str().unwrap_or(""), it["snippet"].as_str().unwrap_or(""));
             }
         }
+    }
+
+    /// 回归（2026-12-01 用户反馈）：Trae 会话的「更新时间」整整早 8 小时。
+    ///
+    /// 根因：库里存的是真实 UTC 时刻（秒/毫秒），`DateTime::from_timestamp` 返回 UTC，
+    /// 直接 `format` 出来就是 UTC 墙钟 —— 东八区看着像「差 8 个时区」。
+    ///
+    /// 判据用**回环**：显示串按本机时区解析回去，必须等于原始时间戳。
+    /// 这样不依赖测试机时区；而一旦又退回 UTC 格式化，在非 UTC 机器上会差一个偏移量。
+    #[test]
+    fn format_ts_renders_in_local_time() {
+        use chrono::TimeZone;
+
+        let ms: i64 = 1_796_000_000_000;
+        let text = format_ts(&rusqlite::types::Value::Integer(ms));
+        let naive = chrono::NaiveDateTime::parse_from_str(&text, "%Y-%m-%d %H:%M:%S")
+            .unwrap_or_else(|e| panic!("显示串 {text} 不是预期格式: {e}"));
+        let back = chrono::Local
+            .from_local_datetime(&naive)
+            .single()
+            .expect("本地时间应唯一")
+            .timestamp_millis();
+        assert!(
+            (back - ms).abs() <= 1000,
+            "显示串 {text} 还原后与原始时间戳差 {} ms（多半是把 UTC 直接格式化了）",
+            back - ms
+        );
+
+        // 秒级入参走同一条路（Trae 的 `updated_at` 是秒）
+        assert_eq!(format_ts(&rusqlite::types::Value::Integer(ms / 1000)), text);
+
+        // 文本原样返回：有些表存的就是本地时间字符串，不能二次解释
+        assert_eq!(
+            format_ts(&rusqlite::types::Value::Text("2026-12-01 21:04:47".into())),
+            "2026-12-01 21:04:47"
+        );
     }
 }

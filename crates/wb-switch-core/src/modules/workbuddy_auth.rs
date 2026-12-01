@@ -23,7 +23,7 @@
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 
-use crate::modules::config::{atomic_write, now_ms, store_dir};
+use crate::modules::config::{atomic_write, now_ms};
 
 // ---------------------------------------------------------------------------
 // 国内版常量（单一事实来源）
@@ -86,9 +86,9 @@ pub fn workbuddy_db_path() -> PathBuf {
     data_root().join("workbuddy.db")
 }
 
-/// 登录态备份目录（本工具自己的存储根下）。
+/// 登录态备份目录（「备份」那一类的根下，用户可在设置里改盘）。
 fn backup_dir() -> PathBuf {
-    store_dir().join("backups")
+    crate::modules::config::data_subdir(crate::modules::config::DataKind::Backups, &["backups"])
 }
 
 /// 官方退出标记：在完整认证文件名后**追加**后缀（不是替换 `.info`）。

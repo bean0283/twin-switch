@@ -43,9 +43,10 @@ use crate::modules::qoder_sessions;
 const PACK_KIND: &str = "qoder";
 
 fn export_dir() -> PathBuf {
-    crate::modules::config::store_dir()
-        .join("qoder")
-        .join("export")
+    crate::modules::config::data_subdir(
+        crate::modules::config::DataKind::Exports,
+        &["qoder", "export"],
+    )
 }
 
 fn sql_to_json(v: SqlVal) -> Value {

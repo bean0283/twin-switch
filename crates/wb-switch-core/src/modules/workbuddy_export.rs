@@ -70,7 +70,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use crate::modules::config::store_dir;
 use crate::modules::process_list;
 use crate::modules::trae_export;
 use crate::modules::workbuddy_accounts;
@@ -1151,8 +1150,7 @@ pub fn export_sessions(
     }
 
     // 3) 备份数据库三件套
-    let backup_dir = store_dir()
-        .join("workbuddy_export_backup")
+    let backup_dir = crate::modules::trae_export::wb_export_backup_dir()
         .join(chrono::Local::now().format("%Y%m%d-%H%M%S").to_string());
     std::fs::create_dir_all(&backup_dir).map_err(|e| format!("创建备份目录失败: {e}"))?;
     let db = db_path();
@@ -1241,7 +1239,7 @@ pub fn export_sessions(
     //    （`workbuddy_export_backup` 下的条目名是**裸时间戳**，没有客户端前缀 ——
     //      `backup_owner_and_stamp` 会把这整个目录归成一组，否则每批自成一组的「最新一批」、
     //      永远命中安全网、一份都清不掉）。
-    let (pruned, freed) = trae_export::prune_with_policy(&store_dir().join("workbuddy_export_backup"));
+    let (pruned, freed) = trae_export::prune_with_policy(&trae_export::wb_export_backup_dir());
     if pruned > 0 {
         log(&format!(
             "已清理 {pruned} 份旧备份，回收 {:.1} MB（按设置里的整库备份保留策略）",

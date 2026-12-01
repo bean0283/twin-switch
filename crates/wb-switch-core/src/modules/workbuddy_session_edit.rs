@@ -48,7 +48,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
-use crate::modules::config::{now_ms, store_dir};
+use crate::modules::config::now_ms;
 use crate::modules::{
     workbuddy_accounts, workbuddy_auth, workbuddy_sessions as wbs, workbuddy_source,
     workbuddy_switch,
@@ -1382,7 +1382,8 @@ pub fn list_target_uids() -> Value {
 /// 备份正文文件（可还原）。返回备份文件路径。
 fn backup_body(src: &Path, cid: &str, tag: &str) -> Result<PathBuf, String> {
     let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
-    let dir = store_dir().join("backup").join(format!("wb_body_{tag}_{stamp}"));
+    let dir = crate::modules::config::data_subdir(crate::modules::config::DataKind::Backups, &["backup"])
+        .join(format!("wb_body_{tag}_{stamp}"));
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建正文备份目录失败: {e}"))?;
     let dest = dir.join(format!("{cid}.jsonl"));
     std::fs::copy(src, &dest).map_err(|e| format!("备份正文失败: {e}"))?;

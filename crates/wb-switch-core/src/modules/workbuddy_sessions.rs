@@ -340,8 +340,7 @@ pub(crate) fn backup_db(tag: &str) -> Result<PathBuf, String> {
         return Err(format!("会话库不存在，未做任何改动：{}", db.display()));
     }
     let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
-    let dir = store_dir()
-        .join("backup")
+    let dir = crate::modules::config::data_subdir(crate::modules::config::DataKind::Backups, &["backup"])
         .join(format!("wb_sessions_{tag}_{stamp}"));
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建备份目录失败: {e}"))?;
     for suffix in ["", "-wal", "-shm"] {
@@ -361,7 +360,7 @@ pub(crate) fn backup_db(tag: &str) -> Result<PathBuf, String> {
 }
 
 fn trash_dir() -> PathBuf {
-    store_dir().join("trash").join("wb-sessions")
+    crate::modules::config::data_subdir(crate::modules::config::DataKind::Trash, &["trash", "wb-sessions"])
 }
 
 /// 把会话正文挪进本工具回收站（可还原）。源不存在时返回 false。
@@ -2787,9 +2786,11 @@ pub fn link_all(opt: LinkOptions) -> Result<Value, String> {
         // 已关联副本的内容同步（纯追加）。
         if !refresh_pairs.is_empty() {
             let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
-            let dir = store_dir()
-                .join("backup")
-                .join(format!("wb_bodies_link_{stamp}"));
+            let dir = crate::modules::config::data_subdir(
+                crate::modules::config::DataKind::Backups,
+                &["backup"],
+            )
+            .join(format!("wb_bodies_link_{stamp}"));
             let target_uid = opt.target_uid.clone().unwrap_or_default();
             let (r, rs, dv, sm) = refresh_linked_copies(
                 &conn,

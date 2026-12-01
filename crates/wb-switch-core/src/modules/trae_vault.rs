@@ -199,9 +199,10 @@ pub fn export_pack(client_key: &str) -> Result<Value, String> {
 
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
     let filename = format!("trae-accounts-{client_key}-{stamp}.json");
-    let dir = crate::modules::config::store_dir()
-        .join("trae")
-        .join("exports");
+    let dir = crate::modules::config::data_subdir(
+        crate::modules::config::DataKind::Exports,
+        &["trae", "exports"],
+    );
     std::fs::create_dir_all(&dir).map_err(|e| format!("建导出目录失败：{e}"))?;
     let path = dir.join(&filename);
 

@@ -18,7 +18,6 @@ use std::path::{Path, PathBuf};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 
-use crate::modules::config::store_dir;
 use crate::modules::trae_decrypt::{decrypt_database, decrypt_page, hex_to_bytes, verify_page1_hmac};
 use crate::modules::trae_discover::{database_path, extra_roots, get_client, snapshot_root};
 use crate::modules::trae_export::{backup_dir, deleted_sessions_dir, is_session_id, label_of, open_decrypted};
@@ -507,9 +506,7 @@ fn delete_sessions_core(
         return Err(format!("实时加密库不存在：{}", live.display()));
     }
     let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
-    let work = store_dir()
-        .join("trae")
-        .join("delete_tmp")
+    let work = crate::modules::trae_export::work_dir("delete_tmp")
         .join(format!("{client_key}-{stamp}"));
     let cleanup = |work: &Path| {
         let _ = std::fs::remove_dir_all(work);

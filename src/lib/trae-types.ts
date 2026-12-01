@@ -757,7 +757,10 @@ export interface TraeLinkGroupRow {
   sourceSessionId: string;
   /** 组里的「规范 source」账号（最早登记的成员）：同步方向由它决定，界面不许自己猜。 */
   canonicalUid?: string;
-  /** 只有两端时才允许「以某端为准」（后端同步接口是两两处理，多端会漏）。 */
+  /**
+   * 只有两端时为 `true`。**仅表示「方向可以是二选一」**，与能不能点「以此为准」无关：
+   * 3 份以上的组用 `from:<uid>` 一次覆盖其它每一份（后端已支持，别再拿它禁按钮）。
+   */
   pairwise?: boolean;
   canUnify: boolean;
   canCopy: boolean;

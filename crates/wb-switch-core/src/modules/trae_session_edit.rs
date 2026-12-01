@@ -67,7 +67,6 @@ use rusqlite::types::ValueRef;
 use rusqlite::{params, params_from_iter, Connection};
 use serde_json::{json, Map, Value};
 
-use crate::modules::config::store_dir;
 use crate::modules::trae_decrypt::decrypt_database;
 use crate::modules::trae_delete::{classify_tables, merge_wal_into_plain, resolve_live_key};
 use crate::modules::trae_discover::{database_path, get_client};
@@ -1243,9 +1242,7 @@ pub fn edit_save(
         return Err(format!("实时加密库不存在：{}", live.display()));
     }
     let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
-    let work = store_dir()
-        .join("trae")
-        .join("edit_tmp")
+    let work = crate::modules::trae_export::work_dir("edit_tmp")
         .join(format!("{client_key}-{stamp}"));
     let cleanup = |work: &Path| {
         let _ = std::fs::remove_dir_all(work);

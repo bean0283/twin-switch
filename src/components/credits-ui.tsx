@@ -158,15 +158,35 @@ function expiryTone(p: CreditPack): string {
 
 /** 卡片里的紧凑积分包行：`100 积分 · 签到奖励` + 右侧到期 + 进度条。 */
 function PackageRow({ p }: { p: CreditPack }) {
+  /**
+   * 已经用掉一部分的包，把「剩余 / 总量」一起写出来。
+   *
+   * 起因（2026-11-29 用户反馈）：同一天同一分钟到期的两个包都叫「平台奖励积分」，
+   * 一个 83.33 一个 100，看起来像同一行被渲染了两遍。其实它们是各自独立的两笔
+   * （签到连发时一分钟内到账多个），但只写「83.33 积分」时根本看不出差别。
+   * 补上分母后 `83.33 / 100` 与 `100.00 / 100` 一眼就能分开，也不用解释 83.33 从哪来。
+   * 只对「部分使用」的包加，未动过的包仍只显示剩余，避免满屏都是分母。
+   */
+  const partial = p.remaining != null && p.total != null && p.total > 0 && p.remaining < p.total;
   return (
     <div className="min-w-0 space-y-1.5">
       <div className="flex min-w-0 items-baseline justify-between gap-2">
         <span className="flex min-w-0 items-baseline gap-1.5">
           <span
             className="shrink-0 text-xs font-medium tabular-nums"
-            title={p.remaining == null ? "接口没给这个包的额度信息" : undefined}
+            title={
+              p.remaining == null
+                ? "接口没给这个包的额度信息"
+                : partial
+                  ? `剩余 ${credits(p.remaining)}，总量 ${credits(p.total)}，已用 ${credits(p.used)}`
+                  : undefined
+            }
           >
-            {p.remaining == null ? "额度未知" : `${credits(p.remaining)} 积分`}
+            {p.remaining == null
+              ? "额度未知"
+              : partial
+                ? `${credits(p.remaining)} / ${credits(p.total)} 积分`
+                : `${credits(p.remaining)} 积分`}
           </span>
           <span className="min-w-0 truncate text-[11px] text-muted-foreground" title={p.name}>
             {p.name}

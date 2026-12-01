@@ -1861,7 +1861,7 @@ fn err_unless_backup_dir(raw: &str) -> Result<String, String> {
         trae_export::backup_dir(),
         trae_export::import_backup_dir(),
         trae_export::wb_import_backup_dir(),
-        config::store_dir().join("workbuddy_export_backup"),
+        trae_export::wb_export_backup_dir(),
     ];
     let inside = roots.iter().any(|r| {
         let r = trae_cleanup::lexically_normalized(r);
@@ -2930,6 +2930,9 @@ pub async fn trae_session_unlink_member(
 
 /// Trae：「同步差异」——把关联组里较新一端的内容，就地覆盖到较旧一端
 /// （保持会话 id 不变，客户端里的位置与归属不动）。
+///
+/// `direction`：`sourceToTarget` / `targetToSource`（两端），或 `from:<uid>`
+/// （以该账号的副本为准，覆盖组内其它**全部**成员 —— 3 份以上的关联组只能这么表达）。
 ///
 /// 这是**写库**操作：内部会结束客户端 → 整份备份 → 增量回写 → 校验 → 重启，
 /// 全程几十秒，必须走 `spawn_blocking`（与 `trae_import_run` 同款处理），

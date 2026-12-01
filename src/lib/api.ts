@@ -1075,20 +1075,26 @@ export function traeSessionUnlinkMember(
  * ⚠️ 这是**写库**操作（会结束客户端 → 备份 → 增量回写 → 校验 → 重启），
  * 耗时几十秒。进度走 `trae-import-progress` 事件。
  *
- * `direction` 指「以哪一端为准」：`sourceToTarget` / `targetToSource`。
+ * `direction` 指「以哪一端为准」：`sourceToTarget` / `targetToSource`（两端之间），
+ * 或 `from:<uid>`（以这个账号的副本为准，覆盖组内**其它全部**成员 ——
+ * 3 份以上的关联组只能用这条，否则第三个账号会被漏掉）。
  */
 export function traeSessionSyncGroup(
   clientKey: string,
   groupId: string,
-  direction: "sourceToTarget" | "targetToSource",
+  direction: "sourceToTarget" | "targetToSource" | `from:${string}`,
 ): Promise<{
   ok: boolean;
   groupId: string;
   direction: string;
-  keptSid: string;
+  /** 只覆盖一份时是被覆盖的那条会话 id；多份时为 `null`（看 `groups[]`）。 */
+  keptSid: string | null;
   fromSid: string;
+  /** 实际写出几份（`from:<uid>` 在 3 账号组里 = 2）。 */
+  count: number;
   removedRows: number;
   writtenRows: number;
+  groups: { keptSid: string; fromSid: string; removedRows: number; writtenRows: number }[];
   pages: number;
   relaunched: boolean;
   /** ⚠️ `null` = 未备份（开关关着），与「备份失败」不是一回事。 */
