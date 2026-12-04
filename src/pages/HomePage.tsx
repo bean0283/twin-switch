@@ -20,6 +20,7 @@ import {
 } from "lucide-react";
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { HomeTodoBar } from "@/components/home-todo-bar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -516,6 +517,34 @@ export default function HomePage() {
       .slice(0, 3);
   }, [credits]);
 
+  /**
+   * 待办条的数据：**只收「需要用户动手」的两类**，其余信号首页卡片已经表达了。
+   *
+   * - 需重新登录：积分查询失败且原因是鉴权（`authError` 由后端落库，401 会写成
+   *   「登录已失效…」）—— 这类账号点进去重登一次就能救回来；
+   * - 积分将过期：7 天内到期的额度包。
+   */
+  const todoRelogin = useMemo(() => {
+    return (credits?.accounts ?? [])
+      .filter((a) => !a.ok && /登录|失效|401|token/i.test(a.error ?? ""))
+      .map((a) => ({ name: a.account.name, to: "/workbuddy-switch" }));
+  }, [credits]);
+
+  const todoExpiring = useMemo(() => {
+    const now = Date.now();
+    const week = 7 * 86_400_000;
+    return expiring
+      .filter((e) => {
+        const at = e.r.expireAt ?? 0;
+        return at > now && at - now <= week;
+      })
+      .map((e) => ({
+        name: e.name,
+        days: Math.ceil(((e.r.expireAt ?? 0) - now) / 86_400_000),
+        amount: e.r.remaining,
+      }));
+  }, [expiring]);
+
   return (
     <div className="mx-auto flex min-h-full w-full max-w-6xl flex-col gap-5 px-4 py-6">
       <div className="flex flex-wrap items-start justify-between gap-3">
@@ -609,6 +638,9 @@ export default function HomePage() {
           loading={!reclaim && reclaimBusy}
         />
       </div>
+
+      {/* 待办条：0 条时不渲染，不改变版式 */}
+      <HomeTodoBar relogin={todoRelogin} expiring={todoExpiring} />
 
       {/* 自动签到：每天首次时把还没签的平台各签一次（已签的不重复触发）。
           放在概览数字下面 —— 它是「今天要不要做点什么」的入口，不适合沉到底部。 */}

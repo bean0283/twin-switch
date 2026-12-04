@@ -833,18 +833,52 @@ pub fn switch_plan(client_key: &str, source_uid: &str, target_uid: &str) -> Valu
             None
         };
 
-        let state = match (member_sid.is_some(), alive, twin.is_some()) {
-            (true, true, _) => {
+        // 「待核验」：目标账号里有**同标题**的副本，但条数不一样。
+        //
+        // ⚠️ 这一档存在的意义：它既不能当 `twin`（同内容副本，只登记关联就完事），
+        // 也不该悄悄按 `unlinked` 新建第二份 —— 两条同标题、条数不同的会话很可能就是
+        // 同一段对话（只是少聊了一轮），直接新建会让客户端里出现两条几乎一样的会话。
+        // 所以只**提示**，默认不勾选，让用户自己决定。
+        let similar = if !is_assistant
+            && member_sid.is_none()
+            && twin.is_none()
+            && !s.title.trim().is_empty()
+        {
+            all.iter()
+                .find(|t| {
+                    !assistant_sids.contains(&t.id)
+                        && target_ids.iter().any(|u| *u == t.owner_uid)
+                        && t.title == s.title
+                        && t.messages != s.messages
+                        && t.messages > 0
+                })
+                .map(|t| (t.id.clone(), t.messages))
+        } else {
+            None
+        };
+
+        let state = match (
+            member_sid.is_some(),
+            alive,
+            twin.is_some(),
+            similar.is_some(),
+        ) {
+            (true, true, _, _) => {
                 counts.0 += 1;
                 "linked"
             }
-            (true, false, _) => {
+            (true, false, _, _) => {
                 counts.1 += 1;
                 "missing"
             }
-            (false, _, true) => {
+            (false, _, true, _) => {
                 counts.2 += 1;
                 "twin"
+            }
+            // 待核验不并入默认勾选：拿不准的时候不替用户做「覆盖/新建」的决定。
+            (false, _, _, true) => {
+                counts.3 += 1;
+                "verify"
             }
             _ => {
                 counts.3 += 1;
@@ -852,7 +886,8 @@ pub fn switch_plan(client_key: &str, source_uid: &str, target_uid: &str) -> Valu
             }
         };
         // 已关联（含 missing / twin）默认勾上：切完把内容带过去。
-        let default_checked = state != "unlinked";
+        // ⚠️ `verify`（待核验）**不勾**：拿不准的时候不替用户做「覆盖还是新建」的决定。
+        let default_checked = state != "unlinked" && state != "verify";
         if default_checked {
             counts.4 += 1;
         }
@@ -896,6 +931,9 @@ pub fn switch_plan(client_key: &str, source_uid: &str, target_uid: &str) -> Valu
             "direction": direction,
             // 「这是一条 TRAE 宝（个人助理）会话」—— 界面据此加标签、走就地覆盖。
             "assistant": is_assistant,
+            // 待核验时给出「目标账号那条同标题会话」的 id 与条数，界面才能说清差多少。
+            "similarSessionId": similar.as_ref().map(|(id, _)| id.clone()),
+            "similarMessages": similar.as_ref().map(|(_, n)| *n),
             // 目标那份比源新（会覆盖用户更想留的那一份）⇒ 提醒用。
             "targetAhead": target_session
                 .map(|t| t.messages > s.messages)
@@ -982,6 +1020,7 @@ fn switch_state_text(state: &str) -> &'static str {
         "linked" => "已关联 · 切换后同步内容",
         "missing" => "关联断开 · 会补一份副本",
         "twin" => "目标已有同内容副本 · 只登记关联",
+        "verify" => "目标有同标题会话（条数不同）· 待你确认",
         _ => "未关联 · 勾选后新建副本",
     }
 }
@@ -1948,6 +1987,8 @@ mod tests {
         assert_eq!(switch_state_text("linked"), "已关联 · 切换后同步内容");
         assert_eq!(switch_state_text("missing"), "关联断开 · 会补一份副本");
         assert_eq!(switch_state_text("twin"), "目标已有同内容副本 · 只登记关联");
+        // 「待核验」是 2026-12-04 新增的一档：同标题、条数不同 —— 只提示，不替用户决定。
+        assert_eq!(switch_state_text("verify"), "目标有同标题会话（条数不同）· 待你确认");
         assert_eq!(switch_state_text("unlinked"), "未关联 · 勾选后新建副本");
         // 未知态不许 panic，回落到「未关联」（最保守，不会误报已关联）
         assert_eq!(switch_state_text("nonsense"), "未关联 · 勾选后新建副本");

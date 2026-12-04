@@ -597,6 +597,18 @@ async fn refresh_account_token(mut account: Value) -> (Value, Option<String>) {
             .or_else(|| resp.get("msg"))
             .and_then(|v| v.as_str())
             .unwrap_or("（响应里没有 message / msg 字段）");
+        // ⚠️ 鉴权失败必须**说成鉴权失败**。同类项目实测（workbuddy-shift 0.7.4）：上游吊销
+        // 凭据时回 401 + 一张通用错误网页，卡片上却写「可能是代理或网关拦截」，用户去查网络，
+        // 而真正原因是这枚凭据已经被作废。这里把「不是网络问题」直接写进文案。
+        if code == 401 || code == 403 {
+            return (
+                account,
+                Some(format!(
+                    "登录已失效（HTTP {code}），这个账号需要重新登录一次 —— 不是网络或代理问题。                     上游原文：{}",
+                    msg.chars().take(160).collect::<String>()
+                )),
+            );
+        }
         return (
             account,
             Some(format!("服务端拒绝（POST {url} → code={code}）：{msg}")),
@@ -791,6 +803,37 @@ pub fn account_token_info(account_id: &str) -> Result<Value, String> {
 ///
 /// ⚠️ 「跳过」与「失败」必须长得不一样：跳过 = `Ok` + `refreshed:false`；
 ///    真失败（网络 / 服务端拒绝 / 落盘失败）一律 `Err`，界面照实原文显示。
+// ---------------------------------------------------------------------------
+// 同账号刷新串行（一次性轮换令牌的唯一护栏）
+// ---------------------------------------------------------------------------
+
+/// 刷新一个账号的令牌：**同账号串行 + 锁内重读账号库**。
+///
+/// ⚠️⚠️ 为什么必须这么写（2026-12-04 对照同类项目后补的护栏）：
+/// WorkBuddy 的 `refresh_token` 是**一次性轮换**的 —— 用一次就作废，同时下发新的一枚。
+/// 我们至少有三条路径会刷同一个账号：手动续期、积分查询遇 401、批量续期。
+/// 它们各自拿着**调用方早先读出的快照**去刷；两条路径用同一枚旧令牌先后打过去，
+/// 第二条会被上游判成「已作废的令牌又被使用」，上游于是把**整个令牌族**吊销，
+/// 连第一条刚拿到的新令牌一起作废 ⇒ 用户看到「好几个账号同一秒全变成需重新登录」。
+/// （同类项目 NextAgentX 2026-12-01 就是这么一次废掉 6 个账号的。）
+///
+/// 所以两条规矩：① 同账号同一时刻只允许一个刷新；② 进锁后**重读账号库**，
+/// 用磁盘上最新的那枚令牌去刷 —— 等待者做的是合法轮换，而不是复用旧令牌。
+pub async fn refresh_account_locked(account_id: &str) -> Result<(Value, Option<String>), String> {
+    // 门闩按「客户端 + 账号」分开，Trae / Qoder 用的是同一套（见 `modules::token_gate`）。
+    let gate = crate::modules::token_gate::gate(&format!("workbuddy::{account_id}"));
+    let _held = gate.lock().await;
+    let latest = workbuddy_vault::find_account(account_id)
+        .ok_or_else(|| format!("账号 {account_id} 不在账号库里（可能已被删除）"))?;
+    let (refreshed, why) = refresh_account_token(latest).await;
+    if why.is_none() {
+        // 锁内写回：否则后到的调用可能拿旧值把刚刷好的令牌覆盖回去。
+        workbuddy_vault::update_tokens(account_id, &refreshed)
+            .map_err(|e| format!("token 已刷新，但写回账号库失败：{e}"))?;
+    }
+    Ok((refreshed, why))
+}
+
 pub async fn refresh_account_token_info(account_id: &str, force: bool) -> Result<Value, String> {
     let acc = raw_account(account_id).ok_or_else(|| {
         format!("账号库里没有 id 为 {account_id} 的账号（可能已被删除，刷新列表看看）。")
@@ -821,15 +864,12 @@ pub async fn refresh_account_token_info(account_id: &str, force: bool) -> Result
         }));
     }
 
-    let (refreshed, why) = refresh_account_token(acc.clone()).await;
+    // ⚠️ 走串行入口：并发路径拿同一枚旧令牌会触发上游「整族吊销」。
+    // 写回也在锁内完成（见 `refresh_account_locked`），这里不再重复写。
+    let (refreshed, why) = refresh_account_locked(account_id).await?;
     if let Some(why) = why {
         return Err(format!("刷新失败：{why}"));
     }
-    // 落盘失败必须报出来：界面显示「已刷新」而库里还是旧 token 是最坏的结果。
-    // ⚠️ 不用再手动清积分缓存：`update_tokens` → `save_accounts`（账号库唯一写出口）
-    //    已经顺手 `clear_cache()`，两处都写就成了两条判据（见 workbuddy_vault）。
-    workbuddy_vault::update_tokens(account_id, &refreshed)
-        .map_err(|e| format!("token 已刷新，但写回账号库失败：{e}"))?;
 
     let new_exp = access_exp_ms(&refreshed);
     let new_rt_exp = refresh_exp_ms(&refreshed);
@@ -1128,7 +1168,16 @@ async fn query_account(account: &CreditAccount) -> Value {
 
     if is_unauthorized(&summary) || is_unauthorized(&paid) || is_unauthorized(&free) {
         if !str_at(&working, "refresh_token").is_empty() {
-            let (refreshed, why) = refresh_account_token(working.clone()).await;
+            // ⚠️ 同账号串行 + 锁内重读：积分查询与手动续期可能同时触发刷新，
+            // 拿同一枚旧令牌并发去刷会被上游判成「令牌复用」并吊销整族。
+            let (refreshed, why) = match workbuddy_vault::account_id(&working) {
+                id if !id.is_empty() => match refresh_account_locked(&id).await {
+                    Ok(v) => v,
+                    // 账号档读不出来（已被删 / 损坏）时才退回快照刷新。
+                    Err(_) => refresh_account_token(working.clone()).await,
+                },
+                _ => refresh_account_token(working.clone()).await,
+            };
             if why.is_none() {
                 working = refreshed;
                 refresh_attempted = true;

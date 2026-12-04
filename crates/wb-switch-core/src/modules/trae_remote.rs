@@ -963,6 +963,21 @@ pub async fn refresh_account_token(
     account_id: &str,
     force: bool,
 ) -> Result<Value, String> {
+    // ⚠️⚠️ 同账号**串行**：上游的 refresh_token 是**一次性轮换**的（用一次就作废并下发新的一枚）。
+    // 手动续期 / 额度查询遇 401 / 批量续期三条路径各拿「调用方早先读出的快照」去刷，
+    // 两条用同一枚旧令牌先后打过去 ⇒ 第二条被判「已作废的令牌又被使用」⇒ 上游把**整族**
+    // 吊销，连第一条刚拿到的新令牌一起作废（同类项目 NextAgentX 2026-12-01 一次废掉 6 个账号）。
+    // 进锁后 `account_material` 会重读账号档，所以等待者做的是合法轮换。
+    let gate = crate::modules::token_gate::gate(&format!("{client_key}::{account_id}"));
+    let _held = gate.lock().await;
+    refresh_account_token_inner(client_key, account_id, force).await
+}
+
+async fn refresh_account_token_inner(
+    client_key: &str,
+    account_id: &str,
+    force: bool,
+) -> Result<Value, String> {
     let (m, source) = account_material(client_key, account_id)
         .ok_or_else(|| "这个账号没有可读的凭证，无法续期。".to_string())?;
     let exp = jwt_exp(&m.access_token);

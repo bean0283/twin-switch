@@ -1095,8 +1095,14 @@ export function traeSessionSyncGroup(
   /** 只覆盖一份时是被覆盖的那条会话 id；多份时为 `null`（看 `groups[]`）。 */
   keptSid: string | null;
   fromSid: string;
-  /** 实际写出几份（`from:<uid>` 在 3 账号组里 = 2）。 */
+  /** 实际写出几份（`from:<uid>` 在 3 账号组里 = 2）。**只算成功的**。 */
   count: number;
+  /**
+   * 没写成的份数 + 原因。⚠️ 0 份成功且 failedCount>0 时后端会直接报错，
+   * 走到这里说明是「部分成功」——界面必须把失败的几条说出来，不许只报「已完成」。
+   */
+  failedCount: number;
+  failed: { groupId: string; error: string }[];
   removedRows: number;
   writtenRows: number;
   groups: { keptSid: string; fromSid: string; removedRows: number; writtenRows: number }[];
@@ -1122,6 +1128,9 @@ export function traeSessionSyncGroups(
 ): Promise<{
   ok: boolean;
   count: number;
+  /** 没写成的组数（单组失败已回滚，不影响其它组）。 */
+  failedCount: number;
+  failed: { groupId: string; error: string }[];
   groups: {
     groupId: string;
     direction: string;

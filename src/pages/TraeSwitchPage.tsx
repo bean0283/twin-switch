@@ -23,6 +23,7 @@ import {
 } from "lucide-react";
 
 import { AccountCard, Chip, IconAction } from "@/components/account-card";
+import { StatusBadge } from "@/components/status-badge";
 import { RenewAllTokensButton } from "@/components/renew-all-tokens";
 import { SHOW_LOCAL_LOGIN_IMPORT } from "@/lib/feature-flags";
 import { useClientLifecycle } from "@/lib/use-client-lifecycle";
@@ -68,7 +69,6 @@ import { TraeResetLogin } from "@/components/trae-reset-login";
 import { AccountTokenDialog } from "@/components/account-token-dialog";
 import * as api from "@/lib/api";
 import { resolveSelectableKey, selectableClients } from "@/lib/trae-client-list";
-import { cn } from "@/lib/utils";
 import type {
   TraeAccountOverview,
   TraeAdoptMergedResult,
@@ -424,7 +424,7 @@ export default function TraeSwitchPage() {
       workspacePath: string;
       messages: number;
       updated: string;
-      state: "linked" | "missing" | "twin" | "unlinked";
+      state: "linked" | "missing" | "twin" | "verify" | "unlinked";
       stateText: string;
       defaultChecked: boolean;
       targetSessionId: string | null;
@@ -432,6 +432,8 @@ export default function TraeSwitchPage() {
       syncMode: "sync" | "copy" | "link";
       direction: string | null;
       targetAhead: boolean;
+      /** 待核验时：目标账号那条同标题会话的条数（界面用来说明差多少）。 */
+      similarMessages?: number | null;
       disabled: boolean;
     }[];
   } | null>(null);
@@ -492,6 +494,14 @@ export default function TraeSwitchPage() {
    * 内置默认里 `solo-cn` 仍排第一，但它已被摘掉（并入 Trae CN、本机没有它的程序）
    * ⇒ 界面上看到的第一项就是 `trae-cn`。别在任何地方写死 `solo-cn`，用户根本看不到它。
    */
+
+  // ---- 积分：与账号卡片融合显示（展示层与 WorkBuddy 侧同一套）----
+  //
+  // ⚠️ 声明放在这里（而不是页面下半部分）：扫码登录成功时要**主动重查一次积分**
+  //    （见下方 `traeOauthStatus` 轮询的 `done` 分支）。`useTraeCredits` 只在
+  //    clientKey 变化时自己拉一遍，新账号进来不会自动出现数字，
+  //    用户看到的就是「登录完成但页面没刷新」（2026-12-04 反馈，与 WorkBuddy 侧同源）。
+  const credits = useTraeCredits(clientKey);
 
   async function loadOverview(key: string) {
     setLoading(true);
@@ -580,7 +590,10 @@ export default function TraeSwitchPage() {
           clearInterval(t);
           if (s.state === "done") {
             toast.success(s.message);
+            // 账号库与积分是两个数据源：只 `loadOverview` 的话，新账号卡片没有积分，
+            // 看起来像「登录没生效、要手动刷新」。
             void loadOverview(clientKey);
+            void credits.refresh();
           }
         }
       } catch {
@@ -876,9 +889,17 @@ export default function TraeSwitchPage() {
     setSyncLog([]);
     try {
       const r = await api.traeSessionSyncGroups(clientKey, items);
-      toast.success(`已同步 ${r.count} 个关联会话`, {
-        description: r.relaunched ? "已自动重启客户端" : "同步完成，但自动重启客户端失败",
-      });
+      // ⚠️ 部分失败不能报成「已同步 N 个」就完事：单组失败已回滚，但用户必须知道
+      // 哪几条没成 —— 否则他会以为都同步好了（「空与失败不许长得一样」）。
+      if (r.failedCount > 0) {
+        toast.warning(`已同步 ${r.count} 个，${r.failedCount} 个失败`, {
+          description: r.failed.map((f) => f.error).join("；").slice(0, 300),
+        });
+      } else {
+        toast.success(`已同步 ${r.count} 个关联会话`, {
+          description: r.relaunched ? "已自动重启客户端" : "同步完成，但自动重启客户端失败",
+        });
+      }
       setDiverged(null);
       await loadOverview(clientKey);
       setPendingSwitch(null);
@@ -1264,7 +1285,7 @@ export default function TraeSwitchPage() {
   }, [selected]);
 
   // ---- 积分：与账号卡片融合显示（展示层与 WorkBuddy 侧同一套）----
-  const credits = useTraeCredits(clientKey);
+  // `credits` 已在页面顶部（`loadOverview` 之前）声明，扫码成功后要直接调它的 `refresh`。
 
   /** 账号 id → 积分条目（后端就是按账号目录扫描的，id 与账号库一致）。 */
   const creditById = useMemo(() => {
@@ -2203,20 +2224,26 @@ export default function TraeSwitchPage() {
                               </div>
                             </td>
                             <td className="px-3 py-2 text-xs">
-                              <span
-                                className={cn(
-                                  "rounded-full border px-1.5 py-px text-[10px] font-medium",
+                              <StatusBadge
+                                tone={
                                   r.state === "linked"
-                                    ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                                    ? "ok"
                                     : r.state === "missing"
-                                      ? "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+                                      ? "warn"
                                       : r.state === "twin"
-                                        ? "border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300"
-                                        : "border-border bg-muted/60 text-muted-foreground",
-                                )}
+                                        ? "info"
+                                        : r.state === "verify"
+                                          ? "pending"
+                                          : "muted"
+                                }
+                                title={
+                                  r.state === "verify" && r.similarMessages != null
+                                    ? `目标账号有一条同标题会话（${r.similarMessages} 条），这里 ${r.messages} 条 —— 可能是同一段对话，也可能不是，所以没替你勾选`
+                                    : undefined
+                                }
                               >
                                 {r.stateText}
-                              </span>
+                              </StatusBadge>
                               {/* 处理方式：勾上之后到底会「就地同步」还是「新建副本」，
                                   必须让人一眼看出来 —— 这正是之前「每切一次多一个新对话」的坑。 */}
                               {r.syncMode === "sync" ? (

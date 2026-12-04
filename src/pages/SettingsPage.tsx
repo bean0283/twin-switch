@@ -28,6 +28,7 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { AppearanceCard } from "@/components/appearance-card";
 import { Label } from "@/components/ui/label";
 import { DataPathsCard } from "@/components/data-paths-card";
 import { QoderMachineCard } from "@/components/qoder-machine-card";
@@ -479,6 +480,8 @@ export default function SettingsPage() {
       ) : draft && snap && beforeWrite !== null ? (
         <>
           {tab === "client" && <>
+          {/* ── 外观（主题） ─────────────────────────────────────────── */}
+          <AppearanceCard />
           {/* ── 客户端主程序路径（T69） ─────────────────────────────────── */}
           <Card data-settings-exe="1">
             <CardHeader>

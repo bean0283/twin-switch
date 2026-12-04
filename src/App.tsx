@@ -15,6 +15,7 @@ import { cn } from "@/lib/utils";
 import { rememberRoute } from "@/lib/route-memory";
 import HomePage from "@/pages/HomePage";
 import { AppErrorBoundary } from "@/components/error-boundary";
+import { CommandPalette } from "@/components/command-palette";
 import AccountsHubPage from "@/pages/AccountsHubPage";
 import SessionsHubPage from "@/pages/SessionsHubPage";
 import MaintenanceHubPage from "@/pages/MaintenanceHubPage";
@@ -247,6 +248,8 @@ function Layout() {
           <SidebarLink to="/gateway" icon={<Share2 className="size-4" />} label="积分共享" />
           <SidebarLink to="/settings" icon={<Settings className="size-4" />} label="设置" />
         </nav>
+        {/* 搜索入口 + Ctrl+K 命令面板：19 个页面不该靠记忆导航结构去找 */}
+        <CommandPalette />
         <UpdateEntry fallbackVersion={version} />
       </aside>
       <main

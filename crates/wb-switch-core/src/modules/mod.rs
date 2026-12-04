@@ -38,6 +38,7 @@ pub mod qoder_sessions;
 pub mod qoder_tools;
 pub mod qoder_realm;
 pub mod settings;
+pub mod token_gate;
 pub mod trae_backup;
 pub mod trae_carriers;
 pub mod trae_cred_import;

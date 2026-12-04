@@ -261,6 +261,21 @@ pub async fn fetch_plan(account: &QoderAccount) -> Result<Value, String> {
 /// ⚠️ 认不出前缀（含空白字符、PAT、访问令牌）**直接报错**，不猜端点 ——
 /// 打错端点只会拿到一个与根因毫不相干的 401。
 pub async fn refresh_token(account: &QoderAccount) -> Result<QoderAccount, String> {
+    // ⚠️⚠️ 同账号**串行** + 锁内重读（与 Trae / WorkBuddy 同一套纪律，见 `modules::token_gate`）。
+    //
+    // Qoder 的 `refresh_token` 同样是一次性轮换的；额度查询遇 401 与「手动刷新」两条路径
+    // 各拿一份账号快照去刷，就会用同一枚旧令牌撞出「令牌复用」⇒ 整族吊销。
+    let key = format!("qoder-{}::{}", account.region.as_str(), account.id);
+    let gate = crate::modules::token_gate::gate(&key);
+    let _held = gate.lock().await;
+    let latest = crate::modules::qoder_accounts::list(account.region)
+        .ok()
+        .and_then(|all| all.into_iter().find(|a| a.id == account.id))
+        .unwrap_or_else(|| account.clone());
+    refresh_token_inner(&latest).await
+}
+
+async fn refresh_token_inner(account: &QoderAccount) -> Result<QoderAccount, String> {
     let rt = account
         .refresh_token
         .as_deref()

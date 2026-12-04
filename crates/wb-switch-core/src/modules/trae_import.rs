@@ -4462,6 +4462,9 @@ pub fn sync_group(
         "keptSid": kept_sid,
         "fromSid": g.from_sid,
         "count": r.outcomes.len(),
+        // 部分失败必须带出去：`count` 是**成功**的组数，`failed` 才是没写成的。
+        "failedCount": r.failures.len(),
+        "failed": r.failures.iter().map(|(g, e)| json!({ "groupId": g, "error": e })).collect::<Vec<_>>(),
         "removedRows": r.outcomes.iter().map(|o| o.removed_rows).sum::<usize>(),
         "writtenRows": r.outcomes.iter().map(|o| o.written_rows).sum::<usize>(),
         "groups": r.outcomes.iter().map(|o| json!({
@@ -4494,6 +4497,10 @@ pub fn sync_groups_after_stop(
     Ok(json!({
         "ok": true,
         "count": r.outcomes.len(),
+        // 部分失败：`count` 只算成功的组；这里把没写成的逐条带出去，
+        // 界面才能说「N 组成功、M 组失败」而不是一句「已完成」。
+        "failedCount": r.failures.len(),
+        "failed": r.failures.iter().map(|(g, e)| json!({ "groupId": g, "error": e })).collect::<Vec<_>>(),
         "pages": r.pages,
         "relaunched": r.relaunched,
         "backupMode": r.backup_mode,
@@ -4545,6 +4552,14 @@ struct SyncOutcome {
 
 struct BatchSyncResult {
     outcomes: Vec<SyncOutcome>,
+    /// 单组失败清单（`(groupId, 原因)`）。
+    ///
+    /// ⚠️ 「一个组失败就整批不写」在**计划阶段**是对的（那时还没动数据），
+    /// 但到了写库阶段，一组失败不该连累其它组 —— 同类项目 workbuddy-shift 0.8.0 专门修了这条
+    /// （「单个目标失败不再中断整批」）。这里每组一个 SAVEPOINT：失败就回滚这一组，
+    /// 其余照常写入；**部分失败必须带出去**，界面要说「N 组成功、M 组失败」，
+    /// 不许把 0 组写成「已完成」。
+    failures: Vec<(String, String)>,
     /// 库页数（`write_db_incremental_with` 统计口径）。
     pages: u64,
     relaunched: bool,
@@ -4874,33 +4889,68 @@ fn sync_groups_inner_ex(
     // **跟随被覆盖的那条**，同步只换内容，不该改变会话在账号间的归属。
     let conn = Connection::open(&plain).map_err(|e| format!("打开明文副本失败: {e}"))?;
     let mut outcomes: Vec<SyncOutcome> = Vec::with_capacity(plans.len());
+    let mut failures: Vec<(String, String)> = Vec::new();
     for plan in &plans {
-        let removed = crate::modules::trae_delete::delete_rows_in_conn(&conn, &plan.kept_sid)?;
-        log(&format!("已清除陈旧副本 {} 的 {removed} 行", plan.kept_sid));
-        let opts = CopyOpts {
-            dst_uid: Some(plan.kept_uid.clone()),
-            same_db: true,
-            // 固定 id ⇒ 写回来的还是原来那条，客户端里的位置不变。
-            new_sid: Some(plan.kept_sid.clone()),
-        };
-        let written = match copy_session(&conn, &conn, &plan.from_sid, &opts, Some(&log)) {
-            Ok(Some((n, out_sid))) => {
-                debug_assert_eq!(out_sid, plan.kept_sid);
-                n
+        // 每组一个 SAVEPOINT：失败只回滚这一组，**不让一条坏数据把整批拖死**。
+        // 没有它就不能「继续下一组」—— 旧的已删、新的没写会留下空壳会话。
+        let savepoint = "sync_one_group";
+        if let Err(e) = conn.execute(&format!("SAVEPOINT {savepoint}"), []) {
+            return Err(format!("开启分组保存点失败（未改动任何数据）：{e}"));
+        }
+        let one: Result<(usize, usize), String> = (|| {
+            let removed = crate::modules::trae_delete::delete_rows_in_conn(&conn, &plan.kept_sid)?;
+            log(&format!("已清除陈旧副本 {} 的 {removed} 行", plan.kept_sid));
+            let opts = CopyOpts {
+                dst_uid: Some(plan.kept_uid.clone()),
+                same_db: true,
+                // 固定 id ⇒ 写回来的还是原来那条，客户端里的位置不变。
+                new_sid: Some(plan.kept_sid.clone()),
+            };
+            let written = match copy_session(&conn, &conn, &plan.from_sid, &opts, Some(&log)) {
+                Ok(Some((n, out_sid))) => {
+                    debug_assert_eq!(out_sid, plan.kept_sid);
+                    n
+                }
+                Ok(None) => {
+                    return Err("写入失败：目标 id 仍被占用（清除不彻底）".to_string())
+                }
+                Err(e) => return Err(format!("写入新内容失败：{e}")),
+            };
+            log(&format!("已写入 {written} 行（会话 id 保持 {}）", plan.kept_sid));
+            Ok((removed, written))
+        })();
+        match one {
+            Ok((removed, written)) => {
+                let _ = conn.execute(&format!("RELEASE {savepoint}"), []);
+                outcomes.push(SyncOutcome {
+                    group_id: plan.group_id.clone(),
+                    direction: plan.direction.clone(),
+                    kept_sid: plan.kept_sid.clone(),
+                    from_sid: plan.from_sid.clone(),
+                    removed_rows: removed,
+                    written_rows: written,
+                });
             }
-            Ok(None) => {
-                return Err(format!("关联组 {}：写入失败：目标 id 仍被占用（清除不彻底）", plan.group_id))
+            Err(e) => {
+                let _ = conn.execute(&format!("ROLLBACK TO {savepoint}"), []);
+                let _ = conn.execute(&format!("RELEASE {savepoint}"), []);
+                log(&format!("关联组 {} 同步失败（已回滚这一组，其它组继续）：{e}", plan.group_id));
+                failures.push((plan.group_id.clone(), e));
             }
-            Err(e) => return Err(format!("关联组 {}：写入新内容失败：{e}", plan.group_id)),
-        };
-        log(&format!("已写入 {written} 行（会话 id 保持 {}）", plan.kept_sid));
-        outcomes.push(SyncOutcome {
-            group_id: plan.group_id.clone(),
-            direction: plan.direction.clone(),
-            kept_sid: plan.kept_sid.clone(),
-            from_sid: plan.from_sid.clone(),
-            removed_rows: removed,
-            written_rows: written,
+        }
+    }
+
+    // 一组都没成功 ⇒ 这不是「成功 0 组」，是**整批失败**，必须报错。
+    if outcomes.is_empty() {
+        let detail = failures
+            .iter()
+            .map(|(g, e)| format!("{g}：{e}"))
+            .collect::<Vec<_>>()
+            .join("；");
+        return Err(if detail.is_empty() {
+            "没有可同步的关联组".to_string()
+        } else {
+            format!("全部 {0} 组都同步失败，未写入任何数据：{detail}", failures.len())
         });
     }
 
@@ -5037,6 +5087,7 @@ fn sync_groups_inner_ex(
 
     Ok(BatchSyncResult {
         outcomes,
+        failures,
         pages,
         relaunched,
         backup_dir,

@@ -52,6 +52,16 @@
   --data-series-pink: oklch(0.72 0.13 350);
   --data-series-cyan: oklch(0.55 0.09 205);
   --data-series-slate: oklch(0.58 0.03 250);
+
+  /* 语义状态色：**唯一出口**。
+     以前各页手写 emerald / amber / sky / violet / red，同一个「警告」在不同页面是两种黄，
+     深色模式下还要各自写 `dark:` 变体。这里收敛成 5 档，深浅色各给一套，
+     组件只认语义（`StatusBadge tone="warn"`），不再写具体颜色。 */
+  --status-ok: oklch(0.62 0.13 163);
+  --status-warn: oklch(0.72 0.13 78);
+  --status-danger: oklch(0.577 0.245 27.325);
+  --status-pending: oklch(0.6 0.14 300);
+  --status-info: oklch(0.62 0.11 235);
 }
 
 .dark {
@@ -77,6 +87,12 @@
   --ring: oklch(0.696 0.17 162.48);
   --brand: oklch(0.696 0.17 162.48);
   --brand-foreground: oklch(0.208 0.042 265.755);
+  /* 深色模式下调亮一档：同样的色相在深底上会显脏 */
+  --status-ok: oklch(0.75 0.15 163);
+  --status-warn: oklch(0.8 0.14 80);
+  --status-danger: oklch(0.7 0.19 25);
+  --status-pending: oklch(0.72 0.14 300);
+  --status-info: oklch(0.72 0.11 235);
   --chart-1: oklch(0.488 0.243 264.376);
   --chart-2: oklch(0.696 0.17 162.48);
   --chart-3: oklch(0.769 0.188 70.08);
@@ -125,6 +141,12 @@
   --color-input: var(--input);
   --color-ring: var(--ring);
   --color-brand: var(--brand);
+  /* 语义状态（`text-status-ok` / `bg-status-warn/10` / `border-status-danger/30`） */
+  --color-status-ok: var(--status-ok);
+  --color-status-warn: var(--status-warn);
+  --color-status-danger: var(--status-danger);
+  --color-status-pending: var(--status-pending);
+  --color-status-info: var(--status-info);
   --color-brand-foreground: var(--brand-foreground);
   --color-chart-1: var(--chart-1);
   --color-chart-2: var(--chart-2);

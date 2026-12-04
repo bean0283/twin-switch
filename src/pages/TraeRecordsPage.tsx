@@ -203,6 +203,9 @@ export default function TraeRecordsPage() {
   const [recordSel, setRecordSel] = useState<Set<string>>(new Set());
   /** 「未选中就导出全部」的二次确认（误触一次就是几十 MB 明文包）。 */
   const [confirmExportAll, setConfirmExportAll] = useState<ConfirmSpec | null>(null);
+  /** 迁移模式：复制成功后删掉源会话（「搬走」而不是「留一份」）。默认关。 */
+  const [moveSrc, setMoveSrc] = useState(false);
+  const [confirmMove, setConfirmMove] = useState<ConfirmSpec | null>(null);
 
   // 跨账号关联（同客户端、两个账号之间的会话副本关系）
   const [linkSrcUid, setLinkSrcUid] = useState<string>("");
@@ -968,9 +971,16 @@ export default function TraeRecordsPage() {
     );
     try {
       const r = await api.traeSessionSyncGroup(clientKey, group.groupId, `from:${member.uid}`);
-      toast.success("已同步", {
-        description: `以「${member.accountName}」为准，覆盖 ${r.count ?? 1} 份 · 清理 ${r.removedRows ?? 0} 行`,
-      });
+      // 部分失败（某一份没写成、已回滚那一份）必须说出来，不能只报「已同步」。
+      if ((r.failedCount ?? 0) > 0) {
+        toast.warning(`已同步 ${r.count} 份，${r.failedCount} 份失败`, {
+          description: r.failed.map((f) => f.error).join("；").slice(0, 300),
+        });
+      } else {
+        toast.success("已同步", {
+          description: `以「${member.accountName}」为准，覆盖 ${r.count ?? 1} 份 · 清理 ${r.removedRows ?? 0} 行`,
+        });
+      }
       await loadLinkOverview();
     } catch (cause) {
       toast.error("同步失败", { description: api.asError(cause) });
@@ -1176,24 +1186,66 @@ export default function TraeRecordsPage() {
    * 批量复制：同客户端跨账号 ⇒ src == dst == 当前 clientKey，只把目标账号 uid 传下去
    * （后端据此判定同库复制、生成新 id）。进度走 `trae-import-progress` 事件。
    */
-  async function runCopy() {
+  async function runCopy(move = false) {
     if (!clientKey || copySel.size === 0 || linkSrcUid === linkDstUid || copyBusy) return;
+    const ids = Array.from(copySel);
     setCopyBusy(true);
     setCopyProgress([]);
     setCopyReport(null);
     try {
-      const res = await api.traeImportRun(clientKey, clientKey, linkDstUid, Array.from(copySel));
+      const res = await api.traeImportRun(clientKey, clientKey, linkDstUid, ids);
       setCopyReport(res);
       setCopySel(new Set());
       toast.success(`已复制 ${res.verified_sessions} 个会话`, {
         description: `目标：${res.target_label} · 写入 ${res.copied_rows} 行 · 登记关联 ${res.linked ?? 0} 组 · ${res.relaunched ? "已自动重启客户端" : "客户端未自动重启"}`,
       });
       await loadLinks();
+
+      // ── 迁移模式：复制成功后再删源会话 ──
+      //
+      // ⚠️ 为什么分成两步而不是后端一次做完：删除是**不可逆**动作，必须等复制**确实成功**
+      // 之后再做（复制失败就绝不能动源）。两步的代价是中途失败会留下「副本已在、源还在」，
+      // 那是可恢复的状态；反过来（先删后复制）失败就是数据丢失。
+      if (move) {
+        try {
+          const del = await api.traeDeleteSessions(clientKey, ids);
+          toast.success(`已迁移 ${res.verified_sessions} 个会话`, {
+            description: `源账号的 ${ids.length} 条已删除 · ${del.backup.length > 0 ? "已整库备份" : "未开启写库前备份"}`,
+          });
+          await refresh(clientKey);
+        } catch (cause) {
+          // 复制成功但删除失败：**如实说清现状**，别让用户以为迁移完成了。
+          toast.error("已复制，但源会话没删掉", {
+            description: `副本已在目标账号；源账号这 ${ids.length} 条仍在。原因：${api.asError(cause)}`,
+          });
+        }
+      }
     } catch (cause) {
       toast.error("复制失败", { description: api.asError(cause) });
     } finally {
       setCopyBusy(false);
     }
+  }
+
+  /** 点「复制」：勾了迁移就先问一句（删除不可逆），再走 `runCopy(true)`。 */
+  function onCopyClick() {
+    if (!moveSrc) {
+      void runCopy();
+      return;
+    }
+    setConfirmMove({
+      title: "迁移会删除源会话",
+      description: (
+        <>
+          先把这 <b>{copySel.size}</b> 条复制到目标账号，<b>成功后</b>再删除源账号里的同一批会话。
+          删除前会整库备份（若设置里开着「写库前备份」），但删除本身不可撤销。
+          如果复制失败，源会话一条都不会动。
+        </>
+      ),
+      confirmLabel: "迁移",
+      tone: "destructive",
+      run: () => void runCopy(true),
+    });
   }
 
   /** 只读检查：有多少会话的工程归属与关联表不一致。 */
@@ -1299,11 +1351,17 @@ export default function TraeRecordsPage() {
     setCopyProgress([]);
     try {
       const res = await api.traeSessionSyncGroup(clientKey, g.groupId, direction);
-      toast.success("同步完成", {
-        description:
-          `已用${fromLabel}的内容覆盖${toLabel}（会话 id 保持 ${shortId(res.keptSid ?? "")}）` +
-          ` · 重写 ${res.writtenRows} 行 · ${res.relaunched ? "客户端已自动重启" : "请手动启动客户端"}`,
-      });
+      if ((res.failedCount ?? 0) > 0) {
+        toast.warning("同步未完成", {
+          description: res.failed.map((f) => f.error).join("；").slice(0, 300),
+        });
+      } else {
+        toast.success("同步完成", {
+          description:
+            `已用${fromLabel}的内容覆盖${toLabel}（会话 id 保持 ${shortId(res.keptSid ?? "")}）` +
+            ` · 重写 ${res.writtenRows} 行 · ${res.relaunched ? "客户端已自动重启" : "请手动启动客户端"}`,
+        });
+      }
       await loadLinks();
     } catch (cause) {
       toast.error("同步失败", { description: api.asError(cause) });
@@ -1852,6 +1910,16 @@ export default function TraeRecordsPage() {
                       ) : null}
                     </span>
                     <div className="flex items-center gap-2">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={askExportPack}
+                        disabled={busy}
+                        title={`把勾选的 ${pickedSessions.length} 条导出成可回灌的会话包（跨电脑迁移用）`}
+                      >
+                        <Archive className="size-4" />
+                        导出所选
+                      </Button>
                       <Button variant="ghost" size="sm" onClick={() => setRecordSel(new Set())} disabled={busy}>
                         取消选择
                       </Button>
@@ -2254,20 +2322,34 @@ export default function TraeRecordsPage() {
                     >
                       {allCopyPicked ? "取消全选" : `全选可复制的 ${copyableIds.length} 条`}
                     </button>
+                    {/* 迁移模式：复制成功后删掉源会话（「搬走」而不是「留一份」）。 */}
+                    <label
+                      className="flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground"
+                      title="复制到目标账号后删除源账号里的同一批会话（不可撤销，删除前会整库备份）"
+                    >
+                      <input
+                        type="checkbox"
+                        className="size-3.5 accent-destructive"
+                        checked={moveSrc}
+                        disabled={copyBusy}
+                        onChange={(e) => setMoveSrc(e.target.checked)}
+                      />
+                      迁移（删源）
+                    </label>
                     <Button
                       size="sm"
                       className="ml-auto"
                       disabled={
                         copyBusy || copySel.size === 0 || linkSrcUid === linkDstUid
                       }
-                      onClick={() => void runCopy()}
+                      onClick={onCopyClick}
                     >
                       {copyBusy ? (
                         <Loader2 className="size-4 animate-spin" />
                       ) : (
                         <Copy className="size-4" />
                       )}
-                      复制到目标账号
+                      {moveSrc ? "迁移到目标账号" : "复制到目标账号"}
                     </Button>
                   </div>
 
@@ -2870,6 +2952,7 @@ export default function TraeRecordsPage() {
 
       {/* 会话包导入（跨电脑迁移）：选包 → 预检 → 选目标账号 → 写库。 */}
       <ConfirmDialog spec={confirmExportAll} onClose={() => setConfirmExportAll(null)} />
+      <ConfirmDialog spec={confirmMove} onClose={() => setConfirmMove(null)} />
 
       <SessionPackImportDialog
         open={packOpen}

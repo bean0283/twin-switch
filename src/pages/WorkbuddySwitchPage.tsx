@@ -800,6 +800,12 @@ export default function WorkbuddySwitchPage() {
   // `main.tsx` 的启动编排里自动跑，界面上不再有入口，所以这个函数整段删掉了。
 
   // ---- OAuth 扫码 ----
+  //
+  // ⚠️ 积分状态在这里就要拿到：扫码登录成功后要**主动重查一次积分**（见 `pollOauth`），
+  //    而 `useWorkbuddyCredits` 只在组件挂载时查一次 —— 不重查的话，新账号卡片会是空的、
+  //    旧账号还挂着上一次的失败提示，用户看到的就是「登录完成但页面没刷新」（2026-12-04 反馈）。
+  const credits = useWorkbuddyCredits();
+
   const startOauth = async () => {
     setBusyId("oauth");
     try {
@@ -830,7 +836,11 @@ export default function WorkbuddySwitchPage() {
       } else {
         setOauthNote(`登录完成：${r.result?.name ?? "新账号"}`);
         toast.success("账号已加入账号库");
+        // 账号列表与积分是**两个数据源**：`load()` 只重读账号库，
+        // 积分要靠 hook 自己重查。少这一步，新账号卡片没数字、旧失败状态也不清，
+        // 用户会以为「登录没生效、得手动点刷新」。
         await load();
+        await credits.refresh();
       }
     } catch (e) {
       setOauthNote(api.asError(e));
@@ -849,7 +859,7 @@ export default function WorkbuddySwitchPage() {
   const accounts = list?.accounts ?? [];
 
   // ---- 积分：与账号卡片融合显示 ----
-  const credits = useWorkbuddyCredits();
+  // `credits` 在 OAuth 段之前就取好了（扫码成功后要主动重查），这里不再重复声明。
 
   /** uid → 积分查询失败原因。按 uid 匹配：积分账号本来就是本工具账号库里的账号。 */
   const creditByUid = useMemo(() => {
