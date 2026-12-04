@@ -2983,7 +2983,14 @@ async fn open_qoder_stream(
         model,
         shown,
         messages,
-        tools.as_object().map(|_| tools),
+        // ⚠️⚠️ 这里必须用「非空数组」判据，不能写 `tools.as_object().map(|_| tools)`。
+        //
+        // 客户端发来的是 OpenAI 标准形状 `tools: [ {type:"function", …} ]`（**数组**），
+        // 而 `as_object()` 对数组永远返回 None ⇒ **流式路径一次都没把工具发给上游**
+        // ⇒ 模型看不到任何工具，只能回一句话就停（「流式一句话中断」）。
+        // 非流式走的是 `chat_complete_ex`（用 `as_array` 判断），所以只在流式下坏——
+        // issue #31。唯一判据放 `qoder_tools::tools_for_upstream`，与 `full_body` 同源。
+        crate::modules::qoder_tools::tools_for_upstream(tools),
     )
     .await;
     let resp = match resp {

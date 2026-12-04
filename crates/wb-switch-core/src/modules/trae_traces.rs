@@ -374,6 +374,11 @@ pub fn purge(
     }
 
     // 8. 命令执行记录（只能整体清）
+    //
+    // ⚠️ 失败必须**带出去**：这里从前只 `log` 一行，接口照样返回 `commandTracesRemoved: 0`，
+    // 界面就会显示「已清理 N 个账号」像成功了一样 —— 而用户要的「痕迹清干净」恰恰
+    // 靠这一步（issue #19）。空结果与失败不许长得一样。
+    let mut cmd_error: Option<String> = None;
     let (cmd_removed, cmd_bytes) = if with_command_log {
         match crate::modules::trae_reset::clean_command_traces(client) {
             Ok((n, b)) => {
@@ -382,6 +387,7 @@ pub fn purge(
             }
             Err(e) => {
                 log(&format!("清理命令执行记录失败：{e}"));
+                cmd_error = Some(e);
                 (0, 0)
             }
         }
@@ -402,6 +408,8 @@ pub fn purge(
         "stats": stats,
         "commandTracesRemoved": cmd_removed,
         "commandTracesBytes": cmd_bytes,
+        // `null` = 没让清或清干净了；有值 = 这一步真的失败了，界面必须照实说。
+        "commandTracesError": cmd_error.map(Value::String).unwrap_or(Value::Null),
         "backup": entry.to_string_lossy(),
         "note": "只动本地库；账号档案（本工具账号库）不受影响，切回去照样能用",
     }))

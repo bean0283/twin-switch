@@ -116,8 +116,18 @@ export function TraeLoginTraces({
         withSessions ? `删除 ${r.stats.sessions ?? 0} 个会话` : "保留会话",
         r.commandTracesRemoved ? `清掉 ${r.commandTracesRemoved} 条命令执行记录` : "",
       ].filter(Boolean);
-      setResult(`已清理 ${parts.join(" · ")}。客户端会自动重启。`);
-      toast.success("已清理登录痕迹", { description: parts.join(" · ") });
+      // ⚠️ 命令执行记录没清掉 ≠ 清干净了：那一步是 issue #19 的关键，
+      // 失败必须单独说出来，不能跟着「已清理」一起报成功。
+      if (r.commandTracesError) {
+        const msg = `已清理 ${parts.join(" · ")}，但命令执行记录没清掉：${r.commandTracesError}`;
+        setResult(msg);
+        toast.error("命令执行记录未清理", {
+          description: "客户端可能正在写入（关掉 Trae 再试一次）。其余痕迹已清理。",
+        });
+      } else {
+        setResult(`已清理 ${parts.join(" · ")}。客户端会自动重启。`);
+        toast.success("已清理登录痕迹", { description: parts.join(" · ") });
+      }
       onDone?.();
     } catch (cause) {
       toast.error("清理失败", { description: api.asError(cause) });

@@ -1648,6 +1648,11 @@ export function traeTracesPurge(
   stats: Record<string, number>;
   commandTracesRemoved: number;
   commandTracesBytes: number;
+  /**
+   * `null` = 没让清或已清干净；有值 = 「命令执行记录」这一步**真的失败**了。
+   * ⚠️ 界面必须照实显示：0 条 + 无错误 ≠ 0 条 + 清不掉。
+   */
+  commandTracesError: string | null;
   backup: string;
   note: string;
 }> {

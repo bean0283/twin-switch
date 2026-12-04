@@ -123,11 +123,15 @@ pub fn scan_command_traces(client: &TraeClient) -> (usize, usize, u64) {
     (dirs, files, bytes)
 }
 
-/// 清掉全部 AI 命令执行记录。返回 `(删除的子目录数, 释放字节数)`。
+/// 清掉全部 AI 命令执行记录。返回 `(删除的条目数, 释放字节数)`。
 ///
-/// 只删子目录、保留 `command-execution` 目录本身（客户端会自己往里写）。
-/// **不碰 `database.db`** —— 那是会话库（SQLCipher 加密），删了会话就没了；
-/// 用户 issue 里也确认「清掉这些 log 就够了」。
+/// 只删子目录与**散落在这层的日志文件**、保留 `command-execution` 目录本身
+/// （客户端会自己往里写）。**不碰 `database.db`** —— 那是会话库（SQLCipher 加密），
+/// 删了会话就没了；用户 issue 里也确认「清掉这些 log 就够了」。
+///
+/// ⚠️ 根目录下的散装文件也要清：issue #19 用户给的路径是
+/// `command-execution/<hash>/output.log`，但有些版本会把日志直接放在这一层；
+/// 只处理 `is_dir()` 就会「扫得到、清不掉」，看起来像清理失效。
 pub fn clean_command_traces(client: &TraeClient) -> Result<(usize, u64), String> {
     let dir = command_exec_dir(client);
     let Ok(rd) = std::fs::read_dir(&dir) else {
@@ -138,21 +142,31 @@ pub fn clean_command_traces(client: &TraeClient) -> Result<(usize, u64), String>
     let mut failed = 0usize;
     for child in rd.flatten() {
         let p = child.path();
-        if !p.is_dir() {
+        if p.is_dir() {
+            let (_, b, _) = measure(&p);
+            match std::fs::remove_dir_all(&p) {
+                Ok(_) => {
+                    removed += 1;
+                    freed += b;
+                }
+                // 单个目录删不掉（客户端正好在写）不算整体失败：剩下的下次再清。
+                Err(_) => failed += 1,
+            }
             continue;
         }
-        let (_, b, _) = measure(&p);
-        match std::fs::remove_dir_all(&p) {
-            Ok(_) => {
-                removed += 1;
-                freed += b;
+        if p.is_file() {
+            let b = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+            match std::fs::remove_file(&p) {
+                Ok(_) => {
+                    removed += 1;
+                    freed += b;
+                }
+                Err(_) => failed += 1,
             }
-            // 单个目录删不掉（客户端正好在写）不算整体失败：剩下的下次再清。
-            Err(_) => failed += 1,
         }
     }
     if removed == 0 && failed > 0 {
-        return Err(format!("有 {failed} 个执行记录目录删不掉（客户端可能在写入）"));
+        return Err(format!("有 {failed} 个执行记录删不掉（客户端可能在写入）"));
     }
     Ok((removed, freed))
 }

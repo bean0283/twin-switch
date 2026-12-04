@@ -140,7 +140,9 @@ async fn main() {
             "gmodel",
             "GLM-5.3-Flash",
             &messages,
-            tools.as_object().map(|_| &tools),
+            // 与线上同一条判据（`tools_for_upstream`）：客户端/示例给的 tools 是数组，
+            // 用 `as_object()` 会让工具一个都发不出去（issue #31）。
+            qoder_tools::tools_for_upstream(&tools),
         )
         .await
         {

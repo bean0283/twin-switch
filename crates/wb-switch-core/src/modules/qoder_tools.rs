@@ -909,12 +909,8 @@ pub async fn chat_complete_ex(
     messages: &Value,
     tools: Option<&Value>,
 ) -> Result<Value, String> {
-    let empty = |t: &Option<&Value>| {
-        t.and_then(Value::as_array)
-            .map(|a| a.is_empty())
-            .unwrap_or(true)
-    };
-    let mut send_tools: Option<&Value> = if empty(&tools) { None } else { tools };
+    // 与流式路径共用同一个判据（`tools_for_upstream`）：两处各写一套就会再分叉一次。
+    let mut send_tools: Option<&Value> = tools.and_then(tools_for_upstream);
     let mut degraded = false;
     // ⚠️ 排队按**官方语义**处理（2026-10-24 改造）：
     //   官方客户端收到 10605 不是「失败」，而是 sleep(retryAfterSeconds) → 查 queue/status →
@@ -995,6 +991,24 @@ fn queue_marker(err: &str) -> Option<&str> {
 /// `session_id` 用**指纹派生**（同一段对话每轮复用同一个 ID）：上游才认得出「还是这个会话」，
 /// 前缀缓存才有机会命中。`request_id` / `chat_record_id` 仍然每次新生成 ——
 /// 它们是**请求**身份而不是会话身份，复用会让上游把两次请求当成同一次重试。
+/// 「这次要不要把工具发给上游」的**唯一判据**（流式与非流式共用）。
+///
+/// 客户端发来的是 OpenAI 标准形状：`"tools": [ {"type":"function", …} ]`（**数组**），
+/// 而 `full_body` 只认 `Value::as_array()`。
+///
+/// ⚠️⚠️ 历史缺陷（issue #31「流式一句话中断」）：流式路径写的是
+/// `tools.as_object().map(|_| tools)` —— `as_object()` 对数组永远返回 `None`，
+/// 于是**流式请求一次都没把工具带上游**，模型看不到工具，只能回一句话就停；
+/// 非流式走的是本函数（`as_array`），所以同一个模型「流式坏、非流式好」。
+pub fn tools_for_upstream(tools: &Value) -> Option<&Value> {
+    match tools.as_array() {
+        Some(a) if !a.is_empty() => Some(tools),
+        // 空数组 = 客户端明确表示没有工具；object / null / 其它形状一律不发
+        // （`full_body` 也不会用，发出去只是让上游多一次校验）。
+        _ => None,
+    }
+}
+
 fn full_body(
     model_key: &str,
     display_name: &str,
@@ -1457,6 +1471,48 @@ pub fn home_summary() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ⚠️⚠️ 回归护栏（issue #31「流式一句话中断」）：客户端的 `tools` 是 **OpenAI 标准数组**，
+    /// 流式路径曾经用 `as_object()` 判断 ⇒ 数组永远被判「没有工具」⇒ 一个工具都没发给上游
+    /// ⇒ 模型只能回一句话就停。这里把四种形状钉死。
+    #[test]
+    fn tools_for_upstream_accepts_only_non_empty_arrays() {
+        let arr = json!([{ "type": "function", "function": { "name": "read_file" } }]);
+        assert!(
+            tools_for_upstream(&arr).is_some(),
+            "OpenAI 标准数组必须发给上游（流式曾经漏发，表现为「回一句就停」）"
+        );
+        assert!(tools_for_upstream(&json!([])).is_none(), "空数组 = 没工具");
+        assert!(tools_for_upstream(&json!({})).is_none(), "object 形状 full_body 不认");
+        assert!(tools_for_upstream(&Value::Null).is_none(), "null 不发");
+    }
+
+    /// 链路级证明：`tools_for_upstream` 的结果直接决定**请求体里有没有工具**。
+    ///
+    /// 流式路径以前传 `None`（`as_object()` 对数组返回 None），`full_body` 就写一个空
+    /// `tools: []` —— 上游看不到任何工具，只能回一句话。这里把两种输入的结果钉住。
+    #[test]
+    fn full_body_carries_tools_only_when_given_a_non_empty_array() {
+        let msgs = json!([{ "role": "user", "content": [{ "type": "text", "text": "hi" }] }]);
+        let tools = json!([{
+            "type": "function",
+            "function": { "name": "read_file", "parameters": { "type": "object" } }
+        }]);
+
+        let with = full_body("gmodel", "GLM-5.3", &msgs, tools_for_upstream(&tools), "u1").unwrap();
+        assert_eq!(
+            with["tools"].as_array().map(|a| a.len()),
+            Some(1),
+            "给了非空数组，请求体必须带上这 1 个工具"
+        );
+
+        let without = full_body("gmodel", "GLM-5.3", &msgs, tools_for_upstream(&json!([])), "u1").unwrap();
+        assert_eq!(
+            without["tools"].as_array().map(|a| a.len()),
+            Some(0),
+            "没有工具时请求体里是空数组 —— 这就是「流式一句话中断」时上游看到的形状"
+        );
+    }
 
     /// 「本机缺设备身份」必须说清**不是账号问题**，并给出可执行的三步 ——
     /// 只说"没有活动"会让用户以为明天再来就行，而明天照样签不了。
