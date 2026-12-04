@@ -73,6 +73,13 @@ pub struct ManifestSession {
     pub workspace_path: String,
     #[serde(default)]
     pub updated: String,
+    /// 会话创建时间（epoch 毫秒，绝对时刻与时区无关）。旧包没有此字段（导 0）；
+    /// Trae 包恒为 0 —— Trae 客户端的时间是无时区本地串，无法换算成绝对时刻。
+    #[serde(default)]
+    pub created_at: i64,
+    /// 会话最后更新时间（epoch 毫秒，绝对时刻）。同上，Trae 包恒为 0。
+    #[serde(default)]
+    pub updated_at: i64,
     /// 来源账号 uid（Trae 用；WorkBuddy 的会话本来就带 `user_id`）。
     #[serde(default)]
     pub owner_uid: String,

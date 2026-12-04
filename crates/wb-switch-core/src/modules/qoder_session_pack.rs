@@ -246,6 +246,9 @@ pub fn export_pack(
             workspace: workspace.clone(),
             workspace_path: workspace,
             updated,
+            // Qoder 库里就是 epoch ms，直接透传为显式清单时间。
+            created_at: sess.get("created_at").and_then(|v| v.as_i64()).unwrap_or(0),
+            updated_at: sess.get("updated_at").and_then(|v| v.as_i64()).unwrap_or(0),
             owner_uid: String::new(),
             has_body: !msgs.is_empty(),
         });

@@ -184,6 +184,10 @@ pub fn export_pack(
             workspace: rel_dir.clone(),
             workspace_path: s.cwd.clone(),
             updated: String::new(),
+            // epoch ms 绝对时刻：跨机导入后各端显示同一个时间（override_value 会继承 pack.db
+            // 里的原始行值，manifest 这份是显式清单，供预检展示与诊断）。
+            created_at: s.created_at,
+            updated_at: s.updated_at,
             owner_uid: s.user_id.clone(),
             has_body: body.is_some(),
         });

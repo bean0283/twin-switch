@@ -178,6 +178,9 @@ pub fn export_pack(
                     workspace: s.workspace.clone(),
                     workspace_path: s.workspace_path.clone(),
                     updated: s.updated.clone(),
+                    // Trae 客户端的时间是无时区本地串（见 `updated`），换算不了绝对时刻，恒为 0。
+                    created_at: 0,
+                    updated_at: 0,
                     owner_uid: s.owner_uid.clone(),
                     has_body: s.messages > 0,
                 });

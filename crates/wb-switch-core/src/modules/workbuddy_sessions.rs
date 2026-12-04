@@ -182,7 +182,13 @@ fn override_value(
     match col {
         "id" => SqlValue::Text(new_cid.to_string()),
         "user_id" => SqlValue::Text(target_uid.to_string()),
-        "created_at" | "updated_at" | "last_activity_at" => SqlValue::Integer(now),
+        // 时间字段**继承源值**（2026-12-03）：同一段对话的副本应显示同一个创建/更新时间，
+        // 跨机导入时保留源机的绝对时刻（epoch ms 与时区无关）。源值为 0 / NULL（异常数据）
+        // 才回退写入时刻 `now`，避免副本沉到列表最底、还永远被判「最旧」。
+        "created_at" | "updated_at" | "last_activity_at" => match value {
+            SqlValue::Integer(t) if *t > 0 => SqlValue::Integer(*t),
+            _ => SqlValue::Integer(now),
+        },
         "deleted_at" => SqlValue::Null,
         "space_id" => space_id.clone(),
         _ => value.clone(),
@@ -3102,7 +3108,13 @@ mod tests {
             )
             .unwrap();
         assert_eq!(title, "标题A", "正文内容列必须原样保留");
-        assert_eq!(updated, 12345, "时间戳必须刷新为写入时刻");
+        // 时间字段继承源值（aaa.created_at=100 / updated_at=200），不再刷成写入时刻：
+        // 同一段对话的副本要显示同一个时间，跨机导入也保留源机绝对时刻。
+        assert_eq!(updated, 200, "updated_at 必须继承源值");
+        let created: i64 = conn
+            .query_row("SELECT created_at FROM sessions WHERE id='new-id'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(created, 100, "created_at 必须继承源值");
         assert_eq!(
             group.as_deref(),
             Some("g1"),
@@ -3227,9 +3239,35 @@ mod tests {
         );
     }
 
+    /// 源行时间为 0 / NULL 时，时间字段回退写入时刻，不能把 0 原样抄进副本
+    /// （否则副本永远排在列表最底、还永远被判「最旧」）。
     #[test]
-    fn duplicate_uuid_insert_fails_instead_of_overwriting() {
-        let dir = temp_dir("dupid");
+    fn copy_row_falls_back_to_now_for_zero_timestamps() {
+        let dir = temp_dir("copyrow-zero");
+        let db = make_db(&dir);
+        let conn = Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO sessions (id, cwd, user_id, title, created_at, updated_at, deleted_at)
+             VALUES ('zero', 'D:/p', 'u1', '零时间', 0, NULL, NULL)",
+            [],
+        )
+        .unwrap();
+        let src = read_source_row(&conn, "zero").unwrap().expect("源行应存在");
+        insert_copy_row(&conn, &src, "zero-copy", "u2", 77777, None, None).unwrap();
+        let (created, updated): (i64, i64) = conn
+            .query_row(
+                "SELECT created_at, updated_at FROM sessions WHERE id='zero-copy'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(created, 77777, "源 created_at=0 应回退写入时刻");
+        assert_eq!(updated, 77777, "源 updated_at=NULL 应回退写入时刻");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplicate_uuid_insert_fails_instead_of_overwriting() {        let dir = temp_dir("dupid");
         let db = make_db(&dir);
         let conn = Connection::open(&db).unwrap();
         let src = read_source_row(&conn, "aaa").unwrap().unwrap();

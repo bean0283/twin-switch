@@ -1237,15 +1237,20 @@ fn unify_locked(group_key: &str, source_session_id: &str) -> Result<Value, Strin
         .map(|&i| verify_ids.get(i).cloned().unwrap_or_default())
         .collect();
 
-    // 库行时间跟着走，否则客户端列表里的「更新时间」还停在旧值。
+    // 库行时间**继承源副本**（而非本机同步时刻）：同一段对话各副本显示同一个更新时间，
+    // 跨机同步也不因时钟偏差漂移；关联组登记时间仍用本机 now（那是关联操作自己的时间）。
     let now = chrono::Local::now().timestamp_millis();
+    let synced_at = {
+        let t = src.updated_at();
+        if t > 0 { t } else { now }
+    };
     let conn = rusqlite::Connection::open(workbuddy_sessions::db_path())
         .map_err(|e| format!("打开会话库失败: {e}"))?;
     for (uid, cid) in &targets {
         conn.execute(
             "UPDATE sessions SET updated_at = ?1, last_activity_at = ?1 \
              WHERE id = ?2 AND user_id = ?3",
-            rusqlite::params![now, cid, uid],
+            rusqlite::params![synced_at, cid, uid],
         )
         .map_err(|e| format!("更新副本时间失败（{cid}）: {e}"))?;
     }
