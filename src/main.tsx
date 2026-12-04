@@ -8,6 +8,7 @@ import { AppErrorBoundary } from "./components/app-error-boundary";
 import * as api from "./lib/api";
 import { installGlobalErrorHandlers } from "./lib/error-report";
 import { primeOverview, refreshOverview } from "./lib/overview-store";
+import { loadInitialRoute } from "./lib/route-memory";
 import { applyTheme, getThemePreference, watchSystemTheme } from "./lib/theme";
 
 applyTheme(getThemePreference());
@@ -16,6 +17,12 @@ if (import.meta.hot) import.meta.hot.dispose(stopWatchingSystemTheme);
 
 // 全局错误捕获要在挂载前装好：事件回调与异步链路的异常归它兜底（渲染期另有 ErrorBoundary）。
 installGlobalErrorHandlers();
+
+// ⭐ 前台页面记忆：挂载前把上次退出时的路由写回地址栏（loadInitialRoute 内部
+// 已做合法路由白名单校验，损坏 / 下线路径自动作废走首页）。必须在 React 挂载
+// **之前** replaceState，BrowserRouter 首帧才能直接命中目标页面，不闪首页。
+const lastRoute = loadInitialRoute();
+if (lastRoute) window.history.replaceState(null, "", lastRoute);
 
 /** 缓存读取的最长等待：超时就照常挂载，不能把窗口停在启动占位上。 */
 const PRIME_TIMEOUT_MS = 800;
@@ -45,6 +52,10 @@ function mount() {
   // 入口 JS 已接管首屏：index.html 的静态兜底脚本据此不再替换占位（否则 10 秒后会把
   // 可用的界面或错误页换成「启动失败」提示）。
   window.__WB_MOUNTED__ = true;
+
+  // ⭐ 窗口是「隐藏启动」的：首帧画完就喊后端显示窗口，白屏全程不可见。
+  // 失败静默 —— lib.rs 的 5 秒兜底定时器会强制显示，不会出现「永远打不开」。
+  api.appWindowReady().catch(() => {});
 }
 
 /** 自动搬家的最长等待：这是个可选动作，**不许**把启动路径拖住。 */

@@ -787,6 +787,11 @@ export function traeRevealPath(path: string): Promise<void> {
   return call("reveal_path", { path });
 }
 
+/** 前端首屏就绪 → 让后端显示主窗口（启动期窗口是隐藏的，避免白屏）。幂等。 */
+export function appWindowReady(): Promise<void> {
+  return call("app_window_ready", {});
+}
+
 /** 删除预览：标题 / 各表行数 / 磁盘文件（只读，不删任何东西）。 */
 export function traeDeleteInfo(clientKey: string, sessionId: string): Promise<TraeDeleteInfo> {
   return call("trae_delete_info", { clientKey, sessionId });
@@ -1504,6 +1509,20 @@ export function workbuddyExeFromRunning(): Promise<{ ok: boolean; path: string }
 /** WorkBuddy 客户端是否在跑。 */
 export function workbuddyClientStatus(): Promise<{ running: boolean }> {
   return call("workbuddy_client_status");
+}
+
+/**
+ * 直接启动 WorkBuddy 客户端（**不切号、不写登录态**）。
+ *
+ * 已在跑时不重复拉（`launched: false`），界面据此直接进「运行中」；
+ * 启动后进程出现有延迟，前端靠 `useClientLifecycle` 轮询确认。
+ */
+export function workbuddyClientLaunch(): Promise<{
+  running: boolean;
+  launched: boolean;
+  exe?: string;
+}> {
+  return call("workbuddy_client_launch");
 }
 
 /** Trae 客户端是否在跑（按 clientKey 对应的客户端探测）。 */

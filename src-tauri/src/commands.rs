@@ -60,6 +60,21 @@ pub fn relaunch_app(_app: tauri::AppHandle) -> Result<(), String> {
     relaunch_app_inner(&_app)
 }
 
+/// 前端首屏渲染完成 → 显示主窗口（消灭白屏的最后一块拼图）。
+///
+/// 窗口配置 `visible: false`，从进程启动到 React 挂载之间的 WebView 初始化
+/// 用户全部不可见；此命令是前端「我画完了」的信号。幂等（已显示再调无害）。
+/// lib.rs 的 setup 里另有 5 秒兜底定时器，前端永远不来也能见到窗口。
+#[tauri::command]
+pub fn app_window_ready(window: tauri::WebviewWindow) -> Result<(), String> {
+    window
+        .show()
+        .map_err(|e| format!("显示主窗口失败: {e}"))?;
+    let _ = window.unminimize();
+    let _ = window.set_focus();
+    Ok(())
+}
+
 /// 重启实现：保留单实例交棒，避免旧进程未退出时新进程抢锁失败。
 pub(crate) fn relaunch_app_inner<R: tauri::Runtime>(
     _app: &tauri::AppHandle<R>,
@@ -2204,6 +2219,27 @@ pub async fn workbuddy_client_status() -> Result<Value, String> {
     off_main(|| json!({ "running": workbuddy_switch::is_running() })).await
 }
 
+/// 直接启动 WorkBuddy 客户端（**不切号、不写登录态**）。
+///
+/// 给账号页电源按钮的「一键启动」用：当前登录账号没在跑时，点一下就拉起，
+/// 不必走完整的切号流程。已在跑就不重复拉（Electron 单实例锁会让第二次拉起
+/// 只变成「激活窗口」，但显式返回 `running: true` 让界面直接进「运行中」）。
+#[tauri::command]
+pub async fn workbuddy_client_launch() -> Result<Value, String> {
+    off_main(|| {
+        if workbuddy_switch::is_running() {
+            return Ok(json!({ "running": true, "launched": false }));
+        }
+        let exe = workbuddy_switch::launch()?;
+        Ok(json!({
+            "running": false,
+            "launched": true,
+            "exe": exe.to_string_lossy(),
+        }))
+    })
+    .await?
+}
+
 /// 切换前的门禁检查（只读）：进程状态、登录态、目标账号凭据。
 ///
 /// 要枚举本机进程（WMI），单次就可能上秒 —— 走后台（见 [`off_main`]）。
@@ -3332,6 +3368,9 @@ mod main_thread_guard {
     /// 点不动界面」，且磁盘缓存明明读到了也画不出来（回包排在它们后面）。
     const SYNC_ALLOWLIST: &[&str] = &[
         "relaunch_app",        // 重启进程，本来就在主线程发起
+        // 显示主窗口：show/unminimize/set_focus 都是窗口管理器级的瞬时调用，
+        // 与 relaunch_app 同类（前端首屏就绪信号，见 lib.rs 白屏优化注释）。
+        "app_window_ready",
         "get_error_log_path",  // 纯路径计算
         "reveal_error_log",    // 拉起资源管理器后立即返回
         "reveal_path",         // 同上

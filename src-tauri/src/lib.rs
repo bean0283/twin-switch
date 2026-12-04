@@ -3,6 +3,7 @@ use tauri::{Manager, WindowEvent};
 mod commands;
 pub mod selfcheck;
 mod update_service;
+mod window_state;
 #[cfg(target_os = "macos")]
 mod instance_lock;
 
@@ -119,6 +120,34 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             instance_lock::acquire_or_exit(app.handle());
             build_tray(app.handle())?;
+
+            // ⭐ 启动体验（减少白屏）：窗口配置里 `visible: false`，等前端挂载后由
+            // `app_window_ready` 命令再显示 —— WebView 初始化 + 首屏渲染期间用户
+            // 看到的是「什么都没有」，而不是白屏。这里做两件事：
+            // ① 恢复上次的窗口几何（隐藏状态下应用，用户看不到挪动过程）；
+            // ② 兜底定时器：前端 5 秒内没来报「就绪」（脚本挂了 / 更新页面劫持）
+            //    就强制显示，保证窗口永远不会「打了不开」。真挂了的话用户看到
+            //    的是 index.html 里的占位/错误页，至少有反馈。
+            if let Some(ww) = app.get_webview_window("main") {
+                // 状态记忆只关心「窗口本体」，统一走 Window（on_window_event 给的也是它）
+                let w = ww.as_ref().window();
+                window_state::apply(&w);
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    if let Some(ww) = handle.get_webview_window("main") {
+                        let w = ww.as_ref().window();
+                        match w.is_visible() {
+                            Ok(false) | Err(_) => {
+                                let _ = w.show();
+                                let _ = w.set_focus();
+                                eprintln!("[startup] 前端 5 秒未报就绪，已兜底显示窗口");
+                            }
+                            Ok(true) => {}
+                        }
+                    }
+                });
+            }
             // 后台周期检查：启动 15 秒后首检，此后每 30 分钟一次（多数轮次命中
             // core 的 6 小时缓存，不发网络请求）。
             update_service::spawn_periodic_check(app.handle().clone());
@@ -267,9 +296,10 @@ pub fn run() {
             });
             Ok(())
         })
-        // 点窗口关闭按钮：隐藏到托盘，不退出程序
+        // 点窗口关闭按钮：先记窗口几何（用户感知的「退出」时刻），再隐藏到托盘
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
+                window_state::save(window);
                 api.prevent_close();
                 let _ = window.hide();
             }
@@ -365,6 +395,7 @@ pub fn run() {
             commands::gateway_upstreams_get,
             commands::gateway_upstreams_set,
             commands::relaunch_app,
+            commands::app_window_ready,
             commands::log_error,
             commands::get_error_log_path,
             commands::store_dir_info,
@@ -479,6 +510,7 @@ pub fn run() {
             // WorkBuddy 账号管理（国内版）
             commands::workbuddy_account_list,
             commands::workbuddy_client_status,
+            commands::workbuddy_client_launch,
             commands::workbuddy_account_add_token,
             commands::workbuddy_switch_precheck,
             commands::workbuddy_switch_to,
@@ -555,5 +587,13 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
 
-    app.run(|_app_handle, _event| {});
+    // 真正退出前再存一次窗口几何：托盘「退出」/ relaunch / 系统注销都走这里。
+    // CloseRequested 只覆盖「点关闭按钮」，窗口一直开着直接退时靠这一处兜底。
+    app.run(|_app_handle, event| {
+        if let tauri::RunEvent::ExitRequested { .. } = event {
+            if let Some(ww) = _app_handle.get_webview_window("main") {
+                window_state::save(&ww.as_ref().window());
+            }
+        }
+    });
 }

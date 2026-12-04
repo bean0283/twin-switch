@@ -134,6 +134,10 @@ function WorkbuddyAccountCard({
   creditsLoading,
   busy,
   clientState,
+  /**
+   * 电源按钮：当前账号 = 直接启动客户端（不切号）；非当前账号 = 打开切号向导，
+   * 切换完成（写登录态 + 会话同步）后由后端拉起客户端 —— 顺序固定，无重复启动。
+   */
   onSwitch,
   onRename,
   onDelete,
@@ -187,7 +191,7 @@ function WorkbuddyAccountCard({
                   ? "客户端运行中 · 当前登录账号"
                   : "客户端启动中 · 当前登录账号"
                 : acc.isCurrent
-                  ? "当前登录账号（客户端未运行，点击启动）"
+                  ? "启动客户端（当前登录账号）"
                   : "切换到这个账号"
             }
             // 「已启动」只亮在**当前登录账号**的卡上：这张卡就是客户端此刻生效的账号。
@@ -519,6 +523,45 @@ export default function WorkbuddySwitchPage() {
     } finally {
       setFinishing(false);
     }
+  };
+
+  /**
+   * 一键启动当前登录账号的客户端（**不切号、不写登录态**）。
+   *
+   * 进程出现有延迟（Electron 冷启动几秒），所以发出命令就乐观置「启动中」，
+   * 由 useClientLifecycle 的轮询确认后升「运行中」；失败 toast + 立即复核回退。
+   */
+  const launchClient = async () => {
+    try {
+      const r = await api.workbuddyClientLaunch();
+      if (r.launched) {
+        clientLife.markStarting();
+        toast.success("已发出启动命令，客户端正在启动…");
+      } else {
+        // 后端说已在跑：界面状态多半滞后了一拍，立即复核对齐。
+        void clientLife.recheck();
+        toast.info("客户端已在运行");
+      }
+    } catch (e) {
+      toast.error("启动 WorkBuddy 失败", { description: api.asError(e) });
+      void clientLife.recheck();
+    }
+  };
+
+  /**
+   * 以指定账号身份启动：先走**完整切号逻辑**（结束当前客户端 → 写登录态 → 会话
+   * 同步），切换完成后由后端拉起客户端 —— 顺序由 `workbuddy_switch_to` 保证，
+   * 前端不额外发启动命令，避免重复启动。
+   *
+   * 关联会话有分歧时后端推迟启动（登录态已写好、客户端没起）：转原切号弹窗
+   * 让用户裁决，裁决完 `finishDivergence` 会拉起客户端。
+   *
+   * 实现上就是打开原有切号向导（确认 → 预检 → 会话勾选 → 执行）：
+   * 电源按钮 = 按账号身份分流，不新增任何按钮。
+   */
+  const powerAction = (acc: WorkbuddyAccount) => {
+    if (acc.isCurrent) void launchClient();
+    else void openSwitch(acc);
   };
 
   const runSwitch = async () => {
@@ -1186,7 +1229,7 @@ export default function WorkbuddySwitchPage() {
                 creditsLoading={creditsLoading}
                 busy={busyId === acc.id}
                 clientState={clientLife.state}
-                onSwitch={() => void openSwitch(acc)}
+                onSwitch={() => powerAction(acc)}
                 onRename={() => {
                   setRenameTarget(acc);
                   setRenameValue(acc.name);

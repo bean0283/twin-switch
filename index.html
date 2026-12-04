@@ -39,6 +39,47 @@
         font-size: 15px;
         font-weight: 600;
       }
+      /* 启动占位反馈：logo 轻脉动 + 顶部细进度条。窗口实际会在前端就绪后才
+         显示（visible:false），这个占位只在慢加载 / 启动失败时可见。 */
+      .wb-boot-logo {
+        width: 40px;
+        height: 40px;
+        border-radius: 12px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 15px;
+        font-weight: 700;
+        letter-spacing: 0.02em;
+        background: #18181b;
+        color: #fafafa;
+        animation: wb-boot-pulse 1.6s ease-in-out infinite;
+      }
+      @keyframes wb-boot-pulse {
+        0%, 100% { opacity: 1; transform: scale(1); }
+        50% { opacity: 0.55; transform: scale(0.96); }
+      }
+      .wb-boot-bar {
+        position: relative;
+        overflow: hidden;
+        width: 132px;
+        height: 3px;
+        border-radius: 999px;
+        background: rgba(24, 24, 27, 0.12);
+      }
+      .wb-boot-bar i {
+        position: absolute;
+        top: 0;
+        bottom: 0;
+        left: -40%;
+        width: 40%;
+        border-radius: 999px;
+        background: #18181b;
+        animation: wb-boot-slide 1.1s ease-in-out infinite;
+      }
+      @keyframes wb-boot-slide {
+        to { left: 100%; }
+      }
       .wb-boot-text {
         max-width: 460px;
         font-size: 12px;
@@ -71,6 +112,16 @@
           background: #18181b;
           color: #fafafa;
         }
+        .wb-boot-logo {
+          background: #fafafa;
+          color: #18181b;
+        }
+        .wb-boot-bar {
+          background: rgba(250, 250, 250, 0.18);
+        }
+        .wb-boot-bar i {
+          background: #fafafa;
+        }
         .wb-boot-button {
           background: #fafafa;
           color: #18181b;
@@ -86,8 +137,9 @@
   <body>
     <div id="root">
       <div class="wb-boot">
+        <div class="wb-boot-logo">TS</div>
         <div class="wb-boot-title">正在启动…</div>
-        <div class="wb-boot-text">TwinSwitch</div>
+        <div class="wb-boot-bar"><i></i></div>
       </div>
     </div>
 

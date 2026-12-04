@@ -12,6 +12,7 @@ import { ArrowLeft, Home, MessagesSquare, Settings, Share2, Users, Wrench } from
 import { getVersion } from "@tauri-apps/api/app";
 
 import { cn } from "@/lib/utils";
+import { rememberRoute } from "@/lib/route-memory";
 import HomePage from "@/pages/HomePage";
 import { AppErrorBoundary } from "@/components/error-boundary";
 import AccountsHubPage from "@/pages/AccountsHubPage";
@@ -168,8 +169,13 @@ function Layout() {
       .catch(() => setVersion(""));
   }, []);
 
+  // 前台页面记忆：路由一变就记下来，下次启动自动回到这里。
+  useEffect(() => {
+    rememberRoute(pathname);
+  }, [pathname]);
+
   return (
-    <div className="flex h-screen min-h-0 overflow-hidden bg-background">
+    <div className="flex h-screen min-h-0 overflow-hidden bg-background app-fade-in">
       {hasUnifiedTitleBar ? (
         <div
           data-tauri-drag-region

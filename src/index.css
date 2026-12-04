@@ -175,3 +175,19 @@
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 }
+
+/* 启动过渡：窗口就绪显示瞬间整体轻淡入（180ms），衔接占位 → 内容。
+   放 utilities 层，避免未分层样式盖掉 Tailwind 分层变量。 */
+@layer utilities {
+  .app-fade-in {
+    animation: app-fade-in 180ms ease-out;
+  }
+  @keyframes app-fade-in {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+}
