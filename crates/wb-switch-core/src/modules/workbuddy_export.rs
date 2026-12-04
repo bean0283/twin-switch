@@ -73,10 +73,19 @@ use std::time::Duration;
 use crate::modules::process_list;
 use crate::modules::trae_export;
 use crate::modules::workbuddy_accounts;
+use crate::modules::workbuddy_auth;
 use crate::modules::workbuddy_source;
 
-/// WorkBuddy 主程序镜像名（Electron，多个进程共用同一镜像名）。
-const WB_IMAGE: &str = "WorkBuddy.exe";
+/// WorkBuddy 主程序镜像名清单（Electron，多个进程共用同一镜像名）。
+///
+/// ⚠️ 必须与 [`workbuddy_auth::WINDOWS_IMAGE_NAMES`] 同源：5.12.x 客户端改名为
+/// `WorkBuddy-app.exe`，这里硬编码旧名会让导出流程的进程检测/结束全部落空。
+fn wb_images() -> Vec<String> {
+    workbuddy_auth::WINDOWS_IMAGE_NAMES
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+}
 
 /// 一次导出任务的互斥标记（与反向导入同理：并发导出会互相覆盖数据库）。
 static EXPORTING: AtomicBool = AtomicBool::new(false);
@@ -181,7 +190,7 @@ fn truncate_utf8(s: &str, max: usize) -> String {
 /// 走 [`process_list::find_by_names`]：一次全量快照后内存过滤，
 /// 不再为此起一次 `tasklist` 子进程。
 pub fn wb_processes() -> Vec<(String, u32)> {
-    process_list::find_by_names(&[WB_IMAGE.to_string()])
+    process_list::find_by_names(&wb_images())
 }
 
 pub fn wb_is_running() -> bool {
@@ -193,7 +202,7 @@ pub fn wb_is_running() -> bool {
 /// 只杀一轮、不等；要「杀到真的没了」用 [`wb_quit`]。
 /// 返回出现过的映像名列表（供调用方记日志）。
 pub(crate) fn wb_kill_all() -> Vec<String> {
-    process_list::kill_now(&[WB_IMAGE.to_string()]).0
+    process_list::kill_now(&wb_images()).0
 }
 
 /// 结束 WorkBuddy 并**确认真的退出**：反复重试到匹配集为空或超时。
@@ -202,7 +211,7 @@ pub(crate) fn wb_kill_all() -> Vec<String> {
 /// [`process_list::kill_tree_and_wait`]（为什么要重试、如何区分「杀不掉」与
 /// 「被杀掉后又被更新器拉起来」）。
 pub(crate) fn wb_quit(timeout: Duration) -> process_list::KillOutcome {
-    process_list::kill_tree_and_wait(&[WB_IMAGE.to_string()], timeout, &|m| m.is_empty())
+    process_list::kill_tree_and_wait(&wb_images(), timeout, &|m| m.is_empty())
 }
 
 pub(crate) fn wb_wait_stopped(timeout_ms: u64) -> bool {

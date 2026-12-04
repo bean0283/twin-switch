@@ -45,7 +45,13 @@ const AUTH_DIR_REL: &str = if cfg!(target_os = "windows") {
 pub const DATA_ROOT_NAME: &str = ".workbuddy";
 
 /// Windows 进程映像名（精确匹配，忽略 `.exe` 与大小写）。
-pub const WINDOWS_IMAGE_NAMES: [&str; 1] = ["WorkBuddy"];
+///
+/// ⚠️ 5.12.x 客户端主程序已从 `WorkBuddy.exe` 改名为 **`WorkBuddy-app.exe`**
+/// （实测 5.12.2：`D:\AIWorks\WorkBuddy\versions\5.12.2\WorkBuddy-app.exe`）。
+/// 清单是**精确**匹配（见 `process_list::find_by_names`），两个名字都要列：
+/// 缺新名 → 状态探测永远「未运行」、切号杀不到进程、启动路径探测落空；
+/// 缺旧名 → 5.12 之前的老版本客户端又探测不到。
+pub const WINDOWS_IMAGE_NAMES: [&str; 2] = ["WorkBuddy-app", "WorkBuddy"];
 
 /// 国内版 API 基址（OAuth 与刷新用）。
 pub const API_ENDPOINT: &str = "https://www.codebuddy.cn";

@@ -114,17 +114,19 @@ pub fn resolve_exe() -> Option<PathBuf> {
     if let Some(cached) = load_exe_cache() {
         return Some(cached);
     }
-    let name = workbuddy_auth::WINDOWS_IMAGE_NAMES[0];
     let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(pf) = std::env::var("PROGRAMFILES") {
-        candidates.push(Path::new(&pf).join(name).join(format!("{name}.exe")));
-    }
-    if let Ok(pf86) = std::env::var("PROGRAMFILES(X86)") {
-        candidates.push(Path::new(&pf86).join(name).join(format!("{name}.exe")));
-    }
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        candidates.push(Path::new(&local).join("Programs").join(name).join(format!("{name}.exe")));
-        candidates.push(Path::new(&local).join(name).join(format!("{name}.exe")));
+    // 每个映像名各推一遍常见安装路径（5.12.x 主程序叫 WorkBuddy-app.exe，老版本叫 WorkBuddy.exe）。
+    for name in workbuddy_auth::WINDOWS_IMAGE_NAMES {
+        if let Ok(pf) = std::env::var("PROGRAMFILES") {
+            candidates.push(Path::new(&pf).join(name).join(format!("{name}.exe")));
+        }
+        if let Ok(pf86) = std::env::var("PROGRAMFILES(X86)") {
+            candidates.push(Path::new(&pf86).join(name).join(format!("{name}.exe")));
+        }
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            candidates.push(Path::new(&local).join("Programs").join(name).join(format!("{name}.exe")));
+            candidates.push(Path::new(&local).join(name).join(format!("{name}.exe")));
+        }
     }
     for c in candidates {
         if c.exists() {
