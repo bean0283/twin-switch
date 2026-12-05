@@ -324,6 +324,7 @@ pub fn run() {
             commands::qoder_cleanup_run,
             commands::qoder_home_summary,
             commands::qoder_client_status,
+            commands::qoder_client_launch,
             commands::qoder_account_set_cosy,
             // Qoder 机器身份（跨机器迁移：能签到的那台导出、签不了的那台导入）
             commands::qoder_machine_status,
@@ -507,6 +508,7 @@ pub fn run() {
             commands::trae_import_local_login,
             commands::trae_import_all_local_logins,
             commands::trae_client_status,
+            commands::trae_client_launch,
             // WorkBuddy 账号管理（国内版）
             commands::workbuddy_account_list,
             commands::workbuddy_client_status,

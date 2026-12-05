@@ -415,10 +415,7 @@ fn log_line(msg: &str) {
 /// `pub`：账号页电源按钮的「客户端生命周期状态」（`qoder_client_status` 命令）也用它，
 /// 与会话写库时的探测保持**同一口径**（同一批进程名）。
 pub fn client_running(region: QoderRegion) -> bool {
-    let names: &[&str] = match region {
-        QoderRegion::Cn => &["Qoder CN.exe", "Qoder CN Launcher.exe"],
-        QoderRegion::Global => &["Qoder.exe", "Qoder Launcher.exe"],
-    };
+    let names = crate::modules::qoder_auth_dat::region_image_names(region);
     crate::modules::qoder_auth_dat::client_processes()
         .iter()
         .any(|(name, _)| names.iter().any(|n| name.eq_ignore_ascii_case(n)))

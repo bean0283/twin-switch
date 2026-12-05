@@ -328,6 +328,28 @@ pub async fn trae_client_status(client_key: String) -> Result<Value, String> {
     .map_err(|e| e.to_string())?
 }
 
+/// 直接启动 Trae 客户端（**不切号、不写登录态**）。
+///
+/// 与 [`workbuddy_client_launch`] 同一套语义：当前登录账号没在跑时一键拉起，
+/// 已在跑不重复拉（返回 `running: true` 让界面直接进「运行中」）。
+#[tauri::command]
+pub async fn trae_client_launch(client_key: String) -> Result<Value, String> {
+    off_main(move || -> Result<Value, String> {
+        let client = trae_discover::get_client(&client_key)
+            .ok_or_else(|| format!("未知客户端：{client_key}"))?;
+        if trae_switch::is_running(client) {
+            return Ok(json!({ "running": true, "launched": false }));
+        }
+        let exe = trae_switch::launch(&client_key)?;
+        Ok(json!({
+            "running": false,
+            "launched": true,
+            "exe": exe.to_string_lossy(),
+        }))
+    })
+    .await?
+}
+
 /// 手动刷新单个账号资料（GetUserInfo 真实昵称 + 积分余额），写入 profile.json 缓存。
 /// 仅在用户点击「刷新积分」时调用，避免频繁自动访问接口触发风控。
 #[tauri::command]
@@ -4569,6 +4591,27 @@ pub async fn qoder_home_summary() -> Result<Value, String> {
 pub async fn qoder_client_status(region: String) -> Result<Value, String> {
     let r = qoder_realm::QoderRegion::parse(&region).ok_or("未知区域")?;
     off_main(move || json!({ "running": qoder_sessions::client_running(r) })).await
+}
+
+/// 直接启动 Qoder 客户端（**不切号、不写登录态**）。
+///
+/// CN / Global 是两个独立客户端：只拉起 `region` 对应的那一个，
+/// 已在跑不重复拉（返回 `running: true`）。
+#[tauri::command]
+pub async fn qoder_client_launch(region: String) -> Result<Value, String> {
+    let r = qoder_realm::QoderRegion::parse(&region).ok_or("未知区域")?;
+    off_main(move || -> Result<Value, String> {
+        if qoder_sessions::client_running(r) {
+            return Ok(json!({ "running": true, "launched": false }));
+        }
+        let exe = qoder_auth_dat::launch_desktop(r)?;
+        Ok(json!({
+            "running": false,
+            "launched": true,
+            "exe": exe,
+        }))
+    })
+    .await?
 }
 
 

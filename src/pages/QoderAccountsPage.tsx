@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  ArrowLeftRight,
   CheckCircle2,
   Download,
   ExternalLink,
@@ -8,6 +7,7 @@ import {
   Loader2,
   LogIn,
   Pencil,
+  Power,
   RefreshCw,
   Trash2,
   Upload,
@@ -46,6 +46,7 @@ import {
   qoderRegions,
   traeRevealPath,
   qoderAccountSetCosy,
+  qoderClientLaunch,
   qoderClientStatus,
 } from "@/lib/api";
 import { cn } from "@/lib/utils";
@@ -211,6 +212,33 @@ export default function QoderAccountsPage() {
   const clientLife = useClientLifecycle(
     useCallback(() => qoderClientStatus(tab), [tab]),
   );
+
+  /** 正在发「直接启动」命令（与切号的 busy 分开）。 */
+  const [launching, setLaunching] = useState(false);
+
+  /**
+   * 直接启动当前 tab 的客户端 —— **不切号、不写登录态**。
+   * 当前登录账号的电源按钮用它：客户端没在跑时一键拉起，不必走切号流程。
+   */
+  const launchClient = async () => {
+    if (launching) return;
+    setLaunching(true);
+    try {
+      const r = await qoderClientLaunch(tab);
+      if (r.launched) {
+        clientLife.markStarting();
+        toast.success("客户端正在启动…");
+      } else {
+        toast.info("客户端已在运行");
+      }
+      void clientLife.recheck();
+    } catch (e) {
+      toast.error("启动客户端失败", { description: String(e) });
+      void clientLife.recheck();
+    } finally {
+      setLaunching(false);
+    }
+  };
 
   const [login, setLogin] = useState<{ loginId: string; url: string } | null>(null);
   const [loginState, setLoginState] = useState<"idle" | "pending" | "ok" | "error">("idle");
@@ -791,20 +819,24 @@ export default function QoderAccountsPage() {
                 actions={
                   <>
                     <IconAction
-                      icon={<ArrowLeftRight className="size-4" />}
+                      icon={<Power className="size-4" />}
                       label={
                         a.isCurrent && clientLife.state !== "stopped"
                           ? clientLife.state === "running"
                             ? "客户端运行中 · 当前登录账号"
                             : "客户端启动中 · 当前登录账号"
-                          : "切换（写回 Qoder 客户端登录态）"
+                          : a.isCurrent
+                            ? "启动客户端（当前登录账号）"
+                            : "切换（写回 Qoder 客户端登录态）"
                       }
                       // 「已启动」只亮在**当前登录账号**的卡上：这张卡就是
                       // 客户端此刻生效的账号，其余卡不随进程状态亮。
                       active={a.isCurrent && clientLife.state !== "stopped"}
                       // 启动中禁用：客户端半启动状态再点一次等于要求重复启动。
-                      disabled={!hasToken || clientLife.state === "starting"}
-                      onClick={() => void doSwitch(a)}
+                      disabled={!hasToken || launching || clientLife.state === "starting"}
+                      spinning={launching}
+                      // 当前账号 = 一键启动；其他账号 = 切号（切完由后端拉起）。
+                      onClick={() => (a.isCurrent ? void launchClient() : void doSwitch(a))}
                     />
                     <IconAction
                       icon={<Pencil className="size-4" />}

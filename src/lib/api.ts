@@ -1539,9 +1539,36 @@ export function traeClientStatus(clientKey: string): Promise<{ running: boolean 
   return call("trae_client_status", { clientKey });
 }
 
+/**
+ * 直接启动 Trae 客户端（**不切号、不写登录态**）。
+ *
+ * 已在跑时不重复拉（`launched: false`），界面据此直接进「运行中」；
+ * 启动后进程出现有延迟，前端靠 `useClientLifecycle` 轮询确认。
+ */
+export function traeClientLaunch(clientKey: string): Promise<{
+  running: boolean;
+  launched: boolean;
+  exe?: string;
+}> {
+  return call("trae_client_launch", { clientKey });
+}
+
 /** Qoder 客户端是否在跑（按区域探测：CN / Global 是两个独立客户端）。 */
 export function qoderClientStatus(region: string): Promise<{ running: boolean }> {
   return call("qoder_client_status", { region });
+}
+
+/**
+ * 直接启动 Qoder 客户端（**不切号、不写登录态**）。
+ *
+ * 只拉起 `region` 对应的那一个；已在跑不重复拉（`launched: false`）。
+ */
+export function qoderClientLaunch(region: string): Promise<{
+  running: boolean;
+  launched: boolean;
+  exe?: string;
+}> {
+  return call("qoder_client_launch", { region });
 }
 
 /**

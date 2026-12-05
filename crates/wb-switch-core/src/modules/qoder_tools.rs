@@ -1450,13 +1450,11 @@ pub fn home_summary() -> Value {
         }));
     }
     let sessions = crate::modules::qoder_sessions::counts();
-    let running = crate::modules::process_list::find_by_names(&[
-        "Qoder.exe".to_string(),
-        "Qoder CN.exe".to_string(),
-        "Qoder Launcher.exe".to_string(),
-        "Qoder CN Launcher.exe".to_string(),
-    ])
-    .len();
+    let names: Vec<String> = crate::modules::qoder_auth_dat::ALL_IMAGE_NAMES
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let running = crate::modules::process_list::find_by_names(&names).len();
     json!({
         "accounts": total_accounts,
         "credits": if credits_known > 0 { json!(total_credits) } else { Value::Null },

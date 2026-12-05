@@ -333,6 +333,34 @@ export default function TraeSwitchPage() {
     ),
   );
 
+  /** 正在发「直接启动」命令（与切号的 `busy` 分开，避免互相禁错按钮）。 */
+  const [launching, setLaunching] = useState(false);
+
+  /**
+   * 直接启动客户端 —— **不切号、不写登录态**。
+   * 只用于当前登录账号的电源按钮：客户端没在跑时点一下拉起，
+   * 不必走完整切号流程。已在跑时后端防重复，这里只提示。
+   */
+  const launchClient = async () => {
+    if (!clientKey || launching) return;
+    setLaunching(true);
+    try {
+      const r = await api.traeClientLaunch(clientKey);
+      if (r.launched) {
+        clientLife.markStarting();
+        toast.success("客户端正在启动…");
+      } else {
+        toast.info("客户端已在运行");
+      }
+      void clientLife.recheck();
+    } catch (e) {
+      toast.error("启动客户端失败", { description: api.asError(e) });
+      void clientLife.recheck();
+    } finally {
+      setLaunching(false);
+    }
+  };
+
   /**
    * 「已并入的客户端还有账号没带过来」的预演结果（`null` = 没探到 / 不用提示）。
    *
@@ -1722,7 +1750,7 @@ export default function TraeSwitchPage() {
                                   ? "客户端运行中 · 当前登录账号"
                                   : "客户端启动中 · 当前登录账号"
                                 : isLive
-                                  ? "当前登录账号（客户端未运行）"
+                                  ? "启动客户端（当前登录账号）"
                                   : isOauth && !hasCarrier
                                     ? "切换（首次会以当前登录态为骨架自动合成载体）"
                                     : "切换到这个账号"
@@ -1731,9 +1759,10 @@ export default function TraeSwitchPage() {
                             // 客户端此刻生效的账号，其余卡不随进程状态亮。
                             active={isLive && clientLife.state !== "stopped"}
                             // 启动中禁用：客户端半启动状态再点一次等于要求重复启动。
-                            disabled={busy || isLive || clientLife.state === "starting"}
-                            spinning={busy}
-                            onClick={() => void onSwitch(entry)}
+                            disabled={busy || launching || clientLife.state === "starting" || !clientKey}
+                            spinning={busy || launching}
+                            // 当前账号 = 一键启动；其他账号 = 走完整切号（切完由后端拉起）。
+                            onClick={() => (isLive ? void launchClient() : void onSwitch(entry))}
                           />
                           <IconAction
                             icon={<PencilLine className="size-4" />}

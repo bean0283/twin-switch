@@ -316,12 +316,29 @@ pub enum Placement {
     Unknown { reason: String },
 }
 
+/// 每个区域客户端的映像名清单 —— **唯一来源**。
+///
+/// 进程探测 / 结束 / 概览统计 / 进程树判定全部走这里，别再各写一份：
+/// 以前 5 处各写一份，客户端一改名就得记住改 5 个地方，漏一个就是
+/// 「明明开着却判成已关闭」或「统计里 running 恒为 false」。
+pub fn region_image_names(region: QoderRegion) -> &'static [&'static str] {
+    match region {
+        QoderRegion::Cn => &["Qoder CN.exe", "Qoder CN Launcher.exe"],
+        QoderRegion::Global => &["Qoder.exe", "Qoder Launcher.exe"],
+    }
+}
+
+/// 两个区域的全部映像名（跨区探测 / 概览统计用）。
+pub const ALL_IMAGE_NAMES: [&str; 4] = [
+    "Qoder.exe",
+    "Qoder CN.exe",
+    "Qoder Launcher.exe",
+    "Qoder CN Launcher.exe",
+];
+
 /// 本区域目标客户端的映像名（比较时**不区分大小写**）。
 fn target_image_names(region: QoderRegion) -> Vec<&'static str> {
-    match region {
-        QoderRegion::Cn => vec!["Qoder CN.exe", "Qoder CN Launcher.exe"],
-        QoderRegion::Global => vec!["Qoder.exe", "Qoder Launcher.exe"],
-    }
+    region_image_names(region).to_vec()
 }
 
 /// 读「客户端注入的环境标记」。抽成纯函数只为一件事：可单测（真去读进程环境会污染并行测试）。
@@ -463,15 +480,7 @@ fn placement_blocker(region: QoderRegion, p: &Placement) -> Option<String> {
 /// 曾经只查国际版名字 ⇒ 国内版客户端明明开着却被判成「已关闭」⇒ 写库被它退出时覆盖、
 /// 新实例又被单实例机制顶掉，表现为「切换了但客户端账号没变，手动重启才好」。
 pub fn client_processes() -> Vec<(String, u32)> {
-    let names: Vec<String> = [
-        "Qoder.exe",
-        "Qoder CN.exe",
-        "Qoder Launcher.exe",
-        "Qoder CN Launcher.exe",
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect();
+    let names: Vec<String> = ALL_IMAGE_NAMES.iter().map(|s| s.to_string()).collect();
     crate::modules::process_list::find_by_names(&names)
 }
 
@@ -486,10 +495,10 @@ pub fn client_processes() -> Vec<(String, u32)> {
 pub fn stop_client(region: QoderRegion) -> Result<Vec<String>, String> {
     // 只关**这一版**的进程：两个版本可以同时开着，写哪个版本的登录态就关哪个，
     // 别把另一个版本也一起杀掉（Trae 那边是按 client 分家的，同理）。
-    let names: Vec<String> = match region {
-        QoderRegion::Cn => vec!["Qoder CN.exe".to_string(), "Qoder CN Launcher.exe".to_string()],
-        QoderRegion::Global => vec!["Qoder.exe".to_string(), "Qoder Launcher.exe".to_string()],
-    };
+    let names: Vec<String> = region_image_names(region)
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
 
     if crate::modules::process_list::find_by_names(&names).is_empty() {
         return Ok(Vec::new());
