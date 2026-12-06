@@ -1,4 +1,5 @@
 import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 import {
   AlertTriangle,
@@ -148,7 +149,9 @@ export default function WorkbuddyRecordsPage() {
 
   // 搜索 / 工作空间（用户需求：会话可搜索、可查看归属空间、可按空间分类查看）
   // `wsFilter === ""` = 全部空间；`byWorkspace` = 按空间分组视图（默认开，和客户端列表一致）。
-  const [query, setQuery] = useState("");
+  // 命令面板搜会话会跳过来并带 `?q=`：把关键词填进搜索框，落地即看到筛选结果。
+  const [sp] = useSearchParams();
+  const [query, setQuery] = useState(() => sp.get("q") ?? "");
   const [wsFilter, setWsFilter] = useState("");
   const [byWorkspace, setByWorkspace] = useState(true);
   /** 只看置顶（客户端侧栏快照里的 `isPinned`）。 */
@@ -531,9 +534,35 @@ export default function WorkbuddyRecordsPage() {
   };
 
   /** 表格要渲染的「块」：分组视图按空间分块；平铺视图合成一块（表头行不渲染）。 */
-  const renderGroups = byWorkspace
+  const rawGroups = byWorkspace
     ? wsGroups
     : [{ key: "__flat__", label: "", path: "", items: filtered }];
+
+  // ---------------------------------------------------------------------------
+  // 窗口化渲染：一次只往 DOM 里放 `WINDOW_STEP` 条
+  // ---------------------------------------------------------------------------
+  //
+  // 会话库可以上千条，全量渲染会让滚动与勾选发涩。表格不适合真虚拟滚动
+  // （table 靠浏览器算列宽，绝对定位行会错列），所以用「按预算切片 + 再显示 N 条」。
+  // ⚠️ 勾选 / 全选仍作用于全部 `visibleRows`，切片的只是渲染。
+  const WINDOW_STEP = 100;
+  const [shownCount, setShownCount] = useState(WINDOW_STEP);
+  const renderGroups = useMemo(() => {
+    let budget = shownCount;
+    return rawGroups
+      .map((g) => {
+        const take = Math.max(0, Math.min(budget, g.items.length));
+        budget -= take;
+        return { ...g, items: g.items.slice(0, take) };
+      })
+      .filter((g) => g.items.length > 0);
+  }, [rawGroups, shownCount]);
+  const hiddenTotal = Math.max(0, filtered.length - shownCount);
+
+  // 换账号 / 换筛选 / 换搜索词时回到首屏窗口。
+  useEffect(() => {
+    setShownCount(WINDOW_STEP);
+  }, [uid, query, wsFilter, byWorkspace]);
 
   const openDetail = async (item: WbSessionItem) => {
     setBusy(item.id);
@@ -1104,6 +1133,21 @@ export default function WorkbuddyRecordsPage() {
                     </Button>
                   </>
                 )}
+
+                {/* 窗口化渲染的状态 + 出口：列表一次只渲染 100 条，这里说清「已显示多少」 */}
+                {hiddenTotal > 0 ? (
+                  <span className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                    已显示 {Math.min(shownCount, filtered.length)} / {filtered.length}
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="h-7 text-[11px]"
+                      onClick={() => setShownCount((n) => n + WINDOW_STEP)}
+                    >
+                      再显示 {Math.min(WINDOW_STEP, hiddenTotal)}
+                    </Button>
+                  </span>
+                ) : null}
 
                 {/* 视图切换：按空间分组 / 平铺 */}
                 <div className="ml-auto flex items-center gap-0.5 rounded-md border p-0.5">

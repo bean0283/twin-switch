@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { invalidate } from "@/lib/data-cache";
 import type { ErrorLogKind, UpdateCheckResult, UpdateSnapshot } from "./types";
 import type {
   AutoCheckinRunResult,
@@ -122,8 +123,41 @@ export function isDesktop(): boolean {
   return !isWebui() && !isMobilePlatform();
 }
 
+/**
+ * 命令名里出现这些词 = 写操作（会让读缓存过期）。
+ *
+ * ⚠️ 为什么在这里做「一刀切」：页面的读缓存（`lib/data-cache`）要求「任何写之后
+ * 必须失效」，而写操作有几十个入口（切号、导入、删除、续期、改名、清理…），
+ * 逐个在页面里调 `invalidate` 一定会漏 —— 漏一次用户就会看到「刚切完号，列表还是旧的」。
+ * 这里按命令名判断，**宁可多清**（多清只会多拉一次网络），不可漏清。
+ */
+const WRITE_HINTS = [
+  "save",
+  "create",
+  "add",
+  "delete",
+  "remove",
+  "switch",
+  "import",
+  "export",
+  "rename",
+  "revoke",
+  "restore",
+  "reset",
+  "copy",
+  "clean",
+  "clear",
+  "write",
+  "apply",
+  "update",
+  "run",
+];
+
 function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
-  return invoke<T>(cmd, args);
+  return invoke<T>(cmd, args).then((v) => {
+    if (WRITE_HINTS.some((h) => cmd.includes(h))) invalidate("");
+    return v;
+  }) as Promise<T>;
 }
 
 // ---------------------------------------------------------------------------

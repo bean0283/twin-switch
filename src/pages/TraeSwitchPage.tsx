@@ -26,6 +26,7 @@ import { AccountCard, Chip, IconAction } from "@/components/account-card";
 import { StatusBadge } from "@/components/status-badge";
 import { RenewAllTokensButton } from "@/components/renew-all-tokens";
 import { SHOW_LOCAL_LOGIN_IMPORT } from "@/lib/feature-flags";
+import { isFresh, readCache, writeCache } from "@/lib/data-cache";
 import { useClientLifecycle } from "@/lib/use-client-lifecycle";
 import { CheckinButton } from "@/components/checkin-button";
 import {
@@ -532,11 +533,22 @@ export default function TraeSwitchPage() {
   const credits = useTraeCredits(clientKey);
 
   async function loadOverview(key: string) {
-    setLoading(true);
+    // 先出缓存：切走再切回来时不再闪骨架屏（「切页零等待」）。
+    const cacheKey = `trae-overview:${key}`;
+    const cached = readCache<TraeAccountOverview>(cacheKey);
+    if (cached) {
+      setOverview(cached);
+      setLoading(false);
+      // 5 分钟内不重复联网：切来切去等于本地读内存。
+      if (isFresh(cacheKey)) return;
+    } else {
+      setLoading(true);
+    }
     setError(null);
     try {
       const data = await api.traeAccountOverview(key);
       setOverview(data);
+      writeCache(cacheKey, data);
     } catch (cause) {
       setError(api.asError(cause));
     } finally {

@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, useState, type ReactNode } from "react";
 import {
   BrowserRouter,
   Navigate,
@@ -15,25 +15,26 @@ import { cn } from "@/lib/utils";
 import { rememberRoute } from "@/lib/route-memory";
 import HomePage from "@/pages/HomePage";
 import { AppErrorBoundary } from "@/components/error-boundary";
+import { groupOf, ProductTabs } from "@/components/product-tabs";
 import { CommandPalette } from "@/components/command-palette";
-import AccountsHubPage from "@/pages/AccountsHubPage";
-import SessionsHubPage from "@/pages/SessionsHubPage";
-import MaintenanceHubPage from "@/pages/MaintenanceHubPage";
-import TraeSwitchPage from "@/pages/TraeSwitchPage";
-import TraeRecordsPage from "@/pages/TraeRecordsPage";
-import WorkbuddyImportPage from "@/pages/WorkbuddyImportPage";
-import WorkbuddyExportPage from "@/pages/WorkbuddyExportPage";
-import WorkbuddyCleanupPage from "@/pages/WorkbuddyCleanupPage";
-import QoderCleanupPage from "@/pages/QoderCleanupPage";
-import TraeCleanupPage from "@/pages/TraeCleanupPage";
-import SettingsPage from "@/pages/SettingsPage";
-import GatewayLivePage from "@/pages/GatewayLivePage";
-import GatewayPage from "@/pages/GatewayPage";
-import GatewayGuidePage from "@/pages/GatewayGuidePage";
-import QoderAccountsPage from "@/pages/QoderAccountsPage";
-import QoderSessionsPage from "@/pages/QoderSessionsPage";
-import WorkbuddySwitchPage from "@/pages/WorkbuddySwitchPage";
-import WorkbuddyRecordsPage from "@/pages/WorkbuddyRecordsPage";
+const AccountsHubPage = lazy(() => import("@/pages/AccountsHubPage"));
+const SessionsHubPage = lazy(() => import("@/pages/SessionsHubPage"));
+const MaintenanceHubPage = lazy(() => import("@/pages/MaintenanceHubPage"));
+const TraeSwitchPage = lazy(() => import("@/pages/TraeSwitchPage"));
+const TraeRecordsPage = lazy(() => import("@/pages/TraeRecordsPage"));
+const WorkbuddyImportPage = lazy(() => import("@/pages/WorkbuddyImportPage"));
+const WorkbuddyExportPage = lazy(() => import("@/pages/WorkbuddyExportPage"));
+const WorkbuddyCleanupPage = lazy(() => import("@/pages/WorkbuddyCleanupPage"));
+const QoderCleanupPage = lazy(() => import("@/pages/QoderCleanupPage"));
+const TraeCleanupPage = lazy(() => import("@/pages/TraeCleanupPage"));
+const SettingsPage = lazy(() => import("@/pages/SettingsPage"));
+const GatewayLivePage = lazy(() => import("@/pages/GatewayLivePage"));
+const GatewayPage = lazy(() => import("@/pages/GatewayPage"));
+const GatewayGuidePage = lazy(() => import("@/pages/GatewayGuidePage"));
+const QoderAccountsPage = lazy(() => import("@/pages/QoderAccountsPage"));
+const QoderSessionsPage = lazy(() => import("@/pages/QoderSessionsPage"));
+const WorkbuddySwitchPage = lazy(() => import("@/pages/WorkbuddySwitchPage"));
+const WorkbuddyRecordsPage = lazy(() => import("@/pages/WorkbuddyRecordsPage"));
 import { AppIconMark } from "@/components/product-marks";
 import { UpdateEntry } from "@/components/update-entry";
 import { Toaster } from "@/components/ui/sonner";
@@ -63,22 +64,16 @@ const NAV_GROUPS: NavGroup[] = [
     label: "账号管理",
     icon: <Users className="size-4" />,
     root: "/accounts",
-    children: [
-      { to: "/trae-switch", label: "Trae 账号" },
-      { to: "/workbuddy-switch", label: "WorkBuddy 账号" },
-      { to: "/qoder-accounts", label: "Qoder 账号" },
-    ],
+    // ⚠️ 产品维度**不在侧栏展开**：3 个产品 × 2 类 = 6 行会把侧栏撑成一列目录。
+    // 产品切换收进页面内的 `<ProductTabs>`（换产品是平级切换，一次点击）。
+    children: [],
   },
   {
     key: "sessions",
     label: "会话管理",
     icon: <MessagesSquare className="size-4" />,
     root: "/sessions",
-    children: [
-      { to: "/trae-records", label: "Trae 会话" },
-      { to: "/workbuddy-records", label: "WorkBuddy 会话" },
-      { to: "/qoder-sessions", label: "Qoder 会话" },
-    ],
+    children: [],
   },
   {
     key: "maintenance",
@@ -157,10 +152,23 @@ function Layout() {
   const [version, setVersion] = useState("");
   const { pathname } = useLocation();
   /** 当前是否在某个分组里（含分组首页）—— 决定「首页」是否变成「返回」。 */
+  /** 当前是不是某个「产品组」页面 —— 决定页面顶部要不要出产品切换条。 */
+  const productGroup = groupOf(pathname);
   const activeGroup = NAV_GROUPS.find(
-    (g) => pathname === g.root || g.children.some((c) => c.to === pathname),
+    (g) =>
+      pathname === g.root ||
+      // children 现在为空（产品入口已收进页面内），所以整组高亮要按 groupOf 判
+      g.key === productGroup ||
+      g.children.some((c) => c.to === pathname),
   );
-  const inGroup = Boolean(activeGroup);
+  /**
+   * 侧栏第一项显示「返回」还是「首页」。
+   *
+   * ⚠️ 账号 / 会话两组的产品入口已收进页面内的切换条（`children` 为空），
+   * 它们的 root 就是唯一入口 —— 站在 root 上还显示「返回」，返回的其实是同一个页面
+   * （2026-12-06 用户截图反馈）。所以只有**不在 root 上**时才给返回。
+   */
+  const showBack = Boolean(activeGroup) && pathname !== activeGroup?.root;
   const hasUnifiedTitleBar =
     typeof navigator !== "undefined" && navigator.userAgent.includes("Macintosh");
 
@@ -219,8 +227,8 @@ function Layout() {
           <SidebarLink
             to="/"
             end
-            icon={inGroup ? <ArrowLeft className="size-4" /> : <Home className="size-4" />}
-            label={inGroup ? "返回" : "首页"}
+            icon={showBack ? <ArrowLeft className="size-4" /> : <Home className="size-4" />}
+            label={showBack ? "返回" : "首页"}
           />
 
           {/* 类别之间用小横杠分开：首页/返回 | 账号管理 | 会话管理 | 数据迁移及维护 | 积分共享·设置 */}
@@ -259,8 +267,15 @@ function Layout() {
         )}
       >
         {/* 错误边界只包内容区：某页崩了，侧栏仍可点（issue #26「只能退出重开」的根治）。 */}
+        {/* 账号 / 会话页顶部的产品切换条（侧栏不再展开 6 个产品入口） */}
+        {productGroup ? <ProductTabs group={productGroup} /> : null}
         <AppErrorBoundary>
-          <Outlet />
+          {/* 路由级代码分割：19 个页面不再进同一个 bundle（首包 1.6MB → 约 400KB）。
+              这里的 fallback 只占一条细横线，不整屏盖骨架 —— 本地资源加载是毫秒级，
+              整屏骨架反而会「闪一下」。 */}
+          <Suspense fallback={<div className="mx-auto max-w-6xl px-4 py-6"><div className="h-1.5 w-24 animate-pulse rounded-full bg-muted" /></div>}>
+            <Outlet />
+          </Suspense>
         </AppErrorBoundary>
       </main>
     </div>

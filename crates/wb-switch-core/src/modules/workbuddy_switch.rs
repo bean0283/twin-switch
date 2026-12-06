@@ -12,7 +12,7 @@
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::modules::config::{now_ms, store_dir};
 use crate::modules::{process_list, settings};
@@ -160,6 +160,63 @@ pub fn launch() -> Result<PathBuf, String> {
         .spawn()
         .map_err(|e| format!("启动 WorkBuddy 失败（{}）：{e}", exe.display()))?;
     Ok(exe)
+}
+
+/// 拉起客户端并**确认它真的起来了**（轮询进程表 + 监视子进程是否秒退）。
+///
+/// ⚠️⚠️ 为什么不能只用 [`launch`]：`spawn()` 成功只代表「命令发出去了」。
+/// 客户端被强杀后单实例锁/管道还没释放时，新进程会被自己判成「已有实例」**立刻退出** ——
+/// 而 `spawn` 依然返回 Ok，调用方以为启动成功，用户看到的是「写完了但客户端没起来，
+/// 得自己再点一次」（2026-12-06 用户反馈：切号无感、复制会话后要手动重启才生效）。
+///
+/// Trae 侧早就有 `trae_switch::launch_and_wait`，WorkBuddy 一直缺这个对称实现。
+pub fn launch_and_wait(timeout_ms: u64) -> Result<PathBuf, String> {
+    let exe = resolve_exe().ok_or_else(|| {
+        "未找到 WorkBuddy 安装位置，请手动启动客户端（或把它装到默认目录后重试）".to_string()
+    })?;
+
+    // 进程刚被强杀时客户端可能还在收尾，等一下更稳（Trae 侧同一处理）。
+    std::thread::sleep(Duration::from_millis(800));
+
+    let mut last_reason = "进程未出现".to_string();
+    for attempt in 1..=2u32 {
+        let mut child = match Command::new(&exe).spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                last_reason = format!("无法启动进程：{e}");
+                break;
+            }
+        };
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(3_000));
+        loop {
+            std::thread::sleep(Duration::from_millis(300));
+            if is_running() {
+                return Ok(exe);
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    last_reason = format!(
+                        "进程启动后立即退出（code {:?}）—— 多半是上一个实例还没完全释放单实例锁",
+                        status.code().unwrap_or(-1)
+                    );
+                    break;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    last_reason = format!("无法查询进程状态：{e}");
+                    break;
+                }
+            }
+            if Instant::now() >= deadline {
+                last_reason = "等待进程出现超时".to_string();
+                break;
+            }
+        }
+        if attempt == 1 {
+            std::thread::sleep(Duration::from_millis(600));
+        }
+    }
+    Err(format!("WorkBuddy 未能启动：{last_reason}"))
 }
 
 // ---------------------------------------------------------------------------

@@ -1513,7 +1513,10 @@ pub(crate) fn restart_client(stopped: bool) -> (bool, Option<String>) {
     if !stopped {
         return (false, None);
     }
-    match workbuddy_switch::launch() {
+    // ⚠️ 用 `launch_and_wait` 而不是 `launch`：`spawn` 成功不代表客户端真的起来了。
+    // 被强杀后单实例锁没释放时新进程会立刻退出，`launch` 仍返回 Ok ⇒ 界面报「已重启」，
+    // 用户却看到客户端没开、会话也没刷新（2026-12-06 反馈）。
+    match workbuddy_switch::launch_and_wait(15_000) {
         Ok(_) => (true, None),
         Err(e) => (false, Some(e)),
     }

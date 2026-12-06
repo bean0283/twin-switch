@@ -194,7 +194,10 @@ export function AccountCard({
           // 会整体换到第二行；没有 `flex-wrap` 时 flex 会先把身份列压到 0 ——
           // 表现就是「账号名与 uid 整行消失、状态徽标被挤成一字一行、手机号溢出盖住按钮」。
           "relative flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2 border-b px-4 py-3",
-          isCurrent ? "bg-primary/5" : "bg-muted/30",
+          // ⚠️ 当前登录**不再整片染成 primary**：深色主题下 5% 的亮绿叠在卡片上会整张发绿，
+          // 而其它两个产品页的非当前卡是中性灰 ⇒ 三页放在一起像两套设计（2026-12-06 反馈）。
+          // 现在统一中性底，只靠 `border-primary/40` + 「当前登录」徽标区分。
+          "bg-muted/30",
         )}
       >
         <Avatar name={name} url={avatarUrl} onClick={onAvatarClick} label={avatarLabel} />

@@ -41,6 +41,7 @@ import { AccountTokenDialog } from "@/components/account-token-dialog";
 import { CheckinButton } from "@/components/checkin-button";
 import { WorkbuddyGrowthCard } from "@/components/workbuddy-growth-card";
 import { isGrowthRevealed, subscribeGrowthReveal } from "@/lib/growth-reveal";
+import { isFresh, readCache, writeCache } from "@/lib/data-cache";
 import {
   CreditBlock,
   CreditsDialog,
@@ -374,11 +375,21 @@ export default function WorkbuddySwitchPage() {
   }
 
   const load = useCallback(async () => {
-    setLoading(true);
+    // 先出缓存（切页零等待），5 分钟内不重复联网。
+    const cacheKey = "wb-accounts";
+    const cached = readCache<WorkbuddyAccountList>(cacheKey);
+    if (cached) {
+      setList(cached);
+      setLoading(false);
+      if (isFresh(cacheKey)) return;
+    } else {
+      setLoading(true);
+    }
     setError(null);
     try {
       const data = await api.workbuddyAccountList();
       setList(data);
+      writeCache(cacheKey, data);
     } catch (e) {
       setError(api.asError(e));
     } finally {

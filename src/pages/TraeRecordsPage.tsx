@@ -1,5 +1,5 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 import {
   AlertTriangle,
@@ -148,7 +148,10 @@ export default function TraeRecordsPage() {
   const [ownerFilter, setOwnerFilter] = useState("");
   // 搜索 / 工作空间（与 WorkBuddy 会话页同一套交互）：
   // `wsFilter === ""` = 全部空间；`byWorkspace` = 按空间分组视图（默认开，和客户端列表一致）。
-  const [query, setQuery] = useState("");
+  // 命令面板搜会话会跳过来并带 `?q=`：把关键词填进搜索框，用户落地就看到筛选结果，
+  // 不用再手动输入一遍（这是「搜到 → 打开」这段体验的最后一公里）。
+  const [sp] = useSearchParams();
+  const [query, setQuery] = useState(() => sp.get("q") ?? "");
   const [wsFilter, setWsFilter] = useState("");
   const [byWorkspace, setByWorkspace] = useState(true);
   // 只看置顶（Trae 客户端里手动置顶的那几条；`chat_session.is_pinned`）
@@ -781,6 +784,36 @@ export default function TraeRecordsPage() {
   const renderGroups = byWorkspace
     ? wsGroups
     : [{ key: "__flat__", label: "", path: "", items: visibleSessions }];
+
+  // ---------------------------------------------------------------------------
+  // 窗口化渲染：一次只往 DOM 里放 `shown` 条
+  // ---------------------------------------------------------------------------
+  //
+  // 为什么要它：一个 Trae 会话库可以上千条，全量 <TableRow> 就是上万个 DOM 节点 ——
+  // 滚动、勾选、搜索过滤都在抖。表格本身不适合真虚拟滚动（table 布局靠浏览器算列宽，
+  // 绝对定位行会把列错开），所以这里用「按预算切片 + 显示更多」：
+  // 首屏只渲染前 100 条，剩下的点一下再加 100。
+  //
+  // ⚠️ 勾选与「全选」仍作用于**全部**数据（只影响渲染，不影响语义）。
+  const WINDOW_STEP = 100;
+  const [shownCount, setShownCount] = useState(WINDOW_STEP);
+  const windowed = useMemo(() => {
+    let budget = shownCount;
+    const out = renderGroups
+      .map((g) => {
+        const take = Math.max(0, Math.min(budget, g.items.length));
+        budget -= take;
+        return { ...g, items: g.items.slice(0, take), hidden: g.items.length - take };
+      })
+      .filter((g) => g.items.length > 0);
+    return out;
+  }, [renderGroups, shownCount]);
+  const hiddenTotal = Math.max(0, (visibleSessions?.length ?? 0) - shownCount);
+
+  // 换客户端 / 换筛选 / 换搜索词时回到首屏窗口，别把上次展开的 1000 条留着。
+  useEffect(() => {
+    setShownCount(WINDOW_STEP);
+  }, [clientKey, query, ownerFilter, byWorkspace]);
 
   // ---------------------------------------------------------------------------
   // 批量删除的勾选
@@ -1755,7 +1788,7 @@ export default function TraeRecordsPage() {
                       </TableRow>
                     </TableHeader>
                     <TableBody>
-                      {renderGroups.map((g) => (
+                      {windowed.map((g) => (
                         <Fragment key={g.key}>
                           {/* 分组表头（只有「按空间」视图才画）。点一下 = 只看这个空间。 */}
                           {byWorkspace ? (
@@ -1896,6 +1929,19 @@ export default function TraeRecordsPage() {
                       ))}
                     </TableBody>
                   </Table>
+                  {/* 窗口化渲染的出口：还有没显示的就说清楚还剩多少，别让用户以为列表就这么多。 */}
+                  {hiddenTotal > 0 ? (
+                    <div className="flex items-center justify-center gap-2 border-t bg-muted/20 px-3 py-2 text-xs text-muted-foreground">
+                      还有 {hiddenTotal.toLocaleString("zh-CN")} 条未显示
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() => setShownCount((n) => n + WINDOW_STEP)}
+                      >
+                        再显示 {Math.min(WINDOW_STEP, hiddenTotal)} 条
+                      </Button>
+                    </div>
+                  ) : null}
                 </div>
 
                 {/* 批量操作条：有勾选才出现（与 WorkBuddy 会话列表同款）。 */}

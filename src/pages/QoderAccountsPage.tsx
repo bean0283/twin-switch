@@ -8,7 +8,6 @@ import {
   LogIn,
   Pencil,
   Power,
-  RefreshCw,
   Trash2,
   Upload,
   XCircle,
@@ -17,6 +16,7 @@ import { openUrl as openExternal } from "@tauri-apps/plugin-opener";
 import { toast } from "sonner";
 
 import { AccountCard, Chip, IconAction } from "@/components/account-card";
+import { CreditsSummaryBar } from "@/components/credits-ui";
 import { AccountTokenDialog } from "@/components/account-token-dialog";
 import { RenewAllTokensButton } from "@/components/renew-all-tokens";
 import { SHOW_LOCAL_LOGIN_IMPORT } from "@/lib/feature-flags";
@@ -104,26 +104,12 @@ function accountName(a: QoderAccount): string {
 }
 
 
-const money = (v: number | null) =>
-  v == null
-    ? "—"
-    : v.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-
 const pad = (n: number) => String(n).padStart(2, "0");
 
 function fmtTime(ms: number | null): string {
   if (!ms) return "—";
   const d = new Date(ms);
   return `${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
-}
-
-function fmtAgo(ms: number | null): string {
-  if (!ms) return "还没查过";
-  const diff = Date.now() - ms;
-  if (diff < 60_000) return "刚刚更新";
-  if (diff < 3_600_000) return `${Math.round(diff / 60_000)} 分钟前更新`;
-  if (diff < 86_400_000) return `${Math.round(diff / 3_600_000)} 小时前更新`;
-  return `${Math.round(diff / 86_400_000)} 天前更新`;
 }
 
 /**
@@ -571,7 +557,7 @@ export default function QoderAccountsPage() {
     <div className="mx-auto flex max-w-6xl flex-col gap-5 px-6 py-6">
       <header>
         <h1 className="text-xl font-semibold">Qoder 账号管理</h1>
-        <p className="mt-1 text-xs text-muted-foreground">
+        <p className="mt-1 text-sm text-muted-foreground">
           {currentRegion
             ? `${currentRegion.label} · 账号库 ~/.twin-switch/qoder/accounts.${currentRegion.region}.json · CLI 目录 ~/${currentRegion.cli_dir}`
             : "国内版与国际版是两套账号体系，分开存"}
@@ -715,9 +701,9 @@ export default function QoderAccountsPage() {
         </div>
       )}
 
-      {/* 概览行：区域切换 + 汇总 */}
+      {/* 概览行：区域切换（Qoder 独有）+ 与 Trae / WorkBuddy 同一个汇总组件 */}
       <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
-        <div className="flex gap-1">
+<div className="flex gap-1">
           {(
             regions.length
               ? regions
@@ -741,22 +727,25 @@ export default function QoderAccountsPage() {
             </button>
           ))}
         </div>
+      </div>
 
-        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
-          <span>
-            合计剩余 <b className="text-foreground">{money(summary.sum)}</b>
-          </span>
-          <span>·</span>
-          <span>
-            {summary.queried}/{shown.length} 个账号可查
-          </span>
-          <span>·</span>
-          <span>{fmtAgo(summary.latest)}</span>
-        </div>
-
-        {/* 一键续期：只作用于**本区域**的账号（首页没有这个入口），确认后才执行。
-            两个按钮同属右侧动作组，`ml-auto` 挪到包裹层上，避免把续期按钮顶到左边。 */}
-        <div className="ml-auto flex items-center gap-2">
+      {/* ⚠️ 三页统一走 `CreditsSummaryBar`：账号数 / 合计剩余 / 可查数 / 更新时间 / 刷新，
+          版式与刷新按钮都由它决定，不再各页手写一段（2026-12-06 用户反馈「三页样式不统一」）。 */}
+      <CreditsSummaryBar
+        title="账号"
+        count={shown.length}
+        summary={{
+          succeeded: summary.queried,
+          queried: shown.length,
+          failed: Math.max(0, shown.length - summary.queried),
+          totalRemaining: summary.sum,
+        }}
+        updatedAt={summary.latest}
+        hint={<>账号来源：本工具账号库（国内版 / 国际版分开存放）</>}
+        busy={refreshingAll || busy}
+        onRefresh={() => void refreshAll()}
+        refreshHint="逐个账号拉取额度；刚查过的账号会直接复用缓存。"
+        actions={
           <RenewAllTokensButton
             product={`Qoder（${currentRegion?.label ?? (tab === "cn" ? "国内版" : "国际版")}）`}
             ids={shown.map((a) => a.id)}
@@ -769,21 +758,8 @@ export default function QoderAccountsPage() {
               void refreshAll();
             }}
           />
-          <button
-            type="button"
-            onClick={() => void refreshAll()}
-            disabled={refreshingAll || busy || shown.length === 0}
-            className="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs hover:bg-accent disabled:opacity-50"
-          >
-            {refreshingAll || busy ? (
-              <Loader2 className="size-3.5 animate-spin" />
-            ) : (
-              <RefreshCw className="size-3.5" />
-            )}
-            刷新积分
-          </button>
-        </div>
-      </div>
+        }
+      />
 
       {shown.length === 0 ? (
         <section className="rounded-2xl border bg-card px-5 py-10 text-center text-sm text-muted-foreground">

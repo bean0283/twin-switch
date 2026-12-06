@@ -25,6 +25,7 @@ import {
 } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
 import { setThemePreference } from "@/lib/theme";
+import { filterSessions, loadSessionIndex, type SessionHit } from "@/lib/session-index";
 
 interface Item {
   group: string;
@@ -89,6 +90,8 @@ export function CommandPalette() {
   const [open, setOpen] = useState(false);
   const [q, setQ] = useState("");
   const [cursor, setCursor] = useState(0);
+  const [hits, setHits] = useState<SessionHit[]>([]);
+  const [indexing, setIndexing] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
 
   // Ctrl/⌘ + K：全局注册一次。`e.key.toLowerCase()` 兼顾大小写与输入法。
@@ -111,6 +114,28 @@ export function CommandPalette() {
     const t = window.setTimeout(() => inputRef.current?.focus(), 30);
     return () => window.clearTimeout(t);
   }, [open]);
+
+  // 会话索引：输入到 2 个字符才开始拉（1 个字符几乎必然要重来，白开三个库）。
+  useEffect(() => {
+    if (!open) return;
+    const needle = q.trim();
+    if (needle.length < 2) {
+      setHits([]);
+      return;
+    }
+    let cancelled = false;
+    setIndexing(true);
+    void loadSessionIndex()
+      .then((all) => {
+        if (!cancelled) setHits(filterSessions(all, needle));
+      })
+      .finally(() => {
+        if (!cancelled) setIndexing(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, q]);
 
   const items = useMemo(() => {
     const all = [...PAGES, ...ACTIONS];
@@ -186,7 +211,38 @@ export function CommandPalette() {
             />
           </div>
           <div className="max-h-[min(22rem,50vh)] overflow-y-auto p-1.5">
-            {items.length === 0 ? (
+            {/* 会话结果：独立分组，排在页面/动作之前（用户搜标题时想要的就是它） */}
+            {hits.length > 0 ? (
+              <div className="mb-1">
+                <div className="px-2.5 py-1 text-[11px] text-muted-foreground">
+                  会话{indexing ? "（更新中…）" : ""}
+                </div>
+                {hits.map((h, i) => (
+                  <button
+                    key={`${h.product}-${h.id}`}
+                    type="button"
+                    onMouseEnter={() => setCursor(-1 - i)}
+                    onClick={() => {
+                      setOpen(false);
+                      navigate(h.to);
+                    }}
+                    className={cn(
+                      "flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left text-sm",
+                      cursor === -1 - i ? "bg-accent text-foreground" : "text-muted-foreground",
+                    )}
+                  >
+                    <span className="w-16 shrink-0 truncate text-[11px] opacity-60">
+                      {h.product}
+                    </span>
+                    <span className="min-w-0 flex-1 truncate">{h.title}</span>
+                    {h.owner ? (
+                      <span className="shrink-0 text-[11px] opacity-60">{h.owner}</span>
+                    ) : null}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+            {items.length === 0 && hits.length === 0 ? (
               <p className="px-3 py-6 text-center text-xs text-muted-foreground">
                 没有匹配的页面或动作
               </p>
