@@ -33,6 +33,7 @@ use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -455,7 +456,17 @@ pub fn list_for_account(uid: &str) -> Value {
 ///   同一份数据约 1 s。debug 构建里 memchr 没有 SIMD，数字会难看很多，别拿 debug 判断性能。
 ///
 /// `uid` 为空 = 全部账号（记录页默认单账号，传当前账号能少扫一半）。
-pub fn search_messages(uid: Option<&str>, query: &str, limit: usize) -> Value {
+/// 正文搜索（可取消 + 可观测进度）。
+///
+/// `cancel` / `scanned` 由调用方持有：后台任务每读一个文件都会（a）检查取消、
+/// （b）累加已扫字节 —— 命令层据此给前端「已扫 N / 共 M」与「停止」。
+pub fn search_messages_with(
+    uid: Option<&str>,
+    query: &str,
+    limit: usize,
+    cancel: &AtomicBool,
+    scanned: &AtomicUsize,
+) -> Value {
     let q = query.trim();
     if q.chars().count() < 2 {
         // 单字搜索在 1.7 GB 上既慢又全是噪音，与 Trae / Qoder 两侧的最小长度一致。
@@ -468,6 +479,7 @@ pub fn search_messages(uid: Option<&str>, query: &str, limit: usize) -> Value {
     };
     let q_lower = q.to_lowercase();
     let limit = limit.clamp(1, 500);
+    // 进度/取消由调用方持有，这里只读它。
 
     // 候选：未删除 + 有正文 + 账号匹配。
     let filters_uid = uid.filter(|u| !u.trim().is_empty());
@@ -495,7 +507,9 @@ pub fn search_messages(uid: Option<&str>, query: &str, limit: usize) -> Value {
         for part in targets.chunks(chunk) {
             let index = &index;
             let q_lower = &q_lower;
-            handles.push(scope.spawn(move || scan_files(part, index, q, q_lower)));
+            handles.push(scope.spawn(move || {
+                scan_files(part, index, q, q_lower, cancel, scanned)
+            }));
         }
         for h in handles {
             if let Ok(v) = h.join() {
@@ -529,8 +543,49 @@ pub fn search_messages(uid: Option<&str>, query: &str, limit: usize) -> Value {
         "truncated": total > limit,
         "scanned": files,
         "scannedLines": lines,
+        "scannedBytes": scanned.load(Ordering::Relaxed),
+        "cancelled": cancel.load(Ordering::Relaxed),
         "elapsedMs": started.elapsed().as_millis() as u64,
     })
+}
+
+/// 旧入口（会话页搜索框）：一次性、不可取消。行为与改造前完全一致。
+pub fn search_messages(uid: Option<&str>, query: &str, limit: usize) -> Value {
+    let cancel = AtomicBool::new(false);
+    let scanned = AtomicUsize::new(0);
+    search_messages_with(uid, query, limit, &cancel, &scanned)
+}
+
+/// 正文搜索的**数据量预估**（只读 metadata，不读内容）。
+///
+/// 前端用 `bytes` 估「大约要几秒」（本机实测约 250 MB/s），超过阈值就先问用户一句。
+/// 顺带把「有几个会话有正文」带回去 —— 0 个会话时搜索必然空跑，界面可以直接说没有。
+pub fn search_estimate(uid: Option<&str>) -> Value {
+    let all = match workbuddy_source::list_sessions() {
+        Ok(v) => v,
+        Err(e) => return json!({ "ok": false, "error": e }),
+    };
+    let filters_uid = uid.filter(|u| !u.trim().is_empty());
+    let index = jsonl_index();
+    let mut sessions = 0usize;
+    let mut bytes = 0u64;
+    for s in all.iter() {
+        if s.deleted || !s.has_body {
+            continue;
+        }
+        if let Some(u) = filters_uid {
+            if s.user_id != u {
+                continue;
+            }
+        }
+        if let Some(p) = index.get(&s.id) {
+            if let Ok(m) = std::fs::metadata(p) {
+                sessions += 1;
+                bytes += m.len();
+            }
+        }
+    }
+    json!({ "ok": true, "sessions": sessions, "bytes": bytes })
 }
 
 /// 扫一批会话的正文文件，返回（命中会话, 扫了多少文件, 解析了多少条候选行）。
@@ -539,6 +594,8 @@ fn scan_files(
     index: &std::collections::HashMap<String, std::path::PathBuf>,
     q: &str,
     q_lower: &str,
+    cancel: &AtomicBool,
+    scanned: &AtomicUsize,
 ) -> (Vec<Value>, usize, usize) {
     const PER_SESSION: usize = 3;
     let mut out: Vec<Value> = Vec::new();
@@ -546,8 +603,14 @@ fn scan_files(
     let mut lines = 0usize;
 
     for s in sessions {
+        // 取消检查放在**每个文件之前**：一次 read 最大 19 MB，粒度足够细，
+        // 用户点「停止」后最多再等一个文件的读取时间。
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
         let Some(path) = index.get(&s.id) else { continue };
         let Ok(bytes) = std::fs::read(path) else { continue };
+        scanned.fetch_add(bytes.len(), Ordering::Relaxed);
         files += 1;
         if !crate::modules::search_text::contains_ci_bytes(&bytes, q) {
             continue;

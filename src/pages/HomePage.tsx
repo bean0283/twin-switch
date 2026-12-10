@@ -505,14 +505,22 @@ export default function HomePage() {
   }, []);
 
   /** 首页只展示「近期到期」的前 3 个包，完整列表在「WorkBuddy 账号管理」页。 */
+  /**
+   * 「最近到期」：**每个账号取最早到期的那个包**，再合并排序取前 3。
+   *
+   * ⚠️ 以前是「取每个账号数组里的前两个再排序」——`activeResources` 的顺序不是按到期时间排的，
+   * 于是经常抓到一个小额包（9 分），而真正最近到期的是另一个包（802 分）。
+   * 2026-12-08 用户截图「首页显示的提示内容不正确」就是这条。
+   */
   const expiring = useMemo(() => {
     return (credits?.accounts ?? [])
-      .flatMap((a) =>
-        (a.activeResources ?? [])
-          .filter((r) => r.expireAt != null)
-          .slice(0, 2)
-          .map((r) => ({ name: a.account.name, r })),
-      )
+      .map((a) => {
+        const next = (a.activeResources ?? [])
+          .filter((r) => r.expireAt != null && (r.remaining ?? 0) > 0)
+          .sort((x, y) => (x.expireAt ?? 0) - (y.expireAt ?? 0))[0];
+        return next ? { name: a.account.name, r: next } : null;
+      })
+      .filter((x): x is { name: string; r: NonNullable<typeof x>["r"] } => x !== null)
       .sort((x, y) => (x.r.expireAt ?? 0) - (y.r.expireAt ?? 0))
       .slice(0, 3);
   }, [credits]);
@@ -541,6 +549,7 @@ export default function HomePage() {
       .map((e) => ({
         name: e.name,
         days: Math.ceil(((e.r.expireAt ?? 0) - now) / 86_400_000),
+        at: e.r.expireAt,
         amount: e.r.remaining,
       }));
   }, [expiring]);

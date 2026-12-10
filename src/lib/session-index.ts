@@ -20,6 +20,8 @@ export interface SessionHit {
   title: string;
   /** 归属账号显示名（Trae 用 owner_label，WB 用账号 label）。 */
   owner: string;
+  /** 归属账号 uid（WorkBuddy 才有；跳转时用来落到正确账号）。 */
+  ownerUid?: string;
   /** 毫秒时间戳；取不到就是 0（排序时沉底）。 */
   updatedAt: number;
   /** 跳转路径（带 `?q=`，目标页会把它填进搜索框）。 */
@@ -64,6 +66,7 @@ async function loadWorkbuddy(): Promise<SessionHit[]> {
         id: s.id,
         title: s.title || "(无标题)",
         owner: acc.label ?? acc.uid.slice(-6),
+        ownerUid: acc.uid,
         updatedAt: parseMs(s.updatedAt),
         to: `/workbuddy-records?q=${encodeURIComponent(s.title || "")}`,
       });

@@ -114,6 +114,11 @@ function shortId(id: string): string {
 }
 
 export default function TraeRecordsPage() {
+  // ⚠️ **必须放在所有 `useState` 之前**：命令面板跳转过来的 `?q=` / `?content=` / `?uid=`
+  // 要在 state 的惰性初值里读。放到后面会变成 TDZ（`Cannot access 'sp' before initialization`，
+  // 压缩后显示成 `Cannot access 'l' before initialization`）——2026-12-09 页面崩溃的根因。
+  const [sp] = useSearchParams();
+
   const [clients, setClients] = useState<TraeInstalledClient[]>([]);
   /** 排在最前且**确有使用历史**的客户端（全 0 分时是 null）——只用来打「常用」徽标。 */
   const [usageTopPick, setUsageTopPick] = useState<string | null>(null);
@@ -150,7 +155,6 @@ export default function TraeRecordsPage() {
   // `wsFilter === ""` = 全部空间；`byWorkspace` = 按空间分组视图（默认开，和客户端列表一致）。
   // 命令面板搜会话会跳过来并带 `?q=`：把关键词填进搜索框，用户落地就看到筛选结果，
   // 不用再手动输入一遍（这是「搜到 → 打开」这段体验的最后一公里）。
-  const [sp] = useSearchParams();
   const [query, setQuery] = useState(() => sp.get("q") ?? "");
   const [wsFilter, setWsFilter] = useState("");
   const [byWorkspace, setByWorkspace] = useState(true);

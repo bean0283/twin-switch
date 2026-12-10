@@ -2664,6 +2664,143 @@ pub async fn workbuddy_session_list(uid: String) -> Value {
 ///
 /// ⚠️ 正文是 `~/.workbuddy/projects/**.jsonl`（本机 1.7 GB），必须放 blocking 线程，
 /// 且后端先按字节筛再解析 —— 前端要防抖，别每敲一个字发一次。
+// ---------------------------------------------------------------------------
+// 正文搜索：预估 / 后台跑 / 进度 / 停止
+// ---------------------------------------------------------------------------
+//
+// ⚠️ 为什么不是「一个命令跑完就返回」：WorkBuddy 的正文是 1.7 GB 的 jsonl，
+// 本机实测一次全扫约 3 秒（慢盘 / 大会话库更久）。同步等结果时用户只看到「卡住」，
+// 既不知道在不在跑，也没法叫停。这里改成：命令立即返回 → 前端轮询进度 → 可随时取消。
+
+/// 一次正文搜索的后台任务。
+struct SearchJob {
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    scanned: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    total: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    result: std::sync::Mutex<Option<Value>>,
+}
+
+static SEARCH_JOBS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<SearchJob>>>,
+> = std::sync::OnceLock::new();
+
+fn search_jobs() -> &'static std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<SearchJob>>> {
+    SEARCH_JOBS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 正文搜索的数据量预估（只读 metadata）。
+#[tauri::command]
+pub async fn workbuddy_session_search_estimate(uid: Option<String>) -> Value {
+    off_main(move || workbuddy_sessions::search_estimate(uid.as_deref()))
+        .await
+        .unwrap_or_else(|e| json!({ "ok": false, "error": e }))
+}
+
+/// 启动一次后台正文搜索。立即返回；结果用 [`workbuddy_session_search_progress`] 取。
+#[tauri::command]
+pub fn workbuddy_session_search_start(
+    search_id: String,
+    uid: Option<String>,
+    query: String,
+    limit: Option<usize>,
+) -> Value {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let scanned = std::sync::Arc::new(AtomicUsize::new(0));
+    let total = std::sync::Arc::new(AtomicUsize::new(0));
+    let done = std::sync::Arc::new(AtomicBool::new(false));
+
+    let job = std::sync::Arc::new(SearchJob {
+        cancel: cancel.clone(),
+        scanned: scanned.clone(),
+        total: total.clone(),
+        done: done.clone(),
+        result: std::sync::Mutex::new(None),
+    });
+    search_jobs()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(search_id.clone(), job.clone());
+
+    // 先算总量（metadata 遍历，几十个文件，毫秒级），进度条才有分母。
+    let est = workbuddy_sessions::search_estimate(uid.as_deref());
+    let total_bytes = est.get("bytes").and_then(Value::as_u64).unwrap_or(0);
+    total.store(total_bytes as usize, std::sync::atomic::Ordering::Relaxed);
+
+    let q = query.clone();
+    let lim = limit.unwrap_or(200);
+    let id = search_id.clone();
+    std::thread::spawn(move || {
+        let v = workbuddy_sessions::search_messages_with(
+            uid.as_deref(),
+            &q,
+            lim,
+            &cancel,
+            &scanned,
+        );
+        if let Ok(mut slot) = job.result.lock() {
+            *slot = Some(v);
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        // 结果取走后由 progress 清理；这里不删，保证「完成」与「取结果」不会互相抢跑。
+        let _ = id;
+        let _ = &job;
+    });
+
+    json!({ "ok": true, "searchId": search_id, "totalBytes": total_bytes, "sessions": est.get("sessions") })
+}
+
+/// 查询进度；完成时顺带把结果带回来（只带一次，取走后任务从表里清掉）。
+#[tauri::command]
+pub fn workbuddy_session_search_progress(search_id: String) -> Value {
+    use std::sync::atomic::Ordering;
+    let jobs = search_jobs().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(job) = jobs.get(&search_id) else {
+        return json!({ "ok": false, "error": "搜索任务不存在（可能已结束）" });
+    };
+    let done = job.done.load(Ordering::Relaxed);
+    let scanned = job.scanned.load(Ordering::Relaxed);
+    let total = job.total.load(Ordering::Relaxed);
+    let mut result: Option<Value> = None;
+    if done {
+        if let Ok(mut slot) = job.result.lock() {
+            result = slot.take();
+        }
+    }
+    let cancelled = job.cancel.load(Ordering::Relaxed);
+    drop(jobs);
+    if done {
+        // 结果已取走 ⇒ 清掉任务，避免表越积越大。
+        search_jobs()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&search_id);
+    }
+    json!({
+        "ok": true,
+        "done": done,
+        "cancelled": cancelled,
+        "scannedBytes": scanned,
+        "totalBytes": total,
+        "result": result,
+    })
+}
+
+/// 停止一次正在跑的正文搜索（已完成的调用无害）。
+#[tauri::command]
+pub fn workbuddy_session_search_cancel(search_id: String) -> Value {
+    let jobs = search_jobs().lock().unwrap_or_else(|e| e.into_inner());
+    match jobs.get(&search_id) {
+        Some(job) => {
+            job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            json!({ "ok": true })
+        }
+        None => json!({ "ok": false, "error": "搜索任务不存在（可能已结束）" }),
+    }
+}
+
 #[tauri::command]
 pub async fn workbuddy_session_search(
     uid: Option<String>,

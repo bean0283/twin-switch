@@ -23,8 +23,19 @@ export interface TodoExpiring {
   name: string;
   /** 还剩几天（已向上取整，0 = 今天到期）。 */
   days: number;
+  /** 到期时间戳（毫秒）—— 用来把「1 天后」说成「明天 09:04」，比整天更准。 */
+  at?: number | null;
   /** 金额（可选，WorkBuddy 的额度是数字）。 */
   amount?: number;
+}
+
+/** `明天 09:04` / `今天 21:30` / `3 天后` —— 24 小时内给到具体时刻。 */
+function whenText(days: number, at?: number | null): string {
+  if (days > 1 || !at) return `${Math.max(days, 0)} 天后`;
+  const d = new Date(at);
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  return days <= 0 ? `今天 ${hh}:${mm}` : `明天 ${hh}:${mm}`;
 }
 
 export function HomeTodoBar({
@@ -50,13 +61,10 @@ export function HomeTodoBar({
   }
   if (expiring.length > 0) {
     const e = expiring[0];
-    const amount = e.amount != null ? `${Math.round(e.amount)} 积分 ` : "";
+    const amount = e.amount != null ? `${Math.round(e.amount)} 积分` : "额度";
     parts.push({
       icon: Clock,
-      text:
-        e.days <= 0
-          ? `${e.name} 的 ${amount}今天到期`
-          : `${e.name} 的 ${amount}${e.days} 天后到期`,
+      text: `${e.name} 有 ${amount} ${whenText(e.days, e.at)}到期`,
       to: "/workbuddy-switch",
     });
   }

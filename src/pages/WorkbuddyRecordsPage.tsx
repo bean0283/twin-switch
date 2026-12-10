@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useState, useRef } from "react";
 import { useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 import {
@@ -105,6 +105,9 @@ function shortId(id: string): string {
 }
 
 /** 显示名兜底：后端没给 label 时才退化成 uid 前缀。 */
+/** 列表行：会话本体 + 归属账号（「全部账号」模式下必须逐行知道它属于谁）。 */
+type WbRow = WbSessionItem & { ownerUid?: string; ownerLabel?: string };
+
 function accountLabel(a: WbAccountGroup | undefined, uid: string): string {
   const label = a?.label?.trim();
   if (label) return label;
@@ -120,13 +123,20 @@ const VERDICT: Record<string, { label: string; tone: string }> = {
 };
 
 export default function WorkbuddyRecordsPage() {
+  // ⚠️ **必须放在所有 `useState` 之前**：命令面板跳转过来的 `?q=` / `?content=` / `?uid=`
+  // 要在 state 的惰性初值里读。放到后面会变成 TDZ（`Cannot access 'sp' before initialization`，
+  // 压缩后显示成 `Cannot access 'l' before initialization`）——2026-12-09 页面崩溃的根因。
+  const [sp] = useSearchParams();
+
   // 会话记录
   // 初始值直接吃模块级缓存 ⇒ 从别的页面切回来时**立刻有内容**，不再闪骨架屏。
   const [accounts, setAccounts] = useState<WbAccountGroup[]>(
     () => wbAccountsCache?.accounts ?? [],
   );
   const [loadedAt, setLoadedAt] = useState<number>(() => wbAccountsCache?.at ?? 0);
-  const [uid, setUid] = useState("");
+  // 命令面板的正文命中的链接会带 `uid=` —— 直接落到那条会话所属的账号，
+  // 而不是「库里的第一个账号」。
+  const [uid, setUid] = useState(() => sp.get("uid") ?? "");
   const [loading, setLoading] = useState<boolean>(() => wbAccountsCache === null);
   /** 后台刷新中（已有缓存时不显示骨架屏，只让刷新图标转）。 */
   const [refreshing, setRefreshing] = useState(false);
@@ -140,7 +150,7 @@ export default function WorkbuddyRecordsPage() {
   /** 「未选中就导出全部」的二次确认（误触一次就是几十 MB 明文包）。 */
   const [confirmExportAll, setConfirmExportAll] = useState<ConfirmSpec | null>(null);
   const [detail, setDetail] = useState<WbSessionDetail | null>(null);
-  const [confirmDelete, setConfirmDelete] = useState<WbSessionItem[] | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState<WbRow[] | null>(null);
   const [deleteReport, setDeleteReport] = useState<WbSessionDeleteReport | null>(null);
   // T46 · S4：会话编辑器。入口就是下面表格行里的 ✏️ —— `editSeed` 直接给该行的会话 id，
   // 编辑器打开即载入（不再有「先开空编辑器再挑会话」那一步）。
@@ -149,9 +159,9 @@ export default function WorkbuddyRecordsPage() {
 
   // 搜索 / 工作空间（用户需求：会话可搜索、可查看归属空间、可按空间分类查看）
   // `wsFilter === ""` = 全部空间；`byWorkspace` = 按空间分组视图（默认开，和客户端列表一致）。
-  // 命令面板搜会话会跳过来并带 `?q=`：把关键词填进搜索框，落地即看到筛选结果。
-  const [sp] = useSearchParams();
-  const [query, setQuery] = useState(() => sp.get("q") ?? "");
+  // `content=` 来自命令面板的正文命中：搜索框初值就用它，
+  // 配合下面的一次性自动搜索，落地即是「已搜过 + 只显示命中」的状态。
+  const [query, setQuery] = useState(() => sp.get("q") ?? sp.get("content") ?? "");
   const [wsFilter, setWsFilter] = useState("");
   const [byWorkspace, setByWorkspace] = useState(true);
   /** 只看置顶（客户端侧栏快照里的 `isPinned`）。 */
@@ -285,10 +295,27 @@ export default function WorkbuddyRecordsPage() {
     })();
   }, []);
 
-  const sessions = useMemo(
-    () => accounts.find((a) => a.uid === uid)?.sessions ?? [],
-    [accounts, uid],
-  );
+  /**
+   * 「全部账号」= 特殊 uid。
+   *
+   * ⚠️ 为什么需要它：用户手上有多账号，找一条会话时往往只记得内容、不记得是哪个号说的。
+   * 以前只能先猜账号再搜，猜错就是「0 条」。现在合并全部账号，结果里带一列「账号」。
+   */
+  const ALL_ACCOUNTS = "__all__";
+  const allMode = uid === ALL_ACCOUNTS;
+  const sessions = useMemo<WbRow[]>(() => {
+    if (allMode) {
+      return accounts.flatMap((a) =>
+        a.sessions.map((x) => ({ ...x, ownerUid: a.uid, ownerLabel: accountLabel(a, a.uid) })),
+      );
+    }
+    const a = accounts.find((x) => x.uid === uid);
+    return (a?.sessions ?? []).map((x) => ({
+      ...x,
+      ownerUid: a?.uid ?? uid,
+      ownerLabel: accountLabel(a, uid),
+    }));
+  }, [accounts, uid, allMode]);
 
   // ---------------------------------------------------------------------------
   // 工作空间：归并 / 搜索 / 分组
@@ -368,6 +395,40 @@ export default function WorkbuddyRecordsPage() {
    * ⚠️ 一次全扫约 2~4 秒（1.7 GB），期间不能重复触发；失败时**保留上一次结果**，
    * 只弹错 —— 搜索失败不等于「内容不存在」。
    */
+  /**
+   * 命令面板点结果跳进来：**直接定位到那一条**，不再重搜。
+   *
+   * 为什么不能重搜：① 面板里已经搜过一次，再扫一遍 1.7 GB 是白花时间；
+   * ② 重搜是按关键词的，落地列表可能有十几条命中，用户还得再找 —— 他要的是**那一条**。
+   * 现在：切到它所属账号 → 滚到那一行 → 打开详情。
+   */
+  //
+  // ⚠️ 用 `?t=<时间戳>` 当触发器，而不是「只在挂载时读一次 session 参数」：
+  // 关掉详情后**再点同一条 / 换一条**时，页面已经挂载、ref 早已置空 ——
+  // 旧写法不会再有反应（2026-12-10 反馈）。`t` 每次点击都不同 ⇒ effect 必定重跑。
+  const focusNonce = sp.get("t");
+  const handledFocusRef = useRef<string | null>(null);
+  const [focusRowId, setFocusRowId] = useState<string | null>(null);
+  useEffect(() => {
+    const id = sp.get("session");
+    if (!id || accounts.length === 0) return;
+    if (handledFocusRef.current === focusNonce) return;
+    const acc = accounts.find((a) => a.sessions.some((x) => x.id === id));
+    if (!acc) return;
+    const item = acc.sessions.find((x) => x.id === id);
+    if (!item) return;
+    handledFocusRef.current = focusNonce;
+    setUid(acc.uid);
+    setFocusRowId(id);
+    // 行要等「切到该账号」这一帧渲染出来才能滚。
+    window.setTimeout(() => {
+      document
+        .getElementById(`wb-row-${id}`)
+        ?.scrollIntoView({ block: "center", behavior: "smooth" });
+    }, 300);
+    void openDetail({ ...item, ownerUid: acc.uid, ownerLabel: accountLabel(acc, acc.uid) });
+  }, [focusNonce, accounts.length]);
+
   async function searchContent() {
     const raw = query.trim();
     if (raw.length < 2) {
@@ -377,7 +438,8 @@ export default function WorkbuddyRecordsPage() {
     if (contentSearching) return;
     setContentSearching(true);
     try {
-      const r = await api.workbuddySessionSearch(uid || null, raw, 300);
+      // 「全部账号」= null（后端支持按全部 uid 扫）；传 "__all__" 会一个都搜不到。
+      const r = await api.workbuddySessionSearch(allMode ? null : uid || null, raw, 300);
       if (r.ok === false) throw new Error(r.error || "搜索失败");
       const next = new Map<string, SessionTextHitSession>();
       for (const hit of r.sessions ?? []) next.set(hit.sessionId, hit);
@@ -401,7 +463,7 @@ export default function WorkbuddyRecordsPage() {
   const wsGroups = useMemo(() => {
     const map = new Map<
       string,
-      { key: string; label: string; path: string; items: WbSessionItem[] }
+      { key: string; label: string; path: string; items: WbRow[] }
     >();
     for (const s of filtered) {
       const key = s.workspaceKey ?? "";
@@ -564,10 +626,10 @@ export default function WorkbuddyRecordsPage() {
     setShownCount(WINDOW_STEP);
   }, [uid, query, wsFilter, byWorkspace]);
 
-  const openDetail = async (item: WbSessionItem) => {
+  const openDetail = async (item: WbRow) => {
     setBusy(item.id);
     try {
-      const d = await api.workbuddySessionDetail(uid, item.id);
+      const d = await api.workbuddySessionDetail(item.ownerUid ?? uid, item.id);
       if (!d.ok) throw new Error(d.error || "读取详情失败");
       setDetail(d);
     } catch (e) {
@@ -639,10 +701,11 @@ export default function WorkbuddyRecordsPage() {
     setPackOpen(true);
   };
 
-  const exportOne = async (item: WbSessionItem) => {
+  const exportOne = async (item: WbRow) => {
     setBusy(item.id);
     try {
-      const r = await api.workbuddySessionExportMd(uid, item.id);
+      // 行级 uid：全账号模式下同一批勾选可能跨账号。
+      const r = await api.workbuddySessionExportMd(item.ownerUid ?? uid, item.id);
       toast.success(`已导出 ${r.turns} 个回合`, { description: r.path });
       void revealExported(r.path);
     } catch (e) {
@@ -654,13 +717,28 @@ export default function WorkbuddyRecordsPage() {
 
   const runDelete = async () => {
     if (!confirmDelete) return;
-    const ids = confirmDelete.map((s) => s.id);
+    // ⚠️ 按 ownerUid 分组逐组删：全账号模式下勾选可能跨账号，一次调用只能传一个 uid。
+    const byUid = new Map<string, string[]>();
+    for (const s of confirmDelete) {
+      const key = s.ownerUid ?? uid;
+      const list = byUid.get(key) ?? [];
+      list.push(s.id);
+      byUid.set(key, list);
+    }
     setBusy("delete");
     try {
-      const r = await api.workbuddySessionDelete(uid, ids);
+      const reports = [];
+      for (const [u, ids] of byUid) {
+        reports.push(await api.workbuddySessionDelete(u, ids));
+      }
+      const r = reports[0];
       setDeleteReport(r);
-      toast.success(`已删除 ${r.count} 个会话`, {
-        description: `正文已移入回收站，备份：${r.backup}`,
+      const total = reports.reduce((n, x) => n + x.count, 0);
+      toast.success(`已删除 ${total} 个会话`, {
+        description:
+          reports.length > 1
+            ? `跨 ${reports.length} 个账号 · ${reports.map((x) => x.backup).join("、")}`
+            : `正文已移入回收站，备份：${r.backup}`,
       });
       setConfirmDelete(null);
       setSelected(new Set());
@@ -1003,6 +1081,10 @@ export default function WorkbuddyRecordsPage() {
                     setSelected(new Set());
                   }}
                 >
+                  <option value={ALL_ACCOUNTS}>
+                    全部账号 · {accounts.length} 个 ·{" "}
+                    {accounts.reduce((n, a) => n + a.count, 0)} 条会话
+                  </option>
                   {accounts.map((a) => (
                     <option key={a.uid} value={a.uid}>
                       {accountLabel(a, a.uid)} · {a.count} 个会话
@@ -1246,6 +1328,9 @@ export default function WorkbuddyRecordsPage() {
                             onChange={toggleAll}
                           />
                         </th>
+                        {allMode ? (
+                          <th className="w-36 px-3 py-2 text-left font-medium">账号</th>
+                        ) : null}
                         <th className="px-3 py-2 text-left font-medium">标题</th>
                         <th className="px-3 py-2 text-left font-medium">更新时间</th>
                         <th className="px-3 py-2 text-left font-medium">正文</th>
@@ -1259,7 +1344,7 @@ export default function WorkbuddyRecordsPage() {
                               相当于把上面的下拉设成它 —— 不用再去下拉里找。 */}
                           {byWorkspace && (
                             <tr className="border-b bg-muted/50">
-                              <td colSpan={5} className="px-3 py-1.5">
+                              <td colSpan={allMode ? 6 : 5} className="px-3 py-1.5">
                                 <button
                                   type="button"
                                   className="flex w-full items-center gap-2 text-left"
@@ -1295,7 +1380,15 @@ export default function WorkbuddyRecordsPage() {
                               groupSize > 1 && groupNewest && collapseDup;
                             return (
                               <Fragment key={s.id}>
-                            <tr className="border-b last:border-0 hover:bg-muted/30">
+                            <tr
+                              id={`wb-row-${s.id}`}
+                              data-focus={focusRowId === s.id ? "1" : undefined}
+                              className={
+                                focusRowId === s.id
+                                  ? "border-b bg-primary/[0.07] ring-1 ring-inset ring-primary/30 last:border-0"
+                                  : "border-b last:border-0 hover:bg-muted/30"
+                              }
+                            >
                               <td className="px-3 py-2">
                                 <input
                                   type="checkbox"
@@ -1304,6 +1397,14 @@ export default function WorkbuddyRecordsPage() {
                                   onChange={() => toggle(s.id, setSelected, selected)}
                                 />
                               </td>
+                              {allMode ? (
+                                <td
+                                  className="max-w-[140px] truncate px-3 py-2 text-xs text-muted-foreground"
+                                  title={s.ownerLabel}
+                                >
+                                  {s.ownerLabel}
+                                </td>
+                              ) : null}
                               <td className="max-w-[420px] px-3 py-2">
                                 <div className="flex min-w-0 items-center gap-1.5">
                                   {s.pinned ? (

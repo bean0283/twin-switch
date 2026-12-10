@@ -151,8 +151,17 @@ const WRITE_HINTS = [
   "apply",
   "update",
   "run",
+  "set",
+  "move",
 ];
 
+/**
+ * ⚠️ **写操作一律走这里，不要直接 `invoke`。**
+ *
+ * `call` 会在命令名命中写操作关键字时让 `lib/data-cache` 的读缓存失效。
+ * 2026-12-07 的 bug 就是「手动填 token 走 `invoke`」→ 缓存没清 → 页面还显示 4 个账号，
+ * 必须切走再切回来才刷新。
+ */
 function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   return invoke<T>(cmd, args).then((v) => {
     if (WRITE_HINTS.some((h) => cmd.includes(h))) invalidate("");
@@ -316,7 +325,7 @@ export function traeMoveDecrypted(clientKey: string): Promise<{
   note?: string;
   error?: string;
 }> {
-  return invoke("trae_move_decrypted", { clientKey });
+  return call("trae_move_decrypted", { clientKey });
 }
 
 /** 数据目录：缓存 / 备份 / 导出 / 回收站 的默认值与当前值（核心数据不在此列）。 */
@@ -338,7 +347,7 @@ export function dataPathsSet(kind: string, path: string | null): Promise<{
     kinds: { key: string; label: string; default: string; current: string; custom: boolean }[];
   };
 }> {
-  return invoke("data_paths_set", { kind, path });
+  return call("data_paths_set", { kind, path });
 }
 
 /**
@@ -424,7 +433,7 @@ export function workbuddyDataRootSet(path: string | null): Promise<{
   current: string;
   available: boolean;
 }> {
-  return invoke("workbuddy_data_root_set", { path });
+  return call("workbuddy_data_root_set", { path });
 }
 
 export function traeAccountAddToken(
@@ -441,7 +450,7 @@ export function traeAccountAddToken(
   updated?: boolean;
   note?: string;
 }> {
-  return invoke("trae_account_add_token", {
+  return call("trae_account_add_token", {
     clientKey,
     token,
     refreshToken: refreshToken ?? null,
@@ -2111,6 +2120,56 @@ export function workbuddySessionSearch(
   return call("workbuddy_session_search", { uid, query, limit: limit ?? null });
 }
 
+// ---------------------------------------------------------------------------
+// 正文搜索：预估 / 后台跑 / 进度 / 停止（命令面板用）
+// ---------------------------------------------------------------------------
+//
+// 为什么不是「一次调用跑完」：1.7 GB 正文全扫约 3 秒，同步等只会让面板「卡住」，
+// 用户既看不到进度也没法叫停。后端改成 job：start 立即返回，前端轮询 progress。
+
+export function wbSearchEstimate(
+  uid: string | null,
+): Promise<{ ok: boolean; sessions: number; bytes: number; error?: string }> {
+  return call("workbuddy_session_search_estimate", { uid });
+}
+
+export function wbSearchStart(
+  searchId: string,
+  uid: string | null,
+  query: string,
+  limit?: number,
+): Promise<{ ok: boolean; searchId: string; totalBytes: number; sessions: number }> {
+  return call("workbuddy_session_search_start", { searchId, uid, query, limit });
+}
+
+export interface WbSearchProgress {
+  ok: boolean;
+  done: boolean;
+  cancelled: boolean;
+  scannedBytes: number;
+  totalBytes: number;
+  /** 完成时才带结果（取走后置空）。 */
+  result: {
+    sessions: {
+      sessionId: string;
+      title: string;
+      ownerLabel?: string;
+      updatedAt?: number;
+      items?: { role: string; snippet: string }[];
+    }[];
+    elapsedMs?: number;
+    cancelled?: boolean;
+  } | null;
+}
+
+export function wbSearchProgress(searchId: string): Promise<WbSearchProgress> {
+  return call("workbuddy_session_search_progress", { searchId });
+}
+
+export function wbSearchCancel(searchId: string): Promise<{ ok: boolean }> {
+  return call("workbuddy_session_search_cancel", { searchId });
+}
+
 export function workbuddySessionList(uid: string): Promise<WbSessionList> {
   return call("workbuddy_session_list", { uid });
 }
@@ -3331,7 +3390,7 @@ export async function workbuddyAccountAddToken(args: {
   expiresAt: number | null;
   refreshExpiresAt: number | null;
 }> {
-  return invoke("workbuddy_account_add_token", args);
+  return call("workbuddy_account_add_token", args);
 }
 
 

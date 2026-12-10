@@ -164,11 +164,14 @@ function Layout() {
   /**
    * 侧栏第一项显示「返回」还是「首页」。
    *
-   * ⚠️ 账号 / 会话两组的产品入口已收进页面内的切换条（`children` 为空），
-   * 它们的 root 就是唯一入口 —— 站在 root 上还显示「返回」，返回的其实是同一个页面
-   * （2026-12-06 用户截图反馈）。所以只有**不在 root 上**时才给返回。
+   * ⚠️ 现在只有「数据迁移及维护」还有二级子页（3 类清理 / 两个方向的迁移），
+   * 只有真正**站在子页上**才显示「返回」；账号 / 会话两组的 `children` 已清空
+   * （产品维度收进页面内的切换条），它们的任何页面都显示「首页」——
+   * 第一项永远是「首页」，不再是会变脸的按钮（2026-12-08 用户第二次反馈）。
    */
-  const showBack = Boolean(activeGroup) && pathname !== activeGroup?.root;
+  const showBack = Boolean(
+    activeGroup && activeGroup.children.some((c) => c.to === pathname),
+  );
   const hasUnifiedTitleBar =
     typeof navigator !== "undefined" && navigator.userAgent.includes("Macintosh");
 
