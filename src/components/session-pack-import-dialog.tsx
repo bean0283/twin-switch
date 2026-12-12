@@ -161,7 +161,13 @@ export function SessionPackImportDialog({
     try {
       if (kind === "trae") {
         if (!clientKey) throw new Error("缺少客户端");
-        const r = await api.traeSessionPackImport(zipPath, clientKey, dstUid);
+        const r = await api.traeSessionPackImport(
+          zipPath,
+          clientKey,
+          dstUid,
+          // 只送「真的填了」的项；空串会被后端当成「改成空路径」。
+          Object.fromEntries(Object.entries(wsMap).filter(([, v]) => v.trim().length > 0)),
+        );
         setResult(
           `已导入 ${r.verified_sessions} 个会话` +
             (r.relaunched ? "，客户端已重启。" : "。") +
@@ -289,9 +295,8 @@ export function SessionPackImportDialog({
                       <TriangleAlert className="mt-px size-3.5 shrink-0" />
                       <span>
                         {missingWs} 个工作区路径在本机不存在
-                        {kind === "workbuddy"
-                          ? "，可在下面「工作区路径」里逐条改成本机路径（不改就按原路径写入，客户端里可能打不开）。"
-                          : "（仍按原路径写入，客户端里可能显示为未打开）。"}
+                        ，可在下面「工作区路径」里逐条改成本机路径
+                        （不改就按原路径写入，客户端里可能打不开）。
                       </span>
                     </div>
                   )}
@@ -301,7 +306,7 @@ export function SessionPackImportDialog({
           )}
 
           {/* 工作区路径：跨设备导入时源路径在本机不存在，这里可以逐条改成本机路径 */}
-          {kind === "workbuddy" && (preview?.workspaces?.length ?? 0) > 0 && (
+          {kind !== "qoder" && (preview?.workspaces?.length ?? 0) > 0 && (
             <div className="space-y-1.5">
               <div className="flex items-center justify-between gap-2">
                 <div className="text-sm font-medium">工作区路径</div>

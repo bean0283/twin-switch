@@ -153,6 +153,10 @@ const WRITE_HINTS = [
   "run",
   "set",
   "move",
+  // `refresh` 也算：token 续期、积分刷新这类命令会改账户状态，
+  // 不清缓存就会出现「续期成功、卡片上的有效期还是旧的，要手动刷新」
+  // （2026-12-12 用户反馈）。
+  "refresh",
 ];
 
 /**
@@ -748,6 +752,8 @@ export function traeSessionPackImport(
   zipPath: string,
   dstClientKey: string,
   dstUid: string,
+  /** 跨设备路径重映射（包内源路径 → 本机路径）。不传 = 按原路径。 */
+  workspaceMap?: Record<string, string>,
 ): Promise<{
   ok: boolean;
   copied_rows: number;
@@ -758,7 +764,7 @@ export function traeSessionPackImport(
   backupMode: string;
   relaunched: boolean;
 }> {
-  return call("trae_session_pack_import", { zipPath, dstClientKey, dstUid });
+  return call("trae_session_pack_import", { zipPath, dstClientKey, dstUid, workspaceMap });
 }
 
 /** 导出 WorkBuddy 会话包。`sessionIds` 省略 = 导出全部未删除会话。 */

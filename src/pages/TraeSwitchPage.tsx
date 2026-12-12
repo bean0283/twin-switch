@@ -541,7 +541,9 @@ export default function TraeSwitchPage() {
       setLoading(false);
       // 5 分钟内不重复联网：切来切去等于本地读内存。
       if (isFresh(cacheKey)) return;
-    } else {
+    } else if (!overview) {
+      // 有旧数据就不闪骨架屏：缓存被写操作清掉时（如刚续期 token），
+      // 后台静默重拉 —— 用户看到的是「数字自己变了」，而不是「列表闪一下」。
       setLoading(true);
     }
     setError(null);

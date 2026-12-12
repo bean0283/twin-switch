@@ -67,11 +67,26 @@ pub const LOGIN_ENDPOINT: &str = "https://www.workbuddy.cn";
 // 路径
 // ---------------------------------------------------------------------------
 
+/// 新版登录态目录（WorkBuddy 5.13+）：`~/.workbuddy/auth`。
+const AUTH_DIR_NEW_REL: &str = ".workbuddy/auth";
+
 /// 官方登录态文件路径。
+///
+/// ⚠️⚠️ **新版优先，这是切号「成功但界面不变」的根因**（2026-12-12 本机实测 5.13.1）：
+/// 客户端把登录态从 `%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth` **迁到了**
+/// `~/.workbuddy/auth/`，并在旧目录留下 `workbuddy-desktop.info.migrated`
+/// （`{"version":1,"result":"copied","appVersion":"5.13.1"}`）。此后它**只读新位置**：
+/// 我们继续写旧位置时，写后校验读的是自己刚写的那个文件 —— 校验当然通过，
+/// 客户端却完全不认，表现就是「切换成功、WorkBuddy 还是旧账号」。
+///
+/// 判定用「新文件存在」而不是版本号：5.13 之前没有这个目录，老版本照旧走原来的路径。
 pub fn auth_file_path() -> PathBuf {
-    crate::modules::config::home_dir()
-        .join(AUTH_DIR_REL)
-        .join(AUTH_FILE_NAME)
+    let home = crate::modules::config::home_dir();
+    let new = home.join(AUTH_DIR_NEW_REL).join(AUTH_FILE_NAME);
+    if new.is_file() {
+        return new;
+    }
+    home.join(AUTH_DIR_REL).join(AUTH_FILE_NAME)
 }
 
 /// 客户端数据根 `~/.workbuddy`。
@@ -511,7 +526,9 @@ mod tests {
     fn auth_file_path_points_at_codebuddy_extension_dir() {
         let p = auth_file_path();
         let s = p.to_string_lossy();
-        assert!(s.contains("CodeBuddyExtension"), "路径应含 CodeBuddyExtension: {s}");
+        // 新版（5.13+）会命中 `~/.workbuddy/auth/`，老版才是 CodeBuddyExtension ——
+        // 这里只断言「落在某个 auth 目录下的同名文件」，不锁定具体代际。
+        assert!(s.contains("auth"), "路径应含 auth 目录: {s}");
         assert!(s.ends_with(AUTH_FILE_NAME), "文件名应为 {AUTH_FILE_NAME}: {s}");
     }
 

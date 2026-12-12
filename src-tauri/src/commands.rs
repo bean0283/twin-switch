@@ -1113,16 +1113,25 @@ pub async fn trae_session_pack_preview(zip_path: String) -> Result<Value, String
 /// 写入走本机导入同一套流程：结束客户端 → 备份 → 解密 → 合并 WAL → 复制新 id →
 /// 自检 → 增量回写 → 替换 → 刷新快照 → 重启。
 #[tauri::command]
+/// `workspace_map`：跨设备路径重映射（包内源路径 → 本机路径）。
+/// 不传或传空 = 按原路径导入（同机导入的正确行为）。
 pub async fn trae_session_pack_import(
     app: tauri::AppHandle,
     zip_path: String,
     dst_client_key: String,
     dst_uid: String,
+    workspace_map: Option<std::collections::HashMap<String, String>>,
 ) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        trae_session_pack::import_pack(&zip_path, &dst_client_key, &dst_uid, Some(&|m| {
-            let _ = app.emit("trae-import-progress", json!({ "line": m }));
-        }))
+        trae_session_pack::import_pack(
+            &zip_path,
+            &dst_client_key,
+            &dst_uid,
+            workspace_map.as_ref(),
+            Some(&|m| {
+                let _ = app.emit("trae-import-progress", json!({ "line": m }));
+            }),
+        )
     })
     .await
     .map_err(|e| e.to_string())?

@@ -496,8 +496,28 @@ pub fn switch_to(
 
     // 6) 可选重启（被推迟时这里不启，由 `finish_deferred` 在用户裁决后启）
     let mut relaunched = false;
+    let mut relaunch_error: Option<String> = None;
+    // 客户端启动后**可能把登录态改回去**（token 不被接受 / 启动时按缓存重写），
+    // 光看「进程起来了」不够 —— 这里复查真正落盘的 uid。
+    let mut reverted_to: Option<String> = None;
     if relaunch && !restart_deferred {
-        relaunched = launch().is_ok();
+        // ⚠️ 用 `launch_and_wait` 而不是 `launch`：`spawn` 成功只代表命令发出去了。
+        // 客户端刚被强杀时单实例锁没释放，新进程会**立刻退出**，而 `launch` 仍返回 Ok ⇒
+        // 界面报「切换成功、客户端已重启」，用户看到的却是旧窗口/没窗口
+        // （2026-12-12 用户反馈「显示切换成功，但 WorkBuddy 还在旧账号」）。
+        match launch_and_wait(15_000) {
+            Ok(_) => {
+                relaunched = true;
+                // 等客户端把登录态读一遍再复查：它若拒绝新 token，会把文件改回旧账号。
+                std::thread::sleep(Duration::from_millis(2_500));
+                if let Some(uid) = workbuddy_auth::current_uid() {
+                    if !target_uid.is_empty() && uid != target_uid {
+                        reverted_to = Some(uid);
+                    }
+                }
+            }
+            Err(e) => relaunch_error = Some(e),
+        }
     }
 
     Ok(json!({
@@ -507,6 +527,11 @@ pub fn switch_to(
         "backup": backup,
         "killed": killed,
         "relaunched": relaunched,
+        // 启动失败的原因（`relaunched=false` 时才有值）。界面必须**照实报**，
+        // 不许把「没起来」显示成「切换成功」。
+        "relaunchError": relaunch_error,
+        // 非空 = 客户端启动后把登录态换回了这个 uid（账号没真正切换过去）。
+        "revertedTo": reverted_to,
         // `true` = 客户端**还没**启动，等 `workbuddy_switch_finish` 裁决后再启。
         "restartDeferred": restart_deferred,
         // 有分歧的关联组（每组含全部成员与 `isNewest`）。
@@ -610,13 +635,22 @@ pub fn finish_deferred(resolutions: &[SwitchResolution], relaunch: bool) -> Resu
             })),
         }
     }
-    let relaunched = if relaunch { launch().is_ok() } else { false };
+    // 与 `switch_to` 同一口径：`spawn` 成功 ≠ 客户端起来了（单实例锁未释放时会秒退）。
+    let (relaunched, relaunch_error) = if relaunch {
+        match launch_and_wait(15_000) {
+            Ok(_) => (true, None),
+            Err(e) => (false, Some(e)),
+        }
+    } else {
+        (false, None)
+    };
     // 清标记：走到这里客户端已经（尝试）启动，标记的使命结束。
     mark_pending_restart(false);
     Ok(json!({
         "ok": true,
         "applied": applied,
         "relaunched": relaunched,
+        "relaunchError": relaunch_error,
         // 一条都没裁决也要照实说，界面据此判断「是同步了还是直接启动」
         "resolved": applied.iter().filter(|a| a["ok"] == json!(true)).count(),
     }))

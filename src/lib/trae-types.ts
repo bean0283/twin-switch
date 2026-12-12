@@ -1452,6 +1452,18 @@ export interface WorkbuddySwitchResult {
   killed: string[];
   relaunched: boolean;
   /**
+   * `relaunched=false` 时的**原因**（客户端没起来）。
+   *
+   * 不为空时界面必须说「登录态已写入，但客户端没启动」，不能显示「切换成功已重启」。
+   */
+  relaunchError?: string | null;
+  /**
+   * 非空 = 客户端启动后**把登录态换回了这个 uid**（账号没真正切过去）。
+   *
+   * 常见于新 token 不被客户端接受时它回退旧账号 —— 界面要点名，别让用户以为成功了。
+   */
+  revertedTo?: string | null;
+  /**
    * `true` = 客户端**还没启动**，因为会话语义有分歧，等用户裁决后再启。
    *
    * 界面必须弹窗让用户选，选完（或明确「不做改动」）调 `workbuddySwitchFinish`。

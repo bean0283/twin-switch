@@ -374,6 +374,13 @@ export default function WorkbuddySwitchPage() {
     }
   }
 
+  // `load` 的依赖是空的（见下方 useCallback），闭包里的 `list` 永远是初始值 ——
+  // 判断「要不要显示骨架屏」必须看 ref 里的**当前**列表。
+  const listRef = useRef<WorkbuddyAccountList | null>(null);
+  useEffect(() => {
+    listRef.current = list;
+  }, [list]);
+
   const load = useCallback(async () => {
     // 先出缓存（切页零等待），5 分钟内不重复联网。
     const cacheKey = "wb-accounts";
@@ -382,7 +389,8 @@ export default function WorkbuddySwitchPage() {
       setList(cached);
       setLoading(false);
       if (isFresh(cacheKey)) return;
-    } else {
+    } else if (!listRef.current) {
+      // 同 Trae 页：续期 token 后缓存被清，后台重拉即可，不闪骨架屏。
       setLoading(true);
     }
     setError(null);
@@ -1452,10 +1460,30 @@ export default function WorkbuddySwitchPage() {
             </div>
           )}
           {switchResult && (
-            <div className="rounded-md border border-emerald-500/40 bg-emerald-500/10 p-3 text-sm">
+            <div
+              className={
+                switchResult.relaunchError || switchResult.revertedTo
+                  ? "rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-sm"
+                  : "rounded-md border border-emerald-500/40 bg-emerald-500/10 p-3 text-sm"
+              }
+            >
               切换完成：结束 {switchResult.killed.length} 个进程
               {switchResult.relaunched ? "，已重启客户端" : "，未重启客户端"}
-              <span className="mt-1 block text-xs text-emerald-700/80">
+              {/* ⚠️ 「客户端没起来」与「起来了但又换回旧账号」必须各自点名：
+                  以前只写「已重启」/「未重启」，两种失败都长得像成功
+                  （2026-12-12 用户反馈「显示切换成功，实际还在旧账号」）。 */}
+              {switchResult.relaunchError ? (
+                <span className="mt-1 block text-xs text-amber-700 dark:text-amber-300">
+                  登录态已写入，但客户端没启动起来：{switchResult.relaunchError}
+                </span>
+              ) : null}
+              {switchResult.revertedTo ? (
+                <span className="mt-1 block text-xs text-amber-700 dark:text-amber-300">
+                  客户端启动后把账号换回了 {switchResult.revertedTo.slice(0, 10)}… ——
+                  说明它没有接受新账号（常见原因：该账号 token 已被别处登录挤掉）。
+                </span>
+              ) : null}
+              <span className="mt-1 block text-xs text-muted-foreground">
                 此窗口即将自动关闭（结果也会留在右下角提示里）。
               </span>
               {switchResult.sessionLink?.ok === false && (

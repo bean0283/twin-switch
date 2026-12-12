@@ -367,12 +367,22 @@ fn preview_unpacked(dir: &Path) -> Result<Value, String> {
         "manifest": manifest,
         "sessionCount": in_pack.len(),
         "sessionIds": in_pack,
-        // 工作空间只做提示：路径在目标机不一定存在，但仍按原路径写入。
+        // 工作空间只做提示：路径在目标机不一定存在，但仍按原路径写入（除非调用方给了映射）。
         "workspacesMissing": manifest
             .workspaces
             .iter()
             .filter(|w| !Path::new(w).exists())
             .cloned()
+            .collect::<Vec<_>>(),
+        // 与 WorkBuddy 预览同构：导入弹窗用这一份渲染「工作区路径」映射表。
+        "workspaces": manifest
+            .workspaces
+            .iter()
+            .map(|w| json!({
+                "path": w,
+                "sessions": manifest.sessions.iter().filter(|s| &s.workspace_path == w).count(),
+                "exists": Path::new(w).exists(),
+            }))
             .collect::<Vec<_>>(),
     }))
 }
@@ -381,10 +391,20 @@ fn preview_unpacked(dir: &Path) -> Result<Value, String> {
 ///
 /// `dst_uid`：目标账号的**库内真实 uid**（不是账号库内部 id，
 /// 两者不同的坑见 `trae_vault::uid_of_account`）。
+/// 导入会话包到指定账号。
+///
+/// `cwd_map`：跨设备路径重映射（包内源路径 → 本机路径）。
+///
+/// ⚠️ 为什么在**包内库**上改而不是改导入逻辑：`pack.db` 是刚解压出来的临时副本，
+/// 在这里 UPDATE 一行不影响任何本机数据，也不用往 `import_pack_source` 里塞参数
+/// （那条路径同时被本机导入复用，动它风险大）。
+/// 不映射的后果：会话归属的项目路径指向源机器（`D://proj//foo`），
+/// 换机后客户端里这些会话挂在一个**不存在的工作空间**下（2026-12-11 发现）。
 pub fn import_pack(
     zip_path: &str,
     dst_client_key: &str,
     dst_uid: &str,
+    cwd_map: Option<&std::collections::HashMap<String, String>>,
     on_log: Option<&dyn Fn(&str)>,
 ) -> Result<Value, String> {
     let log = |m: &str| {
@@ -405,6 +425,40 @@ pub fn import_pack(
         let pack_db = dir.join("pack.db");
         if !pack_db.is_file() {
             return Err("包里缺少 pack.db（不是有效的会话包）".into());
+        }
+
+        // 跨设备路径重映射：只改包内 `project.absolute_path`。
+        //
+        // 两种写法都试一遍 —— Trae 库里这个字段实测是反斜杠，但旧包 / 手工改过的包
+        // 可能是正斜杠，只匹配一种会「看着映射了、实际一条没改」。
+        if let Some(map) = cwd_map {
+            let conn = Connection::open(&pack_db)
+                .map_err(|e| format!("打开包数据库失败：{e}"))?;
+            let mut changed = 0usize;
+            for (old, new) in map {
+                let old = old.trim();
+                let new = new.trim();
+                if old.is_empty() || new.is_empty() || old == new {
+                    continue;
+                }
+                for (o, n) in [
+                    (old.replace('/', "\\"), new.replace('/', "\\")),
+                    (old.replace('\\', "/"), new.replace('\\', "/")),
+                ] {
+                    changed += conn
+                        .execute(
+                            "UPDATE project SET absolute_path = ?1 WHERE absolute_path = ?2",
+                            rusqlite::params![n, o],
+                        )
+                        .unwrap_or(0);
+                }
+            }
+            let _ = conn.close();
+            if changed > 0 {
+                log(&format!("已把 {changed} 个项目的路径改成目标机路径"));
+            } else {
+                log("包里没有需要改写的项目路径（可能本来就是本机路径）");
+            }
         }
         log(&format!(
             "包内含 {} 个会话（导出于 {}）",

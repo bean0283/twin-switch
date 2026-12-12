@@ -851,8 +851,8 @@ const data = {
 
   // 更新状态：给一份「已是最新」，免得更新入口卡在检查中。
   updateState: {
-    currentVersion: "0.5.0",
-    latestVersion: "0.5.0",
+    currentVersion: "1.0.0",
+    latestVersion: "1.0.0",
     hasUpdate: false,
     checking: false,
     downloading: false,

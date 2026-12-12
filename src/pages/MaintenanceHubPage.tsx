@@ -13,9 +13,11 @@ export default function MaintenanceHubPage() {
         </p>
       </div>
 
+      {/* 版式与「账号管理」「会话管理」两个分组首页一致：
+          不要分组小标题、不要两列窄卡 —— 一个 3 列网格把所有入口铺平，
+          与 `AccountsHubPage` / `SessionsHubPage` 同一套观感（2026-12-12 用户要求）。 */}
       <section className="space-y-2">
-        <h2 className="text-xs font-medium tracking-wide text-muted-foreground">数据迁移</h2>
-        <div className="grid gap-2 sm:grid-cols-2">
+        <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
           <HubCard
             to="/workbuddy-import"
             icon={<HardDriveDownload className="size-4" />}
@@ -28,12 +30,6 @@ export default function MaintenanceHubPage() {
             title="Trae → WorkBuddy"
             desc="把 Trae 的会话导出到 WorkBuddy"
           />
-        </div>
-      </section>
-
-      <section className="space-y-2">
-        <h2 className="text-xs font-medium tracking-wide text-muted-foreground">本机维护</h2>
-        <div className="grid gap-2 sm:grid-cols-2">
           <HubCard
             to="/workbuddy-cleanup"
             icon={<Eraser className="size-4" />}
