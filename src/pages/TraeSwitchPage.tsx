@@ -26,7 +26,7 @@ import { AccountCard, Chip, IconAction } from "@/components/account-card";
 import { StatusBadge } from "@/components/status-badge";
 import { RenewAllTokensButton } from "@/components/renew-all-tokens";
 import { SHOW_LOCAL_LOGIN_IMPORT } from "@/lib/feature-flags";
-import { isFresh, readCache, writeCache } from "@/lib/data-cache";
+import { invalidate, isFresh, readCache, writeCache } from "@/lib/data-cache";
 import { useClientLifecycle } from "@/lib/use-client-lifecycle";
 import { CheckinButton } from "@/components/checkin-button";
 import {
@@ -619,7 +619,20 @@ export default function TraeSwitchPage() {
       .catch(() => setOauthBrowsers([]));
   }, [loginOpen]);
 
-  // 网页登录：1.5s 轮询状态；收到回调时后端自动完成 token 交换并落库
+  /**
+   * 网页登录：1.5s 轮询状态。**回调后的 token 交换只在这里触发**
+   * （后端 `trae_oauth_status` 取走回调 URL 才换 token 并落库）。
+   *
+   * ⚠️⚠️ 这里**绝不能**在第一次 `done` 时 `clearInterval`：
+   * 用户在同一个弹窗里再登录一次（浏览器换了账号）时，回调确实到了，
+   * 但计时器已经停 ⇒ 没人调 status ⇒ 回调 URL 一直挂在后端内存里、token 不换、账号不落库。
+   * 用户看到的就是「授权回调已收到，应用里还是 4 个账号」（2026-12-13 实测：
+   * `trae/logs/oauth.log` 里 22:15:17 只有 CALLBACK，没有 EXCHANGE 与 RESULT）。
+   *
+   * 现在按 `startedAt` 去重：每发起一次登录（startedAt 变化）提示一次，
+   * 弹窗开着就一直轮回 status（一次本机命令，1.5s 间隔可忽略）。
+   */
+  const oauthNotifiedRef = useRef<string | null>(null);
   useEffect(() => {
     if (!loginOpen || !clientKey) return;
     let cancelled = false;
@@ -628,12 +641,16 @@ export default function TraeSwitchPage() {
         const s = await api.traeOauthStatus();
         if (cancelled) return;
         setOauthStatus(s);
-        if (s.state === "done" || s.state === "error" || s.state === "stopped") {
-          clearInterval(t);
-          if (s.state === "done") {
+        if (s.state === "done") {
+          const key = `${s.startedAt ?? 0}`;
+          if (oauthNotifiedRef.current !== key) {
+            oauthNotifiedRef.current = key;
             toast.success(s.message);
-            // 账号库与积分是两个数据源：只 `loadOverview` 的话，新账号卡片没有积分，
-            // 看起来像「登录没生效、要手动刷新」。
+            // ⚠️⚠️ 必须**先清 `trae-overview` 缓存**再拉列表：
+            // `loadOverview` 一进来读缓存、5 分钟内直接返回 ⇒ 刚加的账号不出现，
+            // 而积分侧（`credits.refresh` 走自己的 force 路径）已经变成 5 个 ——
+            // 界面上就是「账号 4 · 5/5 个账号可查」这种自相矛盾（2026-12-13 用户复现）。
+            invalidate("trae-overview");
             void loadOverview(clientKey);
             void credits.refresh();
           }

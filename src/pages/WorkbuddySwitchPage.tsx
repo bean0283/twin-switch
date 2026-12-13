@@ -41,7 +41,7 @@ import { AccountTokenDialog } from "@/components/account-token-dialog";
 import { CheckinButton } from "@/components/checkin-button";
 import { WorkbuddyGrowthCard } from "@/components/workbuddy-growth-card";
 import { isGrowthRevealed, subscribeGrowthReveal } from "@/lib/growth-reveal";
-import { isFresh, readCache, writeCache } from "@/lib/data-cache";
+import { invalidate, isFresh, readCache, writeCache } from "@/lib/data-cache";
 import {
   CreditBlock,
   CreditsDialog,
@@ -855,6 +855,9 @@ export default function WorkbuddySwitchPage() {
       } else {
         setOauthNote(`登录完成：${r.result?.name ?? "新账号"}`);
         toast.success("账号已加入账号库");
+        // ⚠️ 先清 `wb-accounts` 缓存再 `load()`：`load` 会读 5 分钟缓存直接返回，
+        // 新高账号不出现、积分却已经多一个（Trae 侧 2026-12-13 就是这么复现的）。
+        invalidate("wb-accounts");
         // 账号列表与积分是**两个数据源**：`load()` 只重读账号库，
         // 积分要靠 hook 自己重查。少这一步，新账号卡片没数字、旧失败状态也不清，
         // 用户会以为「登录没生效、得手动点刷新」。
