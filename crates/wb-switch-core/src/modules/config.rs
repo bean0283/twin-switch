@@ -589,6 +589,39 @@ fn http_client_builder() -> reqwest::ClientBuilder {
         .user_agent(DEFAULT_HTTP_USER_AGENT)
 }
 
+/// 下载二进制内容（`Vec<u8>`）：给「更新包从镜像回退」这类场景用。
+///
+/// 为什么不复用 [`http_request_with_proxy`]：那条路把 body 当 UTF-8 字符串返回，
+/// exe/zip 这类二进制会在转换时损坏。这里直接拿 `bytes()`。
+///
+/// 超时比普通请求宽松（默认 30s 不够下 12 MB 的安装包）：总 5 分钟、连接 10 秒。
+pub async fn http_get_bytes(url: &str, proxy: Option<&str>) -> Result<Vec<u8>, String> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(300))
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .user_agent(DEFAULT_HTTP_USER_AGENT);
+    if let Some(p) = proxy.map(str::trim).filter(|v| !v.is_empty()) {
+        builder = builder.proxy(
+            reqwest::Proxy::all(p).map_err(|e| format!("代理地址无效：{e}"))?,
+        );
+    }
+    let client = builder.build().map_err(|e| format!("创建下载客户端失败：{e}"))?;
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("请求失败：{e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("HTTP {status}"));
+    }
+    let bytes = resp.bytes().await.map_err(|e| format!("读取响应失败：{e}"))?;
+    if bytes.is_empty() {
+        return Err("响应为空".to_string());
+    }
+    Ok(bytes.to_vec())
+}
+
 /// 共享 HTTP 客户端：**首次请求时**按进程环境构建一次并长期复用（默认行为与
 /// 原 `OnceLock` 版完全一致，代理流程不变）。用 `RwLock<Option<_>>` 只是为了给
 /// 「尝试修复」（[`reset_http_client`] / [`install_direct_http_client`]）留一个

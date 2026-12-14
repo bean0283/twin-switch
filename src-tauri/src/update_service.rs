@@ -428,9 +428,11 @@ async fn download_package<R: Runtime>(
 
     let version = update.version.clone();
     set_phase(app, begin_download(&version));
+
+    // ① 先走插件自带的下载（直连 GitHub，带流式进度）。
     let progress_app = app.clone();
     let mut downloaded: u64 = 0;
-    let bytes = update
+    let direct = update
         .download(
             move |chunk_length, total| {
                 downloaded = downloaded.saturating_add(chunk_length as u64);
@@ -438,13 +440,54 @@ async fn download_package<R: Runtime>(
             },
             || {},
         )
-        .await
-        .map_err(|error| format!("下载更新包失败：{error}"))?;
-    Ok(Some(DownloadedPackage {
-        version,
-        bytes,
-        update,
-    }))
+        .await;
+    if let Ok(bytes) = direct {
+        return Ok(Some(DownloadedPackage {
+            version,
+            bytes,
+            update,
+        }));
+    }
+
+    // ② 直连失败 ⇒ 逐个镜像取同一份安装包。
+    //
+    // 为什么不等插件重试：`updater.check()` 与 `download()` 用的都是 manifest 里的
+    // github.com 直链，网络不通时它只会反复超时。而**签名校验发生在 `install()`**
+    // （minisign，公钥在 tauri.conf.json），所以从镜像拿到的字节一样要过校验 ——
+    // 镜像被篡改也装不上，这里不需要额外信任镜像站。
+    let direct_err = direct.err().map(|e| e.to_string()).unwrap_or_default();
+    let target = update.download_url.to_string();
+    let mirrors = update::mirrors(&update::load_update_config());
+    let mut last = if direct_err.is_empty() {
+        "直连下载失败".to_string()
+    } else {
+        format!("直连失败（{direct_err}）")
+    };
+    eprintln!("[更新] 直连下载失败，尝试 {} 个镜像：{last}", mirrors.len());
+    for mirror in &mirrors {
+        if !target.starts_with("https://github.com/") {
+            break;
+        }
+        let url = format!("{mirror}{target}");
+        eprintln!("[更新] 镜像下载：{url}");
+        match wb_switch_core::modules::config::http_get_bytes(&url, configured_proxy().as_deref()).await
+        {
+            Ok(bytes) => {
+                eprintln!("[更新] 镜像下载成功（{} 字节）", bytes.len());
+                on_download_chunk(app, bytes.len() as u64, Some(bytes.len() as u64));
+                return Ok(Some(DownloadedPackage {
+                    version,
+                    bytes,
+                    update,
+                }));
+            }
+            Err(error) => {
+                eprintln!("[更新] 镜像失败（{mirror}）：{error}");
+                last = format!("{last}；{mirror} → {error}");
+            }
+        }
+    }
+    Err(format!("下载更新包失败：{last}"))
 }
 
 /// 单个下载分包的回调：整数百分比变化才广播事件。

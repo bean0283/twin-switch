@@ -20,12 +20,73 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use crate::modules::config::{
-    atomic_write, http_request_raw, http_request_with_proxy, now_ms, store_dir,
+    atomic_write, http_request_raw, now_ms, store_dir,
 };
 
 /// 应用当前版本（来自 `Cargo.toml` 的 `package.version`）。
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const GITHUB_OWNER: &str = "bean0283";
+
+/// GitHub 的公开加速镜像（前缀式：`{mirror}{完整 github url}`）。
+///
+/// 为什么需要：部分网络下 `github.com` 整站不可达（实测 2026-12 本机 SSH 22 与
+/// HTTPS 443 都不通，只有 `ssh.github.com:443` 可用），更新检查与下载会**长时间挂住**，
+/// 界面上表现为「点了检查更新就卡死、关不掉」。
+///
+/// 顺序即优先级：主站永远排第一，镜像只在前一个失败后才试。
+/// 用户可以在 `update.json` 里用 `mirrors: [...]` 覆盖这份内置表。
+/// 顺序按 **2026-12-14 本机实测**排的，不是凭印象：
+/// - `gh-proxy.com`  ✅ 能取到 `releases/download/...` 的资产（9 MB 安装包 42 秒下完）
+/// - `ghproxy.net`   ⚠️ 对 `api.github.com` 直接 403；资产路径未单独验证，留作备选
+/// - `ghfast.top`    ❌ 直连超时
+///
+/// 换镜像时先手工验一次：`curl -sI {mirror}https://github.com/OWNER/REPO/releases/download/TAG/FILE`
+pub const GITHUB_MIRRORS: &[&str] = &[
+    "https://gh-proxy.com/",
+    "https://ghproxy.net/",
+    "https://ghfast.top/",
+];
+
+/// 当前生效的镜像前缀：配置里有就用配置的，否则用内置。
+pub fn mirrors(cfg: &Value) -> Vec<String> {
+    let from_cfg: Vec<String> = cfg
+        .get("mirrors")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    // 统一成「以 / 结尾」：拼 URL 时不用再判。
+                    if s.ends_with('/') {
+                        s.to_string()
+                    } else {
+                        format!("{s}/")
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if from_cfg.is_empty() {
+        GITHUB_MIRRORS.iter().map(|s| s.to_string()).collect()
+    } else {
+        from_cfg
+    }
+}
+
+/// 把一个 github URL 展开成「主站 + 各镜像」的候选表。
+///
+/// 只对 github.com 的地址做镜像拼接 —— 别的域名套前缀没意义，反而可能被镜像站拒。
+pub fn with_mirrors(url: &str, mirrors: &[String]) -> Vec<String> {
+    let mut out = vec![url.to_string()];
+    if url.starts_with("https://github.com/") {
+        for m in mirrors {
+            out.push(format!("{m}{url}"));
+        }
+    }
+    out
+}
 pub const GITHUB_REPO: &str = "twin-switch";
 
 /// 成功结果缓存有效期（6 小时）。后台周期检查（30 分钟一轮）多数轮次命中缓存、
@@ -131,27 +192,79 @@ pub fn updater_manifest_urls(owner: &str, repo: &str, os: &str, arch: &str) -> V
     urls
 }
 
+/// 带镜像的 manifest 候选：**主站的两个在前，镜像按顺序跟在后面**。
+///
+/// 不按「镜像优先」排：能直连的用户不该多绕一跳（镜像站本身也可能慢或限流）。
+pub fn updater_manifest_candidates(
+    owner: &str,
+    repo: &str,
+    os: &str,
+    arch: &str,
+    mirrors: &[String],
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for url in updater_manifest_urls(owner, repo, os, arch) {
+        for u in with_mirrors(&url, mirrors) {
+            if !out.contains(&u) {
+                out.push(u);
+            }
+        }
+    }
+    out
+}
+
+/// 检查阶段用的 HTTP 客户端：**单个源最多 `secs` 秒**。
+///
+/// 为什么要单独一个：通用客户端总超时 30 秒、连接 5 秒，而检查现在要依次试
+/// 「主站 + N 个镜像」。GitHub 不可达时每个源都吃满 30 秒，用户看到的就是
+/// 「点了检查更新，弹窗关不掉、程序像死了一样」（2026-12-14 反馈）。
+/// 8 秒足够跑完一个 manifest 请求，失败就换下一个源。
+fn quick_client(proxy: Option<&str>, secs: u64) -> Option<reqwest::Client> {
+    let mut b = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(secs))
+        .connect_timeout(std::time::Duration::from_secs(4))
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent("TwinSwitch");
+    if let Some(p) = proxy.map(str::trim).filter(|v| !v.is_empty()) {
+        b = b.proxy(reqwest::Proxy::all(p).ok()?);
+    }
+    b.build().ok()
+}
+
 /// 主端点：拉取 updater manifest。成功返回解析后的 JSON（含 `version` / `pub_date`）。
 async fn fetch_manifest_version(
     owner: &str,
     repo: &str,
     proxy: Option<&str>,
+    mirrors: &[String],
 ) -> Result<Value, String> {
-    let mut headers = HashMap::new();
-    headers.insert("Accept".to_string(), "application/json".to_string());
-    headers.insert("User-Agent".to_string(), "TwinSwitch".to_string());
     let mut last_err = "更新清单解析失败".to_string();
-    for url in updater_manifest_urls(owner, repo, std::env::consts::OS, std::env::consts::ARCH) {
-        let resp = http_request_with_proxy(&url, "GET", None, Some(&headers), proxy).await;
-        let version = resp.get("version").and_then(|v| v.as_str()).unwrap_or("");
-        if !version.trim().is_empty() {
-            return Ok(resp);
+    for url in updater_manifest_candidates(
+        owner,
+        repo,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        mirrors,
+    ) {
+        let Some(client) = quick_client(proxy, 8) else {
+            return Err("无法创建检查客户端".to_string());
+        };
+        match client.get(&url).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                match resp.json::<Value>().await {
+                    Ok(v) => {
+                        let version = v.get("version").and_then(|x| x.as_str()).unwrap_or("");
+                        if !version.trim().is_empty() {
+                            return Ok(v);
+                        }
+                        last_err = "更新清单里没有 version 字段".to_string();
+                    }
+                    Err(e) => last_err = format!("更新清单解析失败：{e}"),
+                }
+            }
+            Ok(resp) => last_err = format!("HTTP {}", resp.status()),
+            Err(e) => last_err = format!("{e}"),
         }
-        last_err = resp
-            .get("message")
-            .and_then(|v| v.as_str())
-            .unwrap_or("更新清单解析失败")
-            .to_string();
     }
     Err(last_err)
 }
@@ -164,8 +277,22 @@ async fn fetch_latest_tag(
     owner: &str,
     repo: &str,
     proxy: Option<&str>,
+    mirrors: &[String],
 ) -> Result<String, (String, i64)> {
-    let url = format!("https://github.com/{owner}/{repo}/releases/latest");
+    // 兜底端点也走镜像：主站不可达时这一条是最后的希望。
+    let base = format!("https://github.com/{owner}/{repo}/releases/latest");
+    let mut last: Option<(String, i64)> = None;
+    for url in with_mirrors(&base, mirrors) {
+        match fetch_latest_tag_one(&url, proxy).await {
+            Ok(tag) => return Ok(tag),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| ("未找到可用的发布版本".to_string(), 404)))
+}
+
+/// 单个候选地址取 tag（[`fetch_latest_tag`] 的内部步骤，逐镜像调用）。
+async fn fetch_latest_tag_one(url: &str, proxy: Option<&str>) -> Result<String, (String, i64)> {
     let mut headers = HashMap::new();
     headers.insert("Accept".to_string(), "text/html".to_string());
     headers.insert("User-Agent".to_string(), "TwinSwitch".to_string());
@@ -234,11 +361,13 @@ pub async fn update_check(proxy: Option<&str>, force: bool) -> Value {
         .map(str::trim)
         .filter(|v| !v.is_empty());
     let proxy = proxy.or(configured_proxy);
+    // 镜像表：配置覆盖优先，否则用内置（见 [`GITHUB_MIRRORS`]）。
+    let mirrors = mirrors(&cfg);
     let release_url = format!("https://github.com/{owner}/{repo}/releases/latest");
     let current = APP_VERSION.to_string();
 
     // 主端点：updater manifest（release 资产下载，不计 GitHub API 配额）。
-    if let Ok(manifest) = fetch_manifest_version(&owner, &repo, proxy).await {
+    if let Ok(manifest) = fetch_manifest_version(&owner, &repo, proxy, &mirrors).await {
         let version = manifest
             .get("version")
             .and_then(|v| v.as_str())
@@ -275,7 +404,7 @@ pub async fn update_check(proxy: Option<&str>, force: bool) -> Value {
     }
 
     // 兜底端点：`/releases/latest` 的 302 Location 头（仅主端点失败时走）。
-    match fetch_latest_tag(&owner, &repo, proxy).await {
+    match fetch_latest_tag(&owner, &repo, proxy, &mirrors).await {
         Ok(tag) => {
             let latest = tag.strip_prefix('v').unwrap_or(&tag).to_string();
             let value = json!({
@@ -300,6 +429,55 @@ pub async fn update_check(proxy: Option<&str>, force: bool) -> Value {
             "message": format!("{msg}（code={code}）"),
             "releaseUrl": release_url,
         }),
+    }
+}
+
+#[cfg(test)]
+mod mirror_tests {
+    use super::*;
+
+    /// 镜像候选：主站永远第一，镜像按表顺序跟在后面；非 github.com 的地址不套前缀。
+    #[test]
+    fn mirrors_appended_after_primary() {
+        let ms = vec!["https://m1/".to_string(), "https://m2/".to_string()];
+        let urls = with_mirrors("https://github.com/o/r/releases/latest/download/latest.json", &ms);
+        assert_eq!(urls[0], "https://github.com/o/r/releases/latest/download/latest.json");
+        assert_eq!(urls[1], "https://m1/https://github.com/o/r/releases/latest/download/latest.json");
+        assert_eq!(urls[2], "https://m2/https://github.com/o/r/releases/latest/download/latest.json");
+
+        // 非 github 域名：不拼接（套前缀没意义，还可能被镜像站拒）
+        let other = with_mirrors("https://example.com/x.json", &ms);
+        assert_eq!(other.len(), 1);
+    }
+
+    /// 配置能覆盖内置镜像表；空表 / 非法值回落内置。
+    #[test]
+    fn mirrors_config_overrides_builtin() {
+        let cfg = serde_json::json!({ "mirrors": ["https://custom.example/"] });
+        assert_eq!(mirrors(&cfg), vec!["https://custom.example/".to_string()]);
+
+        // 没写结尾斜杠也会补上
+        let cfg2 = serde_json::json!({ "mirrors": ["https://no-slash.example"] });
+        assert_eq!(mirrors(&cfg2), vec!["https://no-slash.example/".to_string()]);
+
+        // 空数组 → 内置
+        let cfg3 = serde_json::json!({ "mirrors": [] });
+        assert_eq!(mirrors(&cfg3).len(), GITHUB_MIRRORS.len());
+
+        // 全空白 → 内置
+        let cfg4 = serde_json::json!({ "mirrors": ["  ", ""] });
+        assert_eq!(mirrors(&cfg4).len(), GITHUB_MIRRORS.len());
+    }
+
+    /// 完整候选表：两个 github 形态 × (1 主站 + N 镜像)，且去重。
+    #[test]
+    fn manifest_candidates_cover_all_sources() {
+        let ms = vec!["https://m1/".to_string()];
+        let c = updater_manifest_candidates("o", "r", "windows", "x86_64", &ms);
+        // latest.json 与 latest-windows-x86_64.json 各 2 条（主站 + 1 镜像）
+        assert_eq!(c.len(), 4, "实际：{c:?}");
+        assert!(c[0].starts_with("https://github.com/"), "主站必须先试");
+        assert_eq!(c.iter().filter(|u| u.contains("m1/")).count(), 2);
     }
 }
 

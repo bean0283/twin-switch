@@ -188,7 +188,6 @@ function UpdateDialog({
   snapshot: UpdateSnapshot;
 }) {
   const { phase, latest, percent, message, current } = snapshot;
-  const busy = phase === "checking" || phase === "downloading";
 
   async function run(action: () => Promise<unknown>, failure: string) {
     try {
@@ -198,8 +197,12 @@ function UpdateDialog({
     }
   }
 
+  // ⚠️ 不再用 `!busy &&` 挡住关闭（2026-12-14 反馈「检查更新时程序关不掉」）：
+  //    检查最长要试「主站 + 几个镜像」，网络不通时可能十几秒；这段时间把弹窗锁死
+  //    体验上就是程序卡住。关闭**不影响**后台任务 —— 状态仍挂在 update-state 事件上，
+  //    更新入口的角标会继续走，随时可以再点开看。
   return (
-    <Dialog open={open} onOpenChange={(next) => !busy && onOpenChange(next)}>
+    <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="sm:max-w-md">
         <DialogHeader>
           <DialogTitle>软件更新</DialogTitle>
