@@ -219,11 +219,23 @@ pub fn updater_manifest_candidates(
 /// 「主站 + N 个镜像」。GitHub 不可达时每个源都吃满 30 秒，用户看到的就是
 /// 「点了检查更新，弹窗关不掉、程序像死了一样」（2026-12-14 反馈）。
 /// 8 秒足够跑完一个 manifest 请求，失败就换下一个源。
-fn quick_client(proxy: Option<&str>, secs: u64) -> Option<reqwest::Client> {
+///
+/// ⚠️ `follow_redirects` 必须按用途分开：
+/// - **manifest 要跟随**：镜像前缀站（实测 `gh-proxy.com` 2026-12-14）对
+///   `.../releases/latest/download/latest.json` 回 **302 → release-assets.githubusercontent.com**。
+///   不跟随就把 302 当成失败，3 个候选各白等 8 秒，镜像等于没接上。
+/// - **`/releases/latest` 不跟随**：那条要读 302 的 `Location` 头解析 tag，
+///   跟过去拿到的是几十 KB 的发布页 HTML。
+fn quick_client(proxy: Option<&str>, secs: u64, follow_redirects: bool) -> Option<reqwest::Client> {
     let mut b = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(secs))
         .connect_timeout(std::time::Duration::from_secs(4))
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(if follow_redirects {
+            // 镜像 → release-assets 一般一跳，留 5 跳余量（含个别镜像的二次跳转）。
+            reqwest::redirect::Policy::limited(5)
+        } else {
+            reqwest::redirect::Policy::none()
+        })
         .user_agent("TwinSwitch");
     if let Some(p) = proxy.map(str::trim).filter(|v| !v.is_empty()) {
         b = b.proxy(reqwest::Proxy::all(p).ok()?);
@@ -239,6 +251,10 @@ async fn fetch_manifest_version(
     mirrors: &[String],
 ) -> Result<Value, String> {
     let mut last_err = "更新清单解析失败".to_string();
+    // 循环外只建一次：每个候选都新建 client 会重复加载根证书（3 个源 = 3 次初始化）。
+    let Some(client) = quick_client(proxy, 8, true) else {
+        return Err("无法创建检查客户端".to_string());
+    };
     for url in updater_manifest_candidates(
         owner,
         repo,
@@ -246,9 +262,6 @@ async fn fetch_manifest_version(
         std::env::consts::ARCH,
         mirrors,
     ) {
-        let Some(client) = quick_client(proxy, 8) else {
-            return Err("无法创建检查客户端".to_string());
-        };
         match client.get(&url).send().await {
             Ok(resp) if resp.status().is_success() => {
                 match resp.json::<Value>().await {
