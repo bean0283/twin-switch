@@ -12,6 +12,7 @@ pub mod gateway_keys;
 pub mod gateway_live;
 pub mod cache_stats;
 pub mod gateway_metrics;
+pub mod full_backup;
 pub mod gateway_models;
 pub mod gateway_priority;
 pub mod gateway_pool;

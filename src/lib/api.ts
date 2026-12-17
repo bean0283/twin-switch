@@ -3510,3 +3510,32 @@ export async function qinglongSubmitEnv(args: {
     envId: args.envId ?? null,
   });
 }
+
+// ---------------------------------------------------------------------------
+// 全量备份 / 恢复（issue #33）
+// ---------------------------------------------------------------------------
+
+/** 导出全量备份（三产品账号 + 设置 + 模型清单）。⚠️ 文件含明文凭据。 */
+export function backupExportAll(): Promise<{
+  path: string;
+  filename: string;
+  counts: { trae: number; workbuddy: number; qoder: number; total: number };
+  hasSettings: boolean;
+  hasModels: boolean;
+  note: string;
+}> {
+  return call("backup_export_all", {});
+}
+
+/** 从全量备份 JSON 文本导入（账号合并、设置覆盖、模型清单不覆盖）。 */
+export function backupImportAll(payload: string): Promise<{
+  ok: boolean;
+  trae: { created: number; updated: number; failed: unknown[] };
+  workbuddy: { created?: number; updated?: number; skipped?: number; count?: number };
+  qoder: { created: number; skipped: number; failed: unknown[] };
+  settingsRestored: boolean;
+  modelsRestored: boolean;
+  modelsNote: string;
+}> {
+  return call("backup_import_all", { payload });
+}

@@ -3634,7 +3634,17 @@ async fn trae_post(
             },
         )
     })?;
-    let (body, url) = trae_body(model, req, &cred);
+    // 已知「只吃纯文本」的模型（曾被 1210 拒过）：直接压成纯文本，省一次「先拒再重发」。
+    // ⚠️ 不在**入口**按图片一刀切：多模态模型（deepseek-v4.1-flash 等）要原样透传图片，
+    //    只有上游真回 1210 / content.type 才降级（issue #32）。
+    let already_text_only = is_text_only_model(model);
+    let text_only_req = if already_text_only {
+        Some(text_only_request(req))
+    } else {
+        None
+    };
+    let effective = text_only_req.as_ref().unwrap_or(req);
+    let (body, url) = trae_body(model, effective, &cred);
     let client = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(20))
         .timeout(std::time::Duration::from_secs(timeout_s))
@@ -3645,8 +3655,11 @@ async fn trae_post(
     if resp.status().is_client_error() {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
-        // ② 兜底：事前清洗之后仍被拒（嵌套结构 / 上游新类型）⇒ 整条压成纯文本重发一次。
-        if is_content_type_rejection(&text) {
+        // 兜底：图片已原样透传；只有上游真报 1210 / content.type 才降级重发一次，
+        // 并把模型记入 text-only 表（下次直接降级，不再多打一次请求）。
+        // 已是 text-only 的模型不再重发（避免死循环）。
+        if !already_text_only && is_content_type_rejection(&text) {
+            mark_text_only_model(model);
             let (body2, _) = trae_body(model, &text_only_request(req), &cred);
             let resp2 = send_trae(&client, &url, &cred, &body2).await?;
             return Ok(TraeResp::Live(resp2));
@@ -3848,46 +3861,26 @@ fn normalize_trae_tool_choice(obj: &mut serde_json::Map<String, Value>) {
 /// 所以看起来像「选中 Trae 模型就报 502，WorkBuddy 的模型正常」。
 /// 同一件事在参考实现 `buddy-switch-gateway/src/trae/payload.rs` 的模块头部也写着：
 /// 「`assistant.tool_calls[].function` 要改成 `function_call`（历史消息回传时）」。
-/// 把 content 数组清洗成「只含 `type:"text"`」。
+/// 已知「只吃纯文本」的模型（曾经被上游以 1210 / content.type 拒过）。
 ///
-/// Trae 上游（GLM 系列）只接受文本块，多一个 `image_url` / `tool_result` 就整条 400。
-/// 历史消息里的图片会**一直**跟着请求走（删掉当前图片也报错），所以必须逐条清洗。
-///
-/// 策略：文本原样保留；图片/音频换成占位文本（保住对话）；工具结果压成短摘要；
-/// 未知类型直接丢（宁可少一段上下文，也不能让整条请求失败）。
-fn sanitize_trae_parts(parts: &mut Vec<Value>) {
-    let mut out: Vec<Value> = Vec::with_capacity(parts.len());
-    for part in parts.iter() {
-        let kind = part
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or("text")
-            .to_ascii_lowercase();
-        match kind.as_str() {
-            "text" => out.push(part.clone()),
-            "image_url" | "image" | "input_image" => {
-                out.push(json!({ "type": "text", "text": "[图片]（当前模型只接受文本，已省略）" }))
-            }
-            "input_audio" | "audio" => {
-                out.push(json!({ "type": "text", "text": "[音频]（已省略）" }))
-            }
-            "tool_result" | "tool_use" => {
-                let payload = part
-                    .get("content")
-                    .or_else(|| part.get("input"))
-                    .map(|v| v.to_string())
-                    .unwrap_or_default();
-                let cut: String = payload.chars().take(2000).collect();
-                out.push(json!({ "type": "text", "text": format!("[{kind}] {cut}") }));
-            }
-            _ => { /* 未知类型丢弃：上游只认 text */ }
-        }
-    }
-    if out.is_empty() {
-        // 空 content 数组上游同样会拒，给一个空文本块兜住。
-        out.push(json!({ "type": "text", "text": "" }));
-    }
-    *parts = out;
+/// 命中后 `trae_post` 直接走 `text_only_request`，省掉每次「先 400 再重发」的往返。
+/// 进程内缓存、重启即清：模型是否支持多模态可能随上游改动，不该永久固化。
+fn text_only_models() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static S: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    S.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+/// 这个模型是否已被记入「只吃纯文本」。
+pub(crate) fn is_text_only_model(model: &str) -> bool {
+    let m = text_only_models().lock().unwrap_or_else(|e| e.into_inner());
+    m.contains(model)
+}
+
+/// 记下「这个模型收到非文本会被硬拒」。
+fn mark_text_only_model(model: &str) {
+    let mut m = text_only_models().lock().unwrap_or_else(|e| e.into_inner());
+    m.insert(model.to_string());
 }
 
 /// 上游是否在抱怨「content 类型非法」。
@@ -3966,22 +3959,18 @@ fn normalize_trae_messages(obj: &mut serde_json::Map<String, Value>) {
             }
         }
 
-        // ⚠️⚠️ content 有两种形态，**都要过**：
-        //  - 字符串：Trae 的 Go 结构体要数组，不包就 4001；
-        //  - 数组：客户端带图片/附件/工具结果时就是数组，原样透传会被上游判
-        //    `1210 messages.content.type 参数非法，取值范围 ["text"]` 整条 400
-        //    （2026-12-11 用户真机报错：「已按积分池顺序换了 3 个账号，全部失败」）。
-        match m.get("content") {
-            Some(Value::String(text)) => {
-                let text = text.clone();
-                m.insert("content".into(), json!([{ "type": "text", "text": text }]));
-            }
-            Some(Value::Array(_)) => {
-                if let Some(parts) = m.get_mut("content").and_then(Value::as_array_mut) {
-                    sanitize_trae_parts(parts);
-                }
-            }
-            _ => {}
+        // content 两种形态：
+        //  - 字符串：Trae 的 Go 结构体要数组，不包就 4001 —— 必须包成 `[{type:"text"}]`；
+        //  - 数组：**原样透传，不做任何事前清洗**（图片/音频/工具块都保留）。
+        //
+        // ⚠️⚠️ 这里曾经为了修 `1210 messages.content.type` 把所有 `image_url` 事前换成
+        // `[图片]` 占位 —— 结果把**多模态模型**（deepseek-v4.1-flash 等）的图也掐死了，
+        // 通过网关识图直接失效（issue #32，v1.0.0 回归）。现在改成：
+        // 只有上游**真回 1210 / content.type** 时，才由 `trae_post` 用
+        // `text_only_request` 降级重发，并把该模型记入 text-only 表（下次直接降级）。
+        if let Some(text) = m.get("content").and_then(Value::as_str) {
+            let text = text.to_string();
+            m.insert("content".into(), json!([{ "type": "text", "text": text }]));
         }
     }
 }
@@ -4238,33 +4227,6 @@ mod tests {
     // Trae content 类型清洗（1210）
     // -----------------------------------------------------------------
 
-    /// 数组里的图片/工具结果必须被换掉，只剩 text —— 这是 1210 的正面修法。
-    #[test]
-    fn trae_content_array_drops_non_text_parts() {
-        let mut parts = vec![
-            serde_json::json!({"type":"text","text":"帮我分析这个报错"}),
-            serde_json::json!({"type":"image_url","image_url":{"url":"data:image/png;base64,AAA"}}),
-            serde_json::json!({"type":"tool_result","content":[{"type":"text","text":"exit 0"}]}),
-            serde_json::json!({"type":"thinking","thinking":"x"}),
-        ];
-        super::sanitize_trae_parts(&mut parts);
-        assert_eq!(parts.len(), 3, "{parts:?}");
-        assert!(parts
-            .iter()
-            .all(|p| p.get("type").and_then(|v| v.as_str()) == Some("text")));
-        assert!(parts[1]["text"].as_str().unwrap().contains("[图片]"));
-        assert!(parts[2]["text"].as_str().unwrap().contains("[tool_result]"));
-    }
-
-    /// 全是非文本 ⇒ 补一个空 text，不能返回空数组（上游对空数组也报 1210）。
-    #[test]
-    fn trae_content_array_never_empty() {
-        let mut parts = vec![serde_json::json!({"type":"image_url","image_url":{"url":"x"}})];
-        super::sanitize_trae_parts(&mut parts);
-        assert_eq!(parts.len(), 1);
-        assert_eq!(parts[0]["type"], "text");
-    }
-
     /// 中文标记必须命中（DeepTutor #2088 的坑：只匹配英文 ⇒ 降级永不触发）。
     #[test]
     fn content_rejection_matches_chinese_and_english() {
@@ -4297,9 +4259,10 @@ mod tests {
         assert!(!c.contains("image"));
     }
 
-    /// 端到端：normalize 之后，任何消息的 content 里都不允许出现非 text 块。
+    /// 端到端：`normalize` 只把**字符串** content 包成 text 数组；
+    /// **数组原样透传** —— `image_url` 必须还在（issue #32：多模态模型识图依赖它）。
     #[test]
-    fn normalize_messages_leaves_only_text_parts() {
+    fn normalize_messages_keeps_multimodal_parts() {
         let mut obj = serde_json::json!({
             "messages": [
                 {"role":"user","content":"纯字符串"},
@@ -4314,12 +4277,23 @@ mod tests {
         .clone();
         super::normalize_trae_messages(&mut obj);
         let msgs = obj["messages"].as_array().unwrap();
+        // 字符串仍被包成 `[{type:"text"}]`（否则 Go 结构体 4001）
         assert_eq!(msgs[0]["content"][0]["type"], "text");
-        for m in msgs {
-            for p in m["content"].as_array().unwrap() {
-                assert_eq!(p["type"], "text", "残留非文本块：{p}");
-            }
-        }
+        // 数组里的图片块必须原样保留
+        let parts = msgs[1]["content"].as_array().unwrap();
+        assert_eq!(parts.len(), 2, "{parts:?}");
+        assert_eq!(parts[1]["type"], "image_url");
+        assert_eq!(parts[1]["image_url"]["url"], "data:image/png;base64,AAA");
+    }
+
+    /// text-only 模型表：命中后 `trae_post` 才走降级；未命中的模型不碰。
+    #[test]
+    fn text_only_model_table_roundtrip() {
+        let m = "test-model-textonly-xyz";
+        assert!(!super::is_text_only_model(m));
+        super::mark_text_only_model(m);
+        assert!(super::is_text_only_model(m));
+        assert!(!super::is_text_only_model("test-model-vision-xyz"));
     }
 
 

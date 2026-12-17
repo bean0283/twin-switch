@@ -4904,3 +4904,24 @@ fn mask_secret(s: &str) -> String {
     let tail: String = s.chars().skip(n - 2).collect();
     format!("{head}{}{tail}", "*".repeat(n.saturating_sub(4).min(10)))
 }
+
+
+/// 全量备份（issue #33）：三产品账号 + 设置 + 模型清单，一次导出到一个 JSON 文件。
+///
+/// ⚠️ 文件**含明文凭据**（换机恢复必须自包含）—— 界面必须把 `note` 展示给用户。
+#[tauri::command]
+pub async fn backup_export_all() -> Result<Value, String> {
+    off_main(|| wb_switch_core::modules::full_backup::export_all())
+        .await
+        .and_then(|r| r)
+}
+
+/// 从全量备份 **JSON 文本**导入：账号合并、设置覆盖（先备份旧 settings）、模型清单不覆盖。
+///
+/// 收文本而不是路径：前端 `<input type=file>` 只有 `File.text()`，拿不到真实路径。
+#[tauri::command]
+pub async fn backup_import_all(payload: String) -> Result<Value, String> {
+    off_main(move || wb_switch_core::modules::full_backup::import_all_text(&payload))
+        .await
+        .and_then(|r| r)
+}

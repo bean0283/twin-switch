@@ -542,6 +542,8 @@ pub fn run() {
             commands::workbuddy_session_list_by_account,
             commands::workbuddy_session_list,
             commands::workbuddy_session_detail,
+            commands::backup_export_all,
+            commands::backup_import_all,
             commands::workbuddy_session_search,
             commands::workbuddy_session_search_estimate,
             commands::workbuddy_session_search_start,
