@@ -87,7 +87,7 @@ export function UpdateEntry({ fallbackVersion }: { fallbackVersion?: string }) {
 
   const busy = snapshot.phase === "checking" || snapshot.phase === "downloading";
   const line = statusLine(snapshot);
-  const version = snapshot.current || fallbackVersion || "1.0.2";
+  const version = snapshot.current || fallbackVersion || "1.0.3";
 
   /**
    * 暗号 2：`Ctrl + Shift + Alt + G` 切换成长任务显隐。

@@ -815,6 +815,36 @@ export default function GatewayPage() {
     }
   }
 
+  /**
+   * 刷新「模型管理」列表的数据源：读后端**合并后**清单（`defaults ∪ local ∪ user`）。
+   *
+   * ⚠️⚠️ 列表**不能**用 `gateway_models_discover` 的返回值：那只是「本机客户端此刻识别到的」，
+   * 不含 GitHub 默认清单里本机客户端还没下发的模型。之前 `scanModels` 用它覆盖 `discovered`，
+   * 结果「从 GitHub 更新默认清单」明明同步成功（默认 176 个），列表里却看不到新模型
+   * （2026-12-20 issue #35：Trae `deepseek-v4.1-flash-1214`），只能看到本机旧客户端那 33 个。
+   * 网关转发认的是合并后的清单，界面也必须展示同一份。
+   */
+  async function refreshModelRows() {
+    const [cached, table] = await Promise.all([
+      gatewayModelsGet() as Promise<Record<string, string[]>>,
+      gatewayModelLabels().catch(() => ({}) as Record<string, Record<string, string>>),
+    ]);
+    const rows: Discovered[] = Object.entries(cached ?? {}).flatMap(([scope, list]) =>
+      (list ?? []).map((m) => {
+        const display = table?.[scope]?.[m] ?? "";
+        return {
+          scope,
+          product: scope.split("-")[0],
+          model: m,
+          display,
+          public: publicOf(scope, m, display),
+          source: "本地缓存",
+        };
+      }),
+    );
+    if (rows.length > 0) setDiscovered(rows);
+  }
+
   // 打开本页就自动识别一次：各平台的模型更新后，这里点开即是最新（也可再手动点）。
   const autoScanned = useRef(false);
   useEffect(() => {
@@ -825,24 +855,7 @@ export default function GatewayPage() {
       try {
         // 显示名表跟清单一起读：本地缓存里只有代号，不补显示名的话首屏又会
         // 退回 `gmodel` 这种看不懂的名字（Qoder 的公开名就是从这张表来的）。
-        const [cached, table] = await Promise.all([
-          gatewayModelsGet() as Promise<Record<string, string[]>>,
-          gatewayModelLabels().catch(() => ({}) as Record<string, Record<string, string>>),
-        ]);
-        const rows: Discovered[] = Object.entries(cached ?? {}).flatMap(([scope, list]) =>
-          (list ?? []).map((m) => {
-            const display = table?.[scope]?.[m] ?? "";
-            return {
-              scope,
-              product: scope.split("-")[0],
-              model: m,
-              display,
-              public: publicOf(scope, m, display),
-              source: "本地缓存",
-            };
-          }),
-        );
-        if (rows.length > 0) setDiscovered(rows);
+        await refreshModelRows();
       } catch {
         /* 本地没有就等下面那次联网识别 */
       }
@@ -865,9 +878,10 @@ export default function GatewayPage() {
     setError(null);
     try {
       const r = await gatewayModelsDiscover();
-      setDiscovered(r.models ?? []);
       setReports(r.reports ?? []);
       setCatalog(await gatewayModelsCatalog());
+      // 列表读**合并后**清单（含 GitHub 默认），不是本次本机识别的子集。
+      await refreshModelRows();
     } catch (e) {
       setError(String(e));
     } finally {
@@ -881,6 +895,9 @@ export default function GatewayPage() {
     try {
       const r = await gatewayModelsSyncRemote();
       setCatalog(await gatewayModelsCatalog());
+      // 同步完必须把列表也换成新的默认清单 —— 否则「默认 176 个」变了，列表还是旧的那些
+      // （2026-12-20 用户反馈「没有看到新增的 1214」的直接原因之一）。
+      await refreshModelRows();
       if (!silent) {
         toast.success("已从 GitHub 更新默认清单", {
           description: `${r.scopes ?? 0} 个作用域 / ${r.models ?? 0} 个模型 · 你手动添加的 ${
@@ -910,6 +927,7 @@ export default function GatewayPage() {
     setCatalogBusy("add");
     try {
       setCatalog(await gatewayModelsAddUser(newScope, model));
+      await refreshModelRows();
       setNewModel("");
       toast.success(`已添加 ${newScope} / ${model}`, {
         description: "写进「用户添加」段：以后同步 GitHub 也不会覆盖它",
@@ -925,6 +943,7 @@ export default function GatewayPage() {
     setCatalogBusy("remove");
     try {
       setCatalog(await gatewayModelsRemoveUser(scope, model));
+      await refreshModelRows();
       toast.success(`已删除 ${scope} / ${model}`);
     } catch (e) {
       toast.error("删除失败", { description: apiMessage(e) });
