@@ -1,7 +1,7 @@
 {
   "version": 2,
   "source": "github",
-  "updatedAt": "2026-11-09 21:01:00",
+  "updatedAt": "2026-12-20 19:40:00",
   "defaults": {
     "trae-cn": [
       "DeepSeek-V4-Flash",
@@ -39,7 +39,16 @@
       "qwen-3.7-plus",
       "qwen3.8-flash",
       "qwen3.8-max",
-      "step-5-preview"
+      "step-5-preview",
+      "deepseek-v4.1-flash-1214",
+      "doubao-seed-2.2-turbo",
+      "glm-5.4",
+      "kimi-k3.1-pro-highspeed",
+      "minimax-m4",
+      "minimax-m4-highspeed",
+      "qwen4-max",
+      "deepseek-V3",
+      "doubao-2.0-mini"
     ],
     "trae-global": [
       "DeepSeek-V4-Flash",
@@ -117,7 +126,11 @@
       "kimi-k2-instruct-taiji",
       "deepseek-v3-1-lkeap",
       "deepseek-v3-0324-lkeap",
-      "deepseek-r1-0528-lkeap"
+      "deepseek-r1-0528-lkeap",
+      "glm-5.4",
+      "minimax-m4",
+      "minimax-m4-highspeed",
+      "step-5"
     ],
     "wb-global": [
       "auto",
@@ -151,7 +164,12 @@
       "kmodel_latest",
       "kmodel",
       "mmodel",
-      "jmodel"
+      "jmodel",
+      "qmodel_latest",
+      "qmodel_latest_preview",
+      "gmodel_latest",
+      "mmodel_latest",
+      "xmodel"
     ],
     "qoder-global": [
       "auto",
@@ -167,7 +185,11 @@
       "ultimate",
       "efficient",
       "smodel",
-      "cmodel"
+      "cmodel",
+      "qmodel_latest",
+      "qmodel_latest_preview",
+      "gmodel_latest",
+      "mmodel_latest"
     ]
   },
   "user": {}
