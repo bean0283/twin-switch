@@ -302,6 +302,17 @@ pub fn switch_to(
     //    ⚠️ 必须在写登录态**之前**取，写完读到的就是目标账号了。
     let previous_uid = workbuddy_auth::current_uid();
 
+    // 0.5) 目标账号就是当前登录账号时，先用登录态文件里的凭据修正账号档（只动凭据字段）。
+    //
+    // 为什么：登录态文件才是客户端实际在用的那份，账号库可能落后于客户端自己的
+    // 令牌轮换 —— 不修正的话，写回的可能是**已消费的旧 refresh_token**，
+    // 客户端随后自刷会被上游判成「令牌复用」而吊销整族（2026-12-21 排查）。
+    let acc = if !target_uid.is_empty() && previous_uid.as_deref() == Some(target_uid.as_str()) {
+        merge_local_credentials(acc, workbuddy_auth::import_from_auth_file().as_ref(), &target_uid)
+    } else {
+        acc
+    };
+
     // 1) 备份当前登录态（可能没有登录态 → None）
     let backup = workbuddy_auth::backup_auth_file();
 
@@ -698,6 +709,33 @@ fn restore_backup(backup: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// 目标账号 = 当前登录账号时，用登录态文件里的最新凭据修正账号档（只动凭据字段）。
+///
+/// 登录态文件是客户端实际在用的那份；账号库可能落后于客户端自己的令牌轮换。
+/// 把文件里的凭据带回去，切号写回的就不是一枚可能已被消费的旧 refresh_token。
+/// 本机登录态读不出（`local = None`）或 uid 对不上时原样返回。
+fn merge_local_credentials(acc: Value, local: Option<&Value>, target_uid: &str) -> Value {
+    let Some(local) = local else {
+        return acc;
+    };
+    if workbuddy_auth::get_str(local, "uid").as_deref() != Some(target_uid) {
+        return acc;
+    }
+    let mut acc = acc;
+    for key in [
+        "access_token",
+        "refresh_token",
+        "expiresAt",
+        "refreshExpiresAt",
+        "refreshedAt",
+    ] {
+        if let Some(v) = local.get(key).filter(|v| !v.is_null()) {
+            acc[key] = v.clone();
+        }
+    }
+    acc
+}
+
 /// 切换前的门禁检查（只读）：进程状态、登录态可用性、目标账号是否已在登录。
 pub fn precheck(id: &str) -> Value {
     let acc = workbuddy_vault::find_account(id);
@@ -753,6 +791,32 @@ mod tests {
         assert!(diverged_group_keys(&json!({ "ok": true })).is_empty());
         assert!(diverged_group_keys(&json!({ "diverged": [] })).is_empty());
         assert!(diverged_group_keys(&json!(null)).is_empty());
+    }
+
+    #[test]
+    fn merge_local_credentials_only_touches_token_fields() {
+        let acc = json!({
+            "id": "a1", "uid": "u-1", "nickname": "旧名",
+            "access_token": "at-old", "refresh_token": "rt-old",
+            "profile_raw": {"uid": "u-1"}
+        });
+        let local = json!({
+            "uid": "u-1", "access_token": "at-new", "refresh_token": "rt-new",
+            "expiresAt": 123i64, "refreshExpiresAt": 456i64
+        });
+        let merged = merge_local_credentials(acc.clone(), Some(&local), "u-1");
+        assert_eq!(merged["access_token"], "at-new");
+        assert_eq!(merged["refresh_token"], "rt-new");
+        assert_eq!(merged["expiresAt"], 123i64);
+        assert_eq!(merged["refreshExpiresAt"], 456i64);
+        assert_eq!(merged["nickname"], "旧名", "展示字段不许被改");
+        assert_eq!(merged["profile_raw"], acc["profile_raw"]);
+
+        // uid 对不上 / 没有本机登录态：原样返回
+        let untouched = merge_local_credentials(acc.clone(), Some(&local), "u-other");
+        assert_eq!(untouched["access_token"], "at-old");
+        let none = merge_local_credentials(acc, None, "u-1");
+        assert_eq!(none["access_token"], "at-old");
     }
 
     #[test]
