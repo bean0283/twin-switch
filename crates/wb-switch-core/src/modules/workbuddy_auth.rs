@@ -442,6 +442,68 @@ pub fn imported_account_from_root(root: Value) -> Option<Value> {
 }
 
 // ---------------------------------------------------------------------------
+// 工具侧刷新后的凭据同步
+// ---------------------------------------------------------------------------
+
+/// 只更新登录态文件 `auth` 里的 token 相关字段（不动 `account` / `allAccounts`）。
+///
+/// 用于工具侧刷新令牌成功后，把新凭据同步给**同 uid 的当前登录态**：
+/// 整档重写（[`write_account_to_auth_file`]）会拿账号库快照覆盖客户端自己维护的
+/// `account` 字段，这里只换 token / 有效期，其余原样保留。
+/// 文件不存在、uid 对不上、凭据缺失一律 `Err`，由调用方决定是否兜底。
+pub fn patch_auth_tokens_in_auth_file(refreshed: &Value, expect_uid: &str) -> Result<(), String> {
+    patch_auth_tokens_in_auth_file_at(refreshed, expect_uid, &auth_file_path())
+}
+
+/// 指定路径版本（单测注入用）。
+pub fn patch_auth_tokens_in_auth_file_at(
+    refreshed: &Value,
+    expect_uid: &str,
+    path: &Path,
+) -> Result<(), String> {
+    let mut root =
+        read_auth_file_at(path).ok_or_else(|| "登录态文件不存在或无法解析，跳过凭据同步".to_string())?;
+    // 只在文件确实是这个账号的登录态时才动它，别把 A 账号的新 token 写进 B 的文件。
+    let file_uid = current_uid_of(&root).unwrap_or_default();
+    if expect_uid.is_empty() || file_uid != expect_uid {
+        return Err(format!(
+            "登录态文件的账号是 {file_uid:?}，与待同步的 {expect_uid:?} 不一致，跳过凭据同步"
+        ));
+    }
+    let access = secret_value(refreshed, "access_token")
+        .ok_or_else(|| "刷新结果里没有可用的 access_token，跳过凭据同步".to_string())?;
+
+    let now = now_ms();
+    let mut auth = match root.get("auth") {
+        Some(Value::Object(m)) => m.clone(),
+        _ => Map::new(),
+    };
+    auth.insert("accessToken".to_string(), access);
+    if let Some(rt) = secret_value(refreshed, "refresh_token") {
+        auth.insert("refreshToken".to_string(), rt);
+    }
+    if let Some(exp) = refreshed.get("expiresAt").and_then(|v| v.as_i64()) {
+        auth.insert("expiresAt".to_string(), json!(exp));
+        auth.insert("expiresIn".to_string(), json!(((exp - now) / 1000).max(0)));
+    }
+    if let Some(rexp) = refreshed
+        .get("refreshExpiresAt")
+        .and_then(|v| v.as_i64())
+    {
+        auth.insert("refreshExpiresAt".to_string(), json!(rexp));
+        auth.insert(
+            "refreshExpiresIn".to_string(),
+            json!(((rexp - now) / 1000).max(0)),
+        );
+    }
+    auth.insert("lastRefreshTime".to_string(), json!(now));
+
+    root["auth"] = Value::Object(auth);
+    let content = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
+    atomic_write(path, &content).map_err(|e| e.to_string())
+}
+
+// ---------------------------------------------------------------------------
 // 工具
 // ---------------------------------------------------------------------------
 
@@ -624,6 +686,41 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("退出标记"), "错误应说明未清理退出标记: {err}");
         assert!(marker.exists());
+    }
+
+    #[test]
+    fn patch_auth_tokens_updates_only_auth_fields_and_checks_uid() {
+        let dir = TempAuth::new();
+        let path = dir.path();
+        write_account_to_auth_file_at(
+            &json!({
+                "uid": "u-1", "nickname": "小明",
+                "access_token": "at-old", "refresh_token": "rt-old"
+            }),
+            &path,
+        )
+        .unwrap();
+
+        let refreshed = json!({
+            "uid": "u-1",
+            "access_token": "at-new", "refresh_token": "rt-new",
+            "expiresAt": 1791912333558i64, "refreshExpiresAt": 1792992333558i64
+        });
+        patch_auth_tokens_in_auth_file_at(&refreshed, "u-1", &path).unwrap();
+        let root = read_auth_file_at(&path).unwrap();
+        assert_eq!(root["auth"]["accessToken"], "at-new");
+        assert_eq!(root["auth"]["refreshToken"], "rt-new");
+        assert_eq!(root["auth"]["expiresAt"], 1791912333558i64);
+        assert_eq!(root["auth"]["refreshExpiresAt"], 1792992333558i64);
+        // account / allAccounts 段必须原样保留（不整档重写）
+        assert_eq!(root["account"]["uid"], "u-1");
+        assert_eq!(root["account"]["nickname"], "小明");
+        assert_eq!(root["allAccounts"].as_array().unwrap().len(), 1);
+
+        // 文件账号与待同步账号不一致：拒绝写入
+        let err = patch_auth_tokens_in_auth_file_at(&refreshed, "u-other", &path).unwrap_err();
+        assert!(err.contains("不一致"), "应说明 uid 不一致: {err}");
+        assert_eq!(read_auth_file_at(&path).unwrap()["auth"]["accessToken"], "at-new");
     }
 
     #[test]

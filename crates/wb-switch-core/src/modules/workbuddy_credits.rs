@@ -672,17 +672,46 @@ async fn refresh_account_token(mut account: Value) -> (Value, Option<String>) {
     (account, None)
 }
 
-/// 惰性刷新：`expiresAt` 缺失或剩余 < `LAZY_REFRESH_HOURS` 就刷新。
-async fn ensure_fresh_token(account: Value) -> Value {
-    let exp = account.get("expiresAt").and_then(|v| v.as_i64());
-    let stale = match exp {
+/// 惰性刷新的纯判定：`expiresAt` 缺失或剩余 < `LAZY_REFRESH_HOURS` 视为陈旧。
+fn lazy_stale(exp: Option<i64>) -> bool {
+    match exp {
         Some(e) => now_ms() >= e || e - now_ms() < LAZY_REFRESH_HOURS * 3600 * 1000,
         None => true,
-    };
-    if !stale || str_at(&account, "refresh_token").is_empty() {
-        return account;
     }
-    refresh_account_token(account).await.0
+}
+
+/// 惰性刷新（锁内版）：陈旧时经 [`refresh_account_locked`] 刷新（重读 + 刷新 + 落盘一体）。
+///
+/// ⚠️⚠️ 为什么不许拿快照直接刷（2026-12-21 排查确认的两个会话失效根因）：
+/// ① 以前这里刷新成功后**不落盘** —— 轮换出的新 refresh_token 只活在本轮内存里，
+///    账号库残留的是**已消费的旧令牌**，下次任何刷新都会被判成「令牌复用」而吊销整族；
+/// ② 以前这里绕过同账号串行锁，与手动续期 / 401 重试并发时用同一枚旧令牌互刷。
+/// 现在一律走锁内入口（重读 + 刷新 + 落盘一体）。
+///
+/// 刷新失败、账号档无法落盘（无 id / 已被删 / 写回失败）一律沿用快照旧令牌，
+/// **不**退回快照直刷 —— 那样轮换出的新令牌无处落盘，等于主动烧掉一代轮换。
+async fn ensure_fresh_token_locked(account: &CreditAccount) -> Value {
+    let snapshot = account.raw.clone();
+    if account.id.is_empty()
+        || !lazy_stale(snapshot.get("expiresAt").and_then(|v| v.as_i64()))
+        || str_at(&snapshot, "refresh_token").is_empty()
+    {
+        return snapshot;
+    }
+    match refresh_account_locked(&account.id).await {
+        Ok((refreshed, None)) => refreshed,
+        // 刷新失败（服务端拒绝 / 网络）：沿用快照继续查；401 分支还会再走一次
+        // 锁内刷新 / 自愈，这里**不**拿快照重刷。
+        Ok((_, Some(_))) => snapshot,
+        // 账号档写不回去（已被删 / 写回失败）：同样沿用快照，避免新令牌无处落盘。
+        Err(e) => {
+            crate::modules::diag_log::error(
+                "workbuddy-credits",
+                format!("惰性刷新未能落盘（{}），本轮沿用账号库旧令牌：{e}", account.id),
+            );
+            snapshot
+        }
+    }
 }
 
 /// 刷新结果落盘。
@@ -825,13 +854,44 @@ pub async fn refresh_account_locked(account_id: &str) -> Result<(Value, Option<S
     let _held = gate.lock().await;
     let latest = workbuddy_vault::find_account(account_id)
         .ok_or_else(|| format!("账号 {account_id} 不在账号库里（可能已被删除）"))?;
-    let (refreshed, why) = refresh_account_token(latest).await;
+    let (mut refreshed, why) = refresh_account_token(latest).await;
     if why.is_none() {
         // 锁内写回：否则后到的调用可能拿旧值把刚刷好的令牌覆盖回去。
         workbuddy_vault::update_tokens(account_id, &refreshed)
             .map_err(|e| format!("token 已刷新，但写回账号库失败：{e}"))?;
+        sync_current_login_file(&mut refreshed);
     }
     Ok((refreshed, why))
+}
+
+/// 刷新成功后，若该账号正是本机客户端的当前登录账号，把新凭据同步进登录态文件。
+///
+/// ⚠️ 为什么必须同步：客户端与账号库持有的是**同一枚**一次性 refresh_token ——
+/// 新令牌只写账号库时，登录态文件里残留的是已消费的旧令牌，客户端随后
+/// （重启 / 重读文件后）自刷会被上游判成「令牌复用」而吊销整族。
+/// 同步走 `patch_auth_tokens_in_auth_file`（只换 token 字段，不整档重写），
+/// 失败不阻断刷新，落诊断日志。结果记进 `refreshed["authFileSync"]` ——
+/// `update_tokens` 只拷贝已知键，这个标记不会进账号库，仅供续期报告展示。
+fn sync_current_login_file(refreshed: &mut Value) {
+    let uid = str_at(refreshed, "uid");
+    if uid.is_empty() || workbuddy_auth::current_uid().as_deref() != Some(uid.as_str()) {
+        return;
+    }
+    // 退出标记还在 = 客户端已登出，别往登录态里写凭据。
+    if !workbuddy_auth::is_logged_in() {
+        return;
+    }
+    refreshed["authFileSync"] = match workbuddy_auth::patch_auth_tokens_in_auth_file(refreshed, &uid)
+    {
+        Ok(()) => json!({ "synced": true }),
+        Err(e) => {
+            crate::modules::diag_log::error(
+                "workbuddy-credits",
+                format!("令牌已刷新并写回账号库，但同步登录态文件失败：{e}"),
+            );
+            json!({ "synced": false, "error": e })
+        }
+    };
 }
 
 pub async fn refresh_account_token_info(account_id: &str, force: bool) -> Result<Value, String> {
@@ -874,6 +934,11 @@ pub async fn refresh_account_token_info(account_id: &str, force: bool) -> Result
     let new_exp = access_exp_ms(&refreshed);
     let new_rt_exp = refresh_exp_ms(&refreshed);
     let val = |ms: i64| if ms > 0 { json!(ms) } else { Value::Null };
+    let synced_file = refreshed
+        .get("authFileSync")
+        .and_then(|s| s.get("synced"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     Ok(json!({
         "ok": true,
         "refreshed": true,
@@ -883,8 +948,16 @@ pub async fn refresh_account_token_info(account_id: &str, force: bool) -> Result
         "tokenExpBefore": val(exp),
         "refreshExpiredAt": val(new_rt_exp),
         "remainingDays": config::days_left_ms(new_exp),
-        "updatedFiles": ["workbuddy-accounts.json"],
-        "message": "已刷新，新 token 已写回本工具账号库。",
+        "updatedFiles": if synced_file {
+            json!(["workbuddy-accounts.json", "workbuddy-desktop.info"])
+        } else {
+            json!(["workbuddy-accounts.json"])
+        },
+        "message": if synced_file {
+            "已刷新，新 token 已写回本工具账号库与登录态文件。"
+        } else {
+            "已刷新，新 token 已写回本工具账号库。"
+        },
     }))
 }
 
@@ -1152,8 +1225,8 @@ async fn query_account(account: &CreditAccount) -> Value {
         });
     }
 
-    // 惰性刷新（返回的账号可能换了新 token）
-    let mut working = ensure_fresh_token(account.raw.clone()).await;
+    // 惰性刷新（返回的账号可能换了新 token）：锁内刷新 + 锁内落盘，失败沿用快照。
+    let mut working = ensure_fresh_token_locked(account).await;
 
     let (summary, paid, free) = tokio::join!(
         fetch_summary(&working),
@@ -1511,6 +1584,15 @@ mod tests {
             "DeductionEndTime": ded_end,
             "CycleEndTime": cycle_end,
         })
+    }
+
+    #[test]
+    fn lazy_stale_matches_24h_window() {
+        let now = now_ms();
+        assert!(lazy_stale(None), "缺 expiresAt 一律视为陈旧");
+        assert!(lazy_stale(Some(now - 1)), "已过期视为陈旧");
+        assert!(lazy_stale(Some(now + 23 * 3600 * 1000)), "剩余不足 24h 视为陈旧");
+        assert!(!lazy_stale(Some(now + 25 * 3600 * 1000)), "剩余充足不刷新");
     }
 
     #[test]
