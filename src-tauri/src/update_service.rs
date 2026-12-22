@@ -415,6 +415,41 @@ async fn download_package<R: Runtime>(
         ),
         None => builder,
     };
+    // 镜像 endpoints：插件自己的 `check()` 只认 tauri.conf.json 里写死的 github 直链。
+    // 「检查更新」走的是 core 的 `update_check`（已带镜像，所以能收到有新版本的提示），
+    // 但点下载时 `download_package` 先要 `updater.check()` 拿到 `Update` 句柄 ——
+    // 这一步不设 endpoints 就会直连 github 失败，报
+    // `error sending request for url (https://github.com/.../latest.json)`
+    // （2026-12-22 用户实测：能收到提示，但更新没走镜像路径）。
+    //
+    // 把检查路径的同一套候选表（主站在前 + 镜像）交给插件，它内部逐个尝试。
+    let cfg = wb_switch_core::modules::update::load_update_config();
+    let mirrors = wb_switch_core::modules::update::mirrors(&cfg);
+    let owner = cfg
+        .get("owner")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(wb_switch_core::modules::update::GITHUB_OWNER);
+    let repo = cfg
+        .get("repo")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(wb_switch_core::modules::update::GITHUB_REPO);
+    let endpoints: Vec<tauri::Url> = wb_switch_core::modules::update::updater_manifest_candidates(
+        owner,
+        repo,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        &mirrors,
+    )
+    .iter()
+    .filter_map(|u| tauri::Url::parse(u).ok())
+    .collect();
+    let builder = builder
+        .endpoints(endpoints)
+        .map_err(|error| format!("更新镜像地址无效：{error}"))?;
     let updater = builder
         .build()
         .map_err(|error| format!("初始化更新器失败：{error}"))?;
@@ -429,18 +464,31 @@ async fn download_package<R: Runtime>(
     let version = update.version.clone();
     set_phase(app, begin_download(&version));
 
-    // ① 先走插件自带的下载（直连 GitHub，带流式进度）。
-    let progress_app = app.clone();
-    let mut downloaded: u64 = 0;
-    let direct = update
-        .download(
-            move |chunk_length, total| {
-                downloaded = downloaded.saturating_add(chunk_length as u64);
-                on_download_chunk(&progress_app, downloaded, total);
-            },
-            || {},
-        )
-        .await;
+    let target = update.download_url.to_string();
+    let proxy_for_download = configured_proxy();
+
+    // ① 直连 GitHub 下载（带流式进度）。
+    //
+    // 先 3 秒探测：网络不通时 `update.download()` 要等系统 TCP 超时（Windows 约 21 秒）
+    // 才失败，用户会以为「点了没反应」。探测不过就直接进镜像。
+    let direct: Result<Vec<u8>, String> =
+        if wb_switch_core::modules::config::http_head_alive(&target, proxy_for_download.as_deref(), 3).await {
+            let progress_app = app.clone();
+            let mut downloaded: u64 = 0;
+            update
+                .download(
+                    move |chunk_length, total| {
+                        downloaded = downloaded.saturating_add(chunk_length as u64);
+                        on_download_chunk(&progress_app, downloaded, total);
+                    },
+                    || {},
+                )
+                .await
+                .map_err(|e| e.to_string())
+        } else {
+            eprintln!("[更新] GitHub 直连不可达（3 秒探测未通过），跳过直连下载");
+            Err("GitHub 直连不可达".to_string())
+        };
     if let Ok(bytes) = direct {
         return Ok(Some(DownloadedPackage {
             version,
@@ -455,8 +503,7 @@ async fn download_package<R: Runtime>(
     // github.com 直链，网络不通时它只会反复超时。而**签名校验发生在 `install()`**
     // （minisign，公钥在 tauri.conf.json），所以从镜像拿到的字节一样要过校验 ——
     // 镜像被篡改也装不上，这里不需要额外信任镜像站。
-    let direct_err = direct.err().map(|e| e.to_string()).unwrap_or_default();
-    let target = update.download_url.to_string();
+    let direct_err = direct.err().unwrap_or_default();
     let mirrors = update::mirrors(&update::load_update_config());
     let mut last = if direct_err.is_empty() {
         "直连下载失败".to_string()

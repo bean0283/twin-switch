@@ -622,6 +622,29 @@ pub async fn http_get_bytes(url: &str, proxy: Option<&str>) -> Result<Vec<u8>, S
     Ok(bytes.to_vec())
 }
 
+/// 轻量连通性探测：`HEAD url`，`timeout_secs` 内拿到 2xx/3xx 就算可达。
+///
+/// 给更新下载用：决定「要不要等插件直连 GitHub」—— 不通的网络下连接超时
+/// 要 ~21 秒（Windows），先 3 秒探一下能省掉这段白等。
+pub async fn http_head_alive(url: &str, proxy: Option<&str>, timeout_secs: u64) -> bool {
+    let mut b = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(timeout_secs.max(1)))
+        .connect_timeout(std::time::Duration::from_secs(timeout_secs.max(1)))
+        .user_agent(DEFAULT_HTTP_USER_AGENT);
+    if let Some(p) = proxy.map(str::trim).filter(|v| !v.is_empty()) {
+        if let Ok(pr) = reqwest::Proxy::all(p) {
+            b = b.proxy(pr);
+        }
+    }
+    let Ok(c) = b.build() else {
+        return false;
+    };
+    match c.head(url).send().await {
+        Ok(r) => r.status().is_success() || r.status().is_redirection(),
+        Err(_) => false,
+    }
+}
+
 /// 共享 HTTP 客户端：**首次请求时**按进程环境构建一次并长期复用（默认行为与
 /// 原 `OnceLock` 版完全一致，代理流程不变）。用 `RwLock<Option<_>>` 只是为了给
 /// 「尝试修复」（[`reset_http_client`] / [`install_direct_http_client`]）留一个
