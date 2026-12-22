@@ -28,7 +28,9 @@
 //! 不发空 `Bearer` 出去（参考实现 issue #94 的教训）。
 
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
 use crate::modules::config::{self, http_request, now_ms};
@@ -600,11 +602,26 @@ async fn refresh_account_token(mut account: Value) -> (Value, Option<String>) {
         // ⚠️ 鉴权失败必须**说成鉴权失败**。同类项目实测（workbuddy-shift 0.7.4）：上游吊销
         // 凭据时回 401 + 一张通用错误网页，卡片上却写「可能是代理或网关拦截」，用户去查网络，
         // 而真正原因是这枚凭据已经被作废。这里把「不是网络问题」直接写进文案。
-        if code == 401 || code == 403 {
+        //
+        // WorkBuddy 吊销 refresh token 的业务码是 **12153**（`refresh token revoked`），
+        // HTTP 状态码仍是 200/401 都可能出现 —— 不能只认 code==401/403。
+        let lower = msg.to_lowercase();
+        let revoked = code == 12153
+            || code == 401
+            || code == 403
+            || lower.contains("revoked")
+            || lower.contains("invalid_grant")
+            || lower.contains("refresh token failed");
+        if revoked {
+            let label = if code == 401 || code == 403 {
+                format!("HTTP {code}")
+            } else {
+                format!("code={code}")
+            };
             return (
                 account,
                 Some(format!(
-                    "登录已失效（HTTP {code}），这个账号需要重新登录一次 —— 不是网络或代理问题。                     上游原文：{}",
+                    "登录已失效（{label}），refresh token 已被服务端作废/吊销，这个账号需要重新登录一次 —— 不是网络或代理问题。上游原文：{}",
                     msg.chars().take(160).collect::<String>()
                 )),
             );
@@ -848,18 +865,227 @@ pub fn account_token_info(account_id: &str) -> Result<Value, String> {
 ///
 /// 所以两条规矩：① 同账号同一时刻只允许一个刷新；② 进锁后**重读账号库**，
 /// 用磁盘上最新的那枚令牌去刷 —— 等待者做的是合法轮换，而不是复用旧令牌。
+// ---------------------------------------------------------------------------
+// 刷新前回捕本机客户端更新代次 / 吊销退避 / 反向回写条件
+// ---------------------------------------------------------------------------
+
+/// 业务拒绝（12153 / 401 / 403）后，同一枚作废 refresh token 的退避时长：6 小时。
+///
+/// 参照同类项目（NextAgentX #317 / #326）现场：被吊销账号被自动链路反复拿同一枚旧 rt
+/// 打上游（单账号 59~64 条 revoked 事件），除了制造无谓请求，还会不断强化上游的
+/// 令牌复用判定。退避期内不再发刷新请求；令牌换掉（重新登录 / 回捕新代）后自然放行。
+const REVOCATION_BACKOFF_MS: i64 = 6 * 3600 * 1000;
+
+/// 退避台账文件名（`store_dir()` 下）。只存令牌指纹与截止时刻，不存令牌原文。
+const BACKOFF_STORE_FILE: &str = "workbuddy-refresh-backoff.json";
+
+fn backoff_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn token_fingerprint(token: &str) -> String {
+    if token.trim().is_empty() {
+        return String::new();
+    }
+    let mut h = Sha256::new();
+    h.update(token.as_bytes());
+    let out = h.finalize();
+    out.iter().take(8).map(|b| format!("{b:02x}")).collect()
+}
+
+fn backoff_store_path() -> PathBuf {
+    config::store_dir().join(BACKOFF_STORE_FILE)
+}
+
+fn backoff_key(account: &Value) -> String {
+    let uid = str_at(account, "uid");
+    if !uid.is_empty() {
+        format!("uid:{uid}")
+    } else {
+        format!("id:{}", str_at(account, "id"))
+    }
+}
+
+fn load_backoff_entries() -> BTreeMap<String, Value> {
+    let Ok(text) = std::fs::read_to_string(backoff_store_path()) else {
+        return BTreeMap::new();
+    };
+    let Ok(root) = serde_json::from_str::<Value>(&text) else {
+        return BTreeMap::new();
+    };
+    root.get("entries")
+        .and_then(Value::as_object)
+        .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        .unwrap_or_default()
+}
+
+fn save_backoff_entries(entries: &BTreeMap<String, Value>) {
+    let root = json!({ "entries": entries });
+    if let Ok(text) = serde_json::to_string_pretty(&root) {
+        let path = backoff_store_path();
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = config::atomic_write(&path, &text);
+    }
+}
+
+/// 若账号仍处于吊销退避窗口且当前持有的正是被吊销的那枚 rt，返回截止时刻（毫秒）。
+fn revocation_backoff_until(account: &Value, rt: &str, now: i64) -> Option<i64> {
+    let _guard = backoff_lock().lock().ok()?;
+    let entries = load_backoff_entries();
+    let entry = entries.get(&backoff_key(account))?;
+    let until = entry.get("coolingUntilMs").and_then(Value::as_i64)?;
+    if now >= until {
+        return None;
+    }
+    let fp = entry.get("rtFp").and_then(Value::as_str).unwrap_or("");
+    if fp.is_empty() || token_fingerprint(rt) != fp {
+        return None;
+    }
+    Some(until)
+}
+
+fn mark_revocation_backoff(account: &Value, rt: &str, now: i64) {
+    let fp = token_fingerprint(rt);
+    if fp.is_empty() {
+        return;
+    }
+    let Ok(_guard) = backoff_lock().lock() else {
+        return;
+    };
+    let mut entries = load_backoff_entries();
+    entries.insert(
+        backoff_key(account),
+        json!({
+            "revokedAt": now,
+            "coolingUntilMs": now.saturating_add(REVOCATION_BACKOFF_MS),
+            "rtFp": fp,
+        }),
+    );
+    save_backoff_entries(&entries);
+}
+
+fn clear_revocation_backoff(account: &Value) {
+    let Ok(_guard) = backoff_lock().lock() else {
+        return;
+    };
+    let mut entries = load_backoff_entries();
+    if entries.remove(&backoff_key(account)).is_some() {
+        save_backoff_entries(&entries);
+    }
+}
+
+fn is_revoked_refresh_failure(why: &str) -> bool {
+    let lower = why.to_lowercase();
+    why.contains("登录已失效")
+        || why.contains("12153")
+        || lower.contains("invalid_grant")
+        || lower.contains("revoked")
+}
+
+/// 刷新前回捕本机 WorkBuddy 登录态里**同 uid 且更新一代**的凭据。
+///
+/// 为什么：refresh token 是一次性轮换的。客户端（或 CodeBuddy IDE / 扩展）先刷新后，
+/// 账号库还停在旧代；此时直接拿旧代去刷会被判「令牌复用」并吊销整个令牌族（12153）。
+/// 回捕到更新代次时直接采用并跳过本次网络刷新（对齐 NextAgentX refresh.rs 的
+/// `reconcile_latest_client_credentials_for`）。
+///
+/// 只认明文 token，且到期时间必须严格晚于账号库当前代次（留 1 秒容差防亚秒抖动）；
+/// 不满足一律返回 `None`，保持原逻辑，绝不把旧代误当新代。
+fn adopt_newer_client_credentials(account: &Value) -> Option<Value> {
+    let local = crate::modules::workbuddy_auth::import_from_auth_file()?;
+    let uid = str_at(account, "uid");
+    if uid.is_empty() || str_at(&local, "uid") != uid {
+        return None;
+    }
+    let local_token = str_at(&local, "access_token");
+    if local_token.is_empty() {
+        return None; // 加密信封 / 空 token：无法作为明文请求头，不采用
+    }
+    let acc_exp = access_exp_ms(account);
+    let local_exp = access_exp_ms(&local);
+    if local_exp <= acc_exp.saturating_add(1000) {
+        return None;
+    }
+    let local_rt = str_at(&local, "refresh_token");
+    if str_at(account, "access_token") == local_token
+        && str_at(account, "refresh_token") == local_rt
+    {
+        return None;
+    }
+    let mut updated = account.clone();
+    updated["access_token"] = json!(local_token);
+    if !local_rt.is_empty() {
+        updated["refresh_token"] = json!(local_rt);
+    }
+    updated["expiresAt"] = json!(local_exp);
+    if let Some(rexp) = local.get("refreshExpiresAt").and_then(Value::as_i64) {
+        if rexp > 0 {
+            updated["refreshExpiresAt"] = json!(rexp);
+        }
+    }
+    updated["refreshedAt"] = json!(now_ms());
+    if let Some(obj) = updated.as_object_mut() {
+        obj.remove("authError");
+        obj.remove("authErrorAt");
+    }
+    Some(updated)
+}
+
+fn fmt_backoff_time(ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms)
+        .map(|d| d.with_timezone(&chrono::Local).format("%m-%d %H:%M").to_string())
+        .unwrap_or_else(|| ms.to_string())
+}
+
 pub async fn refresh_account_locked(account_id: &str) -> Result<(Value, Option<String>), String> {
     // 门闩按「客户端 + 账号」分开，Trae / Qoder 用的是同一套（见 `modules::token_gate`）。
     let gate = crate::modules::token_gate::gate(&format!("workbuddy::{account_id}"));
     let _held = gate.lock().await;
     let latest = workbuddy_vault::find_account(account_id)
         .ok_or_else(|| format!("账号 {account_id} 不在账号库里（可能已被删除）"))?;
-    let (mut refreshed, why) = refresh_account_token(latest).await;
+
+    // ⓪ 先回捕本机客户端里可能更新的一代；有就直接采用并跳过网络刷新。
+    if let Some(adopted) = adopt_newer_client_credentials(&latest) {
+        workbuddy_vault::update_tokens(account_id, &adopted)
+            .map_err(|e| format!("已回捕客户端新凭据，但写回账号库失败：{e}"))?;
+        clear_revocation_backoff(&adopted);
+        let mut adopted = adopted;
+        adopted["authFileSync"] = json!({ "synced": true, "adoptedFromClient": true });
+        crate::modules::diag_log::info(
+            "workbuddy-credits",
+            format!("已从本机登录态回捕更新代次，跳过网络刷新 uid={}", str_at(&adopted, "uid")),
+        );
+        return Ok((adopted, None));
+    }
+
+    // ① 同一枚已被吊销的 rt 在退避窗口内不再发请求。
+    let rt_before = str_at(&latest, "refresh_token");
+    if let Some(until) = revocation_backoff_until(&latest, &rt_before, now_ms()) {
+        return Ok((
+            latest,
+            Some(format!(
+                "凭据已被服务端吊销，退避至 {} 后再试（同一枚 refresh token 不再重复请求；重新登录后可立即恢复）",
+                fmt_backoff_time(until)
+            )),
+        ));
+    }
+
+    let (mut refreshed, why) = refresh_account_token(latest.clone()).await;
     if why.is_none() {
         // 锁内写回：否则后到的调用可能拿旧值把刚刷好的令牌覆盖回去。
         workbuddy_vault::update_tokens(account_id, &refreshed)
             .map_err(|e| format!("token 已刷新，但写回账号库失败：{e}"))?;
+        clear_revocation_backoff(&refreshed);
         sync_current_login_file(&mut refreshed);
+    } else if why
+        .as_deref()
+        .map(is_revoked_refresh_failure)
+        .unwrap_or(false)
+    {
+        mark_revocation_backoff(&latest, &rt_before, now_ms());
     }
     Ok((refreshed, why))
 }
@@ -880,6 +1106,33 @@ fn sync_current_login_file(refreshed: &mut Value) {
     // 退出标记还在 = 客户端已登出，别往登录态里写凭据。
     if !workbuddy_auth::is_logged_in() {
         return;
+    }
+    // ⚠️ 客户端运行中绝不回写：客户端内存里持有旧代，文件会被它内存态覆盖，且下次它拿旧代
+    // 刷新 401 会主动 logout 吊销整个令牌族（NextAgentX #313 / #323 现场链路）。
+    // 只在客户端未运行时把新代写回去，避免它下次冷启动拿旧代刷新。
+    if crate::modules::workbuddy_switch::is_running() {
+        refreshed["authFileSync"] = json!({ "synced": false, "skipped": "client_running" });
+        crate::modules::diag_log::info(
+            "workbuddy-credits",
+            "WorkBuddy 客户端运行中，跳过登录态文件回写",
+        );
+        return;
+    }
+    // 文件已是同一代（或客户端自己已轮换出更新一代）时都不覆盖。
+    if let Some(local) = workbuddy_auth::import_from_auth_file() {
+        if str_at(&local, "uid") == uid {
+            let same_tokens = str_at(&local, "refresh_token")
+                == str_at(refreshed, "refresh_token")
+                && str_at(&local, "access_token") == str_at(refreshed, "access_token");
+            if same_tokens {
+                refreshed["authFileSync"] = json!({ "synced": true, "alreadyCurrent": true });
+                return;
+            }
+            if access_exp_ms(&local) > access_exp_ms(refreshed).saturating_add(1000) {
+                refreshed["authFileSync"] = json!({ "synced": false, "skipped": "client_newer" });
+                return;
+            }
+        }
     }
     refreshed["authFileSync"] = match workbuddy_auth::patch_auth_tokens_in_auth_file(refreshed, &uid)
     {

@@ -16,6 +16,14 @@ import { openUrl as openExternal } from "@tauri-apps/plugin-opener";
 import { toast } from "sonner";
 
 import { AccountCard, Chip, IconAction } from "@/components/account-card";
+import {
+  AccountListRow,
+  AccountViewControls,
+  CreditListSummary,
+  soonestCreditExpiry,
+  sortByCreditExpiry,
+  useAccountViewPrefs,
+} from "@/components/account-view";
 import { CreditsSummaryBar } from "@/components/credits-ui";
 import { AccountTokenDialog } from "@/components/account-token-dialog";
 import { RenewAllTokensButton } from "@/components/renew-all-tokens";
@@ -198,6 +206,7 @@ export default function QoderAccountsPage() {
   const clientLife = useClientLifecycle(
     useCallback(() => qoderClientStatus(tab), [tab]),
   );
+  const viewPrefs = useAccountViewPrefs();
 
   /** 正在发「直接启动」命令（与切号的 busy 分开）。 */
   const [launching, setLaunching] = useState(false);
@@ -262,6 +271,12 @@ export default function QoderAccountsPage() {
 
   const shown = useMemo(() => rows.filter((r) => r.region === tab), [rows, tab]);
   const currentRegion = regions.find((r) => r.region === tab);
+  // issue #34：按「最快到期」排序（默认顺序 / 最快到期）。
+  const shownSorted = useMemo(
+    () =>
+      sortByCreditExpiry(shown, (a) => soonestCreditExpiry(qoderToView(a)), viewPrefs.sort),
+    [shown, viewPrefs.sort],
+  );
 
   const summary = useMemo(() => {
     const queried = shown.filter((r) => r.credits != null);
@@ -766,80 +781,123 @@ export default function QoderAccountsPage() {
           这个区域还没有账号。点上面「浏览器登录」添加，或导入账号包。
         </section>
       ) : (
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">
-          {shown.map((a) => {
-            const hasToken = (a.access_token ?? "").trim().length > 0;
-            return (
-              <AccountCard
-                key={a.id}
-                name={accountName(a)}
-                identity={`uid ${a.uid}`}
-                identityMono
-                identityTitle={
-                  // 「上次使用」原来单独占卡片底部一行（Qoder 独有）—— 那正是与另两家的
-                  // 布局差异。并进悬停提示后信息不丢，卡片主体只剩积分块，三页结构一致。
-                  a.last_used_at
-                    ? `${a.uid}\n上次使用 ${fmtTime(a.last_used_at)}`
-                    : a.uid
-                }
-                onAvatarClick={() => setDialog(a)}
-                avatarLabel={`查看 ${a.name || a.uid} 的令牌`}
-                chips={
-                  <>
-                    {a.isCurrent ? <Chip tone="ok">当前登录</Chip> : null}
-                    <Chip tone="outline">{a.source}</Chip>
-                    {a.plan ? <Chip tone="ok">{a.plan}</Chip> : null}
-                    {!hasToken ? <Chip tone="warn">没有凭据</Chip> : null}
-                  </>
-                }
-                actions={
-                  <>
-                    <IconAction
-                      icon={<Power className="size-4" />}
-                      label={
-                        a.isCurrent && clientLife.state !== "stopped"
-                          ? clientLife.state === "running"
-                            ? "客户端运行中 · 当前登录账号"
-                            : "客户端启动中 · 当前登录账号"
-                          : a.isCurrent
-                            ? "启动客户端（当前登录账号）"
-                            : "切换（写回 Qoder 客户端登录态）"
-                      }
-                      // 「已启动」只亮在**当前登录账号**的卡上：这张卡就是
-                      // 客户端此刻生效的账号，其余卡不随进程状态亮。
-                      active={a.isCurrent && clientLife.state !== "stopped"}
-                      // 启动中禁用：客户端半启动状态再点一次等于要求重复启动。
-                      disabled={!hasToken || launching || clientLife.state === "starting"}
-                      spinning={launching}
-                      // 当前账号 = 一键启动；其他账号 = 切号（切完由后端拉起）。
-                      onClick={() => (a.isCurrent ? void launchClient() : void doSwitch(a))}
-                    />
-                    <IconAction
-                      icon={<Pencil className="size-4" />}
-                      label="修改显示名"
-                      onClick={() => void doRename(a)}
-                    />
-                    <IconAction
-                      icon={<Trash2 className="size-4" />}
-                      label="删除"
-                      destructive
-                      onClick={() => void removeOne(a)}
-                    />
-                  </>
-                }
-              >
-                {/* 与 Trae / WorkBuddy 同一个积分块：大数字 + 包数 + 每包剩余/到期 + 「全部积分包」 */}
-                <CreditBlockView
-                  item={qoderToView(a)}
-                  onExpand={() => setExpand(a)}
-                  onRefresh={() => void refreshOne(a)}
-                  refreshing={refreshingId === a.id}
-                  refreshHint="重新查询这个账号的额度"
-                />
-              </AccountCard>
-            );
-          })}
-        </div>
+        <>
+          <div className="flex justify-end">
+            <AccountViewControls
+              view={viewPrefs.view}
+              sort={viewPrefs.sort}
+              onViewChange={viewPrefs.setView}
+              onSortChange={viewPrefs.setSort}
+              count={shownSorted.length}
+            />
+          </div>
+          <div
+            className={
+              viewPrefs.view === "list"
+                ? "flex flex-col gap-2"
+                : "grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3"
+            }
+          >
+            {shownSorted.map((a) => {
+              const hasToken = (a.access_token ?? "").trim().length > 0;
+              const identityTitle = a.last_used_at
+                ? `${a.uid}\n上次使用 ${fmtTime(a.last_used_at)}`
+                : a.uid;
+              const chipsNode = (
+                <>
+                  {a.isCurrent ? <Chip tone="ok">当前登录</Chip> : null}
+                  <Chip tone="outline">{a.source}</Chip>
+                  {a.plan ? <Chip tone="ok">{a.plan}</Chip> : null}
+                  {!hasToken ? <Chip tone="warn">没有凭据</Chip> : null}
+                </>
+              );
+              const actionsNode = (
+                <>
+                  <IconAction
+                    icon={<Power className="size-4" />}
+                    label={
+                      a.isCurrent && clientLife.state !== "stopped"
+                        ? clientLife.state === "running"
+                          ? "客户端运行中 · 当前登录账号"
+                          : "客户端启动中 · 当前登录账号"
+                        : a.isCurrent
+                          ? "启动客户端（当前登录账号）"
+                          : "切换（写回 Qoder 客户端登录态）"
+                    }
+                    // 「已启动」只亮在**当前登录账号**的卡上：这张卡就是
+                    // 客户端此刻生效的账号，其余卡不随进程状态亮。
+                    active={a.isCurrent && clientLife.state !== "stopped"}
+                    // 启动中禁用：客户端半启动状态再点一次等于要求重复启动。
+                    disabled={!hasToken || launching || clientLife.state === "starting"}
+                    spinning={launching}
+                    // 当前账号 = 一键启动；其他账号 = 切号（切完由后端拉起）。
+                    onClick={() => (a.isCurrent ? void launchClient() : void doSwitch(a))}
+                  />
+                  <IconAction
+                    icon={<Pencil className="size-4" />}
+                    label="修改显示名"
+                    onClick={() => void doRename(a)}
+                  />
+                  <IconAction
+                    icon={<Trash2 className="size-4" />}
+                    label="删除"
+                    destructive
+                    onClick={() => void removeOne(a)}
+                  />
+                </>
+              );
+
+              if (viewPrefs.view === "list") {
+                return (
+                  <AccountListRow
+                    key={a.id}
+                    name={accountName(a)}
+                    identity={`uid ${a.uid}`}
+                    identityMono
+                    identityTitle={identityTitle}
+                    isCurrent={a.isCurrent}
+                    onAvatarClick={() => setDialog(a)}
+                    avatarLabel={`查看 ${a.name || a.uid} 的令牌`}
+                    chips={chipsNode}
+                    actions={actionsNode}
+                    credit={
+                      <CreditListSummary
+                        view={qoderToView(a)}
+                        onExpand={() => setExpand(a)}
+                        onRefresh={() => void refreshOne(a)}
+                        refreshing={refreshingId === a.id}
+                        refreshHint="重新查询这个账号的额度"
+                      />
+                    }
+                  />
+                );
+              }
+
+              return (
+                <AccountCard
+                  key={a.id}
+                  name={accountName(a)}
+                  identity={`uid ${a.uid}`}
+                  identityMono
+                  identityTitle={identityTitle}
+                  onAvatarClick={() => setDialog(a)}
+                  avatarLabel={`查看 ${a.name || a.uid} 的令牌`}
+                  chips={chipsNode}
+                  actions={actionsNode}
+                >
+                  {/* 与 Trae / WorkBuddy 同一个积分块：大数字 + 包数 + 每包剩余/到期 + 「全部积分包」 */}
+                  <CreditBlockView
+                    item={qoderToView(a)}
+                    onExpand={() => setExpand(a)}
+                    onRefresh={() => void refreshOne(a)}
+                    refreshing={refreshingId === a.id}
+                    refreshHint="重新查询这个账号的额度"
+                  />
+                </AccountCard>
+              );
+            })}
+          </div>
+        </>
       )}
 
       {/* 令牌弹窗：**与 Trae / WorkBuddy 同一个组件**（原来这里是手写的 fixed 遮罩，

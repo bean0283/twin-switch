@@ -23,6 +23,14 @@ import {
 } from "lucide-react";
 
 import { AccountCard, Chip, IconAction } from "@/components/account-card";
+import {
+  AccountListRow,
+  AccountViewControls,
+  CreditListSummary,
+  soonestCreditExpiry,
+  sortByCreditExpiry,
+  useAccountViewPrefs,
+} from "@/components/account-view";
 import { StatusBadge } from "@/components/status-badge";
 import { RenewAllTokensButton } from "@/components/renew-all-tokens";
 import { SHOW_LOCAL_LOGIN_IMPORT } from "@/lib/feature-flags";
@@ -33,6 +41,7 @@ import {
   TraeCreditBlock,
   TraeCreditsDialog,
   TraeCreditsHeader,
+  traeEntryToView,
   useTraeCredits,
 } from "@/components/trae-credits";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -531,6 +540,7 @@ export default function TraeSwitchPage() {
   //    clientKey 变化时自己拉一遍，新账号进来不会自动出现数字，
   //    用户看到的就是「登录完成但页面没刷新」（2026-12-04 反馈，与 WorkBuddy 侧同源）。
   const credits = useTraeCredits(clientKey);
+  const viewPrefs = useAccountViewPrefs();
 
   async function loadOverview(key: string) {
     // 先出缓存：切走再切回来时不再闪骨架屏（「切页零等待」）。
@@ -1355,6 +1365,19 @@ export default function TraeSwitchPage() {
 
   const creditsLoading = credits.result === null && credits.error === null;
 
+  // issue #34：按「最快到期积分包」排序（默认 / 最快到期）。
+  const sortedVault = useMemo(() => {
+    const list = overview?.vault ?? [];
+    return sortByCreditExpiry(
+      list,
+      (entry) => {
+        const c = creditById.get(entry.id);
+        return soonestCreditExpiry(c ? traeEntryToView(c) : null);
+      },
+      viewPrefs.sort,
+    );
+  }, [overview?.vault, creditById, viewPrefs.sort]);
+
   /**
    * 当前登录的账号是否已经在账号库里（不在就提示先「导入本机登录态」）。
    *
@@ -1724,111 +1747,173 @@ export default function TraeSwitchPage() {
               }
             />
 
-            {overview?.vault.length ? (
-              <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
-                {overview.vault.map((entry) => {
-                  const meta = entry.meta;
-                  const oa = entry.oauth;
-                  const isOauth = entry.kind === "oauth";
-                  const hasCarrier = (meta?.files ?? []).some(
-                    (f) => f.rel.replace(/\\/g, "/") === "User/globalStorage/storage.json",
-                  );
-                  // ⚠️ 「当前登录」判据 = 后端 `isCurrent`（唯一出口，与 WorkBuddy 同源同形）。
-                  // 这里原来自己拼 `overview.loggedIn && meta?.verified_uid === live?.uid`：
-                  // `meta.verified_uid` 只在**切换成功**时写、oauth 账号连 `meta` 都没有
-                  // ⇒ 三个账号一个「当前登录」徽标都不亮（T65 四改，用户截图）。
-                  const isLive = entry.isCurrent === true;
-                  // 名字走统一出口（与切号弹窗、toast 同一份逻辑）。
-                  const name = accountNameOf(entry);
-                  // uid **优先用后端那一份**（与 `isCurrent` 同源，见 `TraeVaultEntry.uid`）；
-                  // 后端读不出时才回退到自己解析的旧路径。
-                  const uid =
-                    entry.uid ?? (isOauth ? (oa?.uid ?? null) : (meta?.verified_uid ?? null));
-                  const exp = tokenExpiryLabel(oa?.tokenExp);
-                  const credit = creditById.get(entry.id) ?? null;
-                  return (
-                    <AccountCard
-                      key={entry.id}
-                      name={name}
-                      avatarUrl={oa?.avatar ?? credit?.avatar ?? null}
-                      identity={uid ? `uid ${shortUid(uid)}` : name}
-                      identityTitle={uid ?? name}
-                      identityMono
-                      isCurrent={isLive}
-                      onAvatarClick={() => setTokenTarget(entry)}
-                      avatarLabel="查看 token（可复制 / 续期）"
-                      chips={
-                        <>
-                          {isLive ? <Chip tone="ok">当前登录</Chip> : null}
-                          {isOauth ? <Chip tone="outline">网页凭证</Chip> : null}
-                          {credit?.mobile ? <Chip tone="muted">{credit.mobile}</Chip> : null}
-                          {!isOauth && meta ? (
-                            <Chip tone="muted">
-                              {meta.file_count} 文件 · {formatBytes(meta.total_bytes)}
-                            </Chip>
-                          ) : null}
-                          {isOauth && !hasCarrier ? <Chip tone="warn">首次切换自动合成载体</Chip> : null}
-                          {exp ? <Chip tone="err">{exp}</Chip> : null}
-                        </>
-                      }
-                      actions={
-                        <>
-                          <IconAction
-                            icon={<Power className="size-4" />}
-                            label={
-                              isLive && clientLife.state !== "stopped"
-                                ? clientLife.state === "running"
-                                  ? "客户端运行中 · 当前登录账号"
-                                  : "客户端启动中 · 当前登录账号"
-                                : isLive
-                                  ? "启动客户端（当前登录账号）"
-                                  : isOauth && !hasCarrier
-                                    ? "切换（首次会以当前登录态为骨架自动合成载体）"
-                                    : "切换到这个账号"
-                            }
-                            // 「已启动」只亮在**当前登录账号**的卡上：这张卡就是
-                            // 客户端此刻生效的账号，其余卡不随进程状态亮。
-                            active={isLive && clientLife.state !== "stopped"}
-                            // 启动中禁用：客户端半启动状态再点一次等于要求重复启动。
-                            disabled={busy || launching || clientLife.state === "starting" || !clientKey}
-                            spinning={busy || launching}
-                            // 当前账号 = 一键启动；其他账号 = 走完整切号（切完由后端拉起）。
-                            onClick={() => (isLive ? void launchClient() : void onSwitch(entry))}
-                          />
-                          <IconAction
-                            icon={<PencilLine className="size-4" />}
-                            label="重命名"
-                            onClick={() => {
-                              setRenameTarget(entry);
-                              // 预填**用户自定义名**（不是内部 id）：
-                              // 内部 id 是 `oauth_882023` 这种标识，用户既不该看到、
-                              // 更不该以为「改名」是在改它。
-                              setRenameName(entry.displayName ?? "");
-                            }}
-                          />
-                          <IconAction
-                            icon={<Trash2 className="size-4" />}
-                            label="从账号库移除"
-                            destructive
-                            onClick={() => void onRemove(entry)}
-                          />
-                        </>
-                      }
-                    >
-                      <TraeCreditBlock
-                        entry={credit}
-                        loading={creditsLoading}
-                        onExpand={() => {
-                          if (credit) credits.setExpand(credit);
-                        }}
-                        // 单账号刷新：只有「查得到」的账号才给按钮（切换载体没有网页凭证）
-                        onRefresh={credit ? () => void credits.refreshOne(credit.id) : undefined}
-                        refreshing={credits.refreshingId === credit?.id}
-                      />
-                    </AccountCard>
-                  );
-                })}
-              </div>
+            {sortedVault.length ? (
+              <>
+                <div className="flex justify-end">
+                  <AccountViewControls
+                    view={viewPrefs.view}
+                    sort={viewPrefs.sort}
+                    onViewChange={viewPrefs.setView}
+                    onSortChange={viewPrefs.setSort}
+                    count={sortedVault.length}
+                  />
+                </div>
+                <div
+                  className={
+                    viewPrefs.view === "list"
+                      ? "flex flex-col gap-2"
+                      : "grid gap-4 sm:grid-cols-2 xl:grid-cols-3"
+                  }
+                >
+                  {sortedVault.map((entry) => {
+                    const meta = entry.meta;
+                    const oa = entry.oauth;
+                    const isOauth = entry.kind === "oauth";
+                    const hasCarrier = (meta?.files ?? []).some(
+                      (f) => f.rel.replace(/\\/g, "/") === "User/globalStorage/storage.json",
+                    );
+                    // ⚠️ 「当前登录」判据 = 后端 `isCurrent`（唯一出口，与 WorkBuddy 同源同形）。
+                    // 这里原来自己拼 `overview.loggedIn && meta?.verified_uid === live?.uid`：
+                    // `meta.verified_uid` 只在**切换成功**时写、oauth 账号连 `meta` 都没有
+                    // ⇒ 三个账号一个「当前登录」徽标都不亮（T65 四改，用户截图）。
+                    const isLive = entry.isCurrent === true;
+                    // 名字走统一出口（与切号弹窗、toast 同一份逻辑）。
+                    const name = accountNameOf(entry);
+                    // uid **优先用后端那一份**（与 `isCurrent` 同源，见 `TraeVaultEntry.uid`）；
+                    // 后端读不出时才回退到自己解析的旧路径。
+                    const uid =
+                      entry.uid ?? (isOauth ? (oa?.uid ?? null) : (meta?.verified_uid ?? null));
+                    const exp = tokenExpiryLabel(oa?.tokenExp);
+                    const credit = creditById.get(entry.id) ?? null;
+                    const avatarUrl = oa?.avatar ?? credit?.avatar ?? null;
+                    const chipsNode = (
+                      <>
+                        {isLive ? <Chip tone="ok">当前登录</Chip> : null}
+                        {isOauth ? <Chip tone="outline">网页凭证</Chip> : null}
+                        {credit?.mobile ? <Chip tone="muted">{credit.mobile}</Chip> : null}
+                        {!isOauth && meta ? (
+                          <Chip tone="muted">
+                            {meta.file_count} 文件 · {formatBytes(meta.total_bytes)}
+                          </Chip>
+                        ) : null}
+                        {isOauth && !hasCarrier ? <Chip tone="warn">首次切换自动合成载体</Chip> : null}
+                        {exp ? <Chip tone="err">{exp}</Chip> : null}
+                      </>
+                    );
+                    const actionsNode = (
+                      <>
+                        <IconAction
+                          icon={<Power className="size-4" />}
+                          label={
+                            isLive && clientLife.state !== "stopped"
+                              ? clientLife.state === "running"
+                                ? "客户端运行中 · 当前登录账号"
+                                : "客户端启动中 · 当前登录账号"
+                              : isLive
+                                ? "启动客户端（当前登录账号）"
+                                : isOauth && !hasCarrier
+                                  ? "切换（首次会以当前登录态为骨架自动合成载体）"
+                                  : "切换到这个账号"
+                          }
+                          // 「已启动」只亮在**当前登录账号**的卡上：这张卡就是
+                          // 客户端此刻生效的账号，其余卡不随进程状态亮。
+                          active={isLive && clientLife.state !== "stopped"}
+                          // 启动中禁用：客户端半启动状态再点一次等于要求重复启动。
+                          disabled={busy || launching || clientLife.state === "starting" || !clientKey}
+                          spinning={busy || launching}
+                          // 当前账号 = 一键启动；其他账号 = 走完整切号（切完由后端拉起）。
+                          onClick={() => (isLive ? void launchClient() : void onSwitch(entry))}
+                        />
+                        <IconAction
+                          icon={<PencilLine className="size-4" />}
+                          label="重命名"
+                          onClick={() => {
+                            setRenameTarget(entry);
+                            // 预填**用户自定义名**（不是内部 id）：
+                            // 内部 id 是 `oauth_882023` 这种标识，用户既不该看到、
+                            // 更不该以为「改名」是在改它。
+                            setRenameName(entry.displayName ?? "");
+                          }}
+                        />
+                        <IconAction
+                          icon={<Trash2 className="size-4" />}
+                          label="从账号库移除"
+                          destructive
+                          onClick={() => void onRemove(entry)}
+                        />
+                      </>
+                    );
+
+                    if (viewPrefs.view === "list") {
+                      return (
+                        <AccountListRow
+                          key={entry.id}
+                          name={name}
+                          avatarUrl={avatarUrl}
+                          identity={uid ? `uid ${shortUid(uid)}` : name}
+                          identityTitle={uid ?? name}
+                          identityMono
+                          isCurrent={isLive}
+                          onAvatarClick={() => setTokenTarget(entry)}
+                          avatarLabel="查看 token（可复制 / 续期）"
+                          chips={chipsNode}
+                          actions={actionsNode}
+                          credit={
+                            <CreditListSummary
+                              view={credit ? traeEntryToView(credit) : null}
+                              loading={creditsLoading}
+                              onExpand={
+                                credit
+                                  ? () => {
+                                      credits.setExpand(credit);
+                                    }
+                                  : undefined
+                              }
+                              onRefresh={
+                                credit ? () => void credits.refreshOne(credit.id) : undefined
+                              }
+                              refreshing={credits.refreshingId === credit?.id}
+                              refreshDisabled={credit ? !credit.queryable : false}
+                              refreshHint={
+                                credit && !credit.queryable
+                                  ? "该账号是切换载体，没有网页凭证，无法查询积分"
+                                  : "重新查询这个账号的积分"
+                              }
+                            />
+                          }
+                        />
+                      );
+                    }
+
+                    return (
+                      <AccountCard
+                        key={entry.id}
+                        name={name}
+                        avatarUrl={avatarUrl}
+                        identity={uid ? `uid ${shortUid(uid)}` : name}
+                        identityTitle={uid ?? name}
+                        identityMono
+                        isCurrent={isLive}
+                        onAvatarClick={() => setTokenTarget(entry)}
+                        avatarLabel="查看 token（可复制 / 续期）"
+                        chips={chipsNode}
+                        actions={actionsNode}
+                      >
+                        <TraeCreditBlock
+                          entry={credit}
+                          loading={creditsLoading}
+                          onExpand={() => {
+                            if (credit) credits.setExpand(credit);
+                          }}
+                          // 单账号刷新：只有「查得到」的账号才给按钮（切换载体没有网页凭证）
+                          onRefresh={credit ? () => void credits.refreshOne(credit.id) : undefined}
+                          refreshing={credits.refreshingId === credit?.id}
+                        />
+                      </AccountCard>
+                    );
+                  })}
+                </div>
+              </>
             ) : (
               <Card>
                 <CardContent className="py-10 text-center text-sm text-muted-foreground">

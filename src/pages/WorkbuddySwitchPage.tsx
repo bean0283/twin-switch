@@ -37,6 +37,14 @@ import {
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { AccountCard, Chip, IconAction } from "@/components/account-card";
+import {
+  AccountListRow,
+  AccountViewControls,
+  CreditListSummary,
+  soonestCreditExpiry,
+  sortByCreditExpiry,
+  useAccountViewPrefs,
+} from "@/components/account-view";
 import { AccountTokenDialog } from "@/components/account-token-dialog";
 import { CheckinButton } from "@/components/checkin-button";
 import { WorkbuddyGrowthCard } from "@/components/workbuddy-growth-card";
@@ -47,6 +55,7 @@ import {
   CreditsDialog,
   CreditsHeader,
   useWorkbuddyCredits,
+  wbItemToView,
 } from "@/components/workbuddy-credits";
 import { RenewAllTokensButton } from "@/components/renew-all-tokens";
 import { SHOW_LOCAL_LOGIN_IMPORT } from "@/lib/feature-flags";
@@ -133,6 +142,7 @@ function WorkbuddyAccountCard({
   credit,
   creditError,
   creditsLoading,
+  viewMode,
   busy,
   clientState,
   /**
@@ -151,6 +161,8 @@ function WorkbuddyAccountCard({
   credit: WbCreditItem | null;
   creditError: string | null;
   creditsLoading: boolean;
+  /** 卡片 / 紧凑列表（issue #34）。 */
+  viewMode: "cards" | "list";
   busy: boolean;
   /** 客户端生命周期状态（页级，所有卡共用同一个客户端）。 */
   clientState: "stopped" | "starting" | "running";
@@ -166,6 +178,70 @@ function WorkbuddyAccountCard({
 }) {
   const exp = expiryLabel(acc.expiresAt);
   const identity = acc.email ? maskEmail(acc.email) : `uid ${shortUid(acc.uid)}`;
+  const chipsNode = (
+    <>
+      {acc.isCurrent ? <Chip tone="ok">当前登录</Chip> : null}
+      {!acc.hasToken ? <Chip tone="warn">无凭据</Chip> : null}
+      {exp ? <Chip tone="err">{exp}</Chip> : null}
+    </>
+  );
+  const actionsNode = (
+    <>
+      <IconAction
+        icon={<Power className="size-4" />}
+        label={
+          acc.isCurrent && clientState !== "stopped"
+            ? clientState === "running"
+              ? "客户端运行中 · 当前登录账号"
+              : "客户端启动中 · 当前登录账号"
+            : acc.isCurrent
+              ? "启动客户端（当前登录账号）"
+              : "切换到这个账号"
+        }
+        // 「已启动」只亮在**当前登录账号**的卡上：这张卡就是客户端此刻生效的账号。
+        // 客户端退出（含异常）后这张卡也回「未启动」，此时点按钮 = 仅启动客户端。
+        active={acc.isCurrent && clientState !== "stopped"}
+        // 启动中禁用：客户端半启动状态再点一次等于要求重复启动。
+        disabled={!acc.hasToken || clientState === "starting"}
+        spinning={busy}
+        onClick={onSwitch}
+      />
+      <IconAction icon={<PencilLine className="size-4" />} label="改显示名" onClick={onRename} />
+      <IconAction
+        icon={<Trash2 className="size-4" />}
+        label="从本工具账号库删除"
+        destructive
+        onClick={onDelete}
+      />
+    </>
+  );
+
+  if (viewMode === "list") {
+    return (
+      <AccountListRow
+        name={acc.name}
+        identity={identity}
+        identityTitle={acc.email || acc.uid}
+        identityMono={!acc.email}
+        isCurrent={acc.isCurrent}
+        onAvatarClick={onAvatarClick}
+        avatarLabel="查看 token（可复制 / 续期）"
+        chips={chipsNode}
+        actions={actionsNode}
+        credit={
+          <CreditListSummary
+            view={credit ? wbItemToView(credit) : null}
+            loading={creditsLoading}
+            onExpand={credit ? onExpand : undefined}
+            onRefresh={acc.hasToken ? onRefreshCredits : undefined}
+            refreshing={creditsRefreshing}
+            refreshHint="重新查询这个账号的积分"
+          />
+        }
+      />
+    );
+  }
+
   return (
     <AccountCard
       name={acc.name}
@@ -175,43 +251,8 @@ function WorkbuddyAccountCard({
       isCurrent={acc.isCurrent}
       onAvatarClick={onAvatarClick}
       avatarLabel="查看 token（可复制 / 续期）"
-      chips={
-        <>
-          {acc.isCurrent ? <Chip tone="ok">当前登录</Chip> : null}
-          {!acc.hasToken ? <Chip tone="warn">无凭据</Chip> : null}
-          {exp ? <Chip tone="err">{exp}</Chip> : null}
-        </>
-      }
-      actions={
-        <>
-          <IconAction
-            icon={<Power className="size-4" />}
-            label={
-              acc.isCurrent && clientState !== "stopped"
-                ? clientState === "running"
-                  ? "客户端运行中 · 当前登录账号"
-                  : "客户端启动中 · 当前登录账号"
-                : acc.isCurrent
-                  ? "启动客户端（当前登录账号）"
-                  : "切换到这个账号"
-            }
-            // 「已启动」只亮在**当前登录账号**的卡上：这张卡就是客户端此刻生效的账号。
-            // 客户端退出（含异常）后这张卡也回「未启动」，此时点按钮 = 仅启动客户端。
-            active={acc.isCurrent && clientState !== "stopped"}
-            // 启动中禁用：客户端半启动状态再点一次等于要求重复启动。
-            disabled={!acc.hasToken || clientState === "starting"}
-            spinning={busy}
-            onClick={onSwitch}
-          />
-          <IconAction icon={<PencilLine className="size-4" />} label="改显示名" onClick={onRename} />
-          <IconAction
-            icon={<Trash2 className="size-4" />}
-            label="从本工具账号库删除"
-            destructive
-            onClick={onDelete}
-          />
-        </>
-      }
+      chips={chipsNode}
+      actions={actionsNode}
     >
       <CreditBlock
         item={credit}
@@ -824,6 +865,7 @@ export default function WorkbuddySwitchPage() {
   //    而 `useWorkbuddyCredits` 只在组件挂载时查一次 —— 不重查的话，新账号卡片会是空的、
   //    旧账号还挂着上一次的失败提示，用户看到的就是「登录完成但页面没刷新」（2026-12-04 反馈）。
   const credits = useWorkbuddyCredits();
+  const viewPrefs = useAccountViewPrefs();
 
   const startOauth = async () => {
     setBusyId("oauth");
@@ -902,6 +944,20 @@ export default function WorkbuddySwitchPage() {
   }, [credits.result]);
 
   const creditsLoading = credits.result === null && credits.error === null;
+
+  // issue #34：按「最快到期积分包」排序（默认顺序 / 最快到期，用户可切换）。
+  const sortedAccounts = useMemo(
+    () =>
+      sortByCreditExpiry(
+        accounts,
+        (acc) => {
+          const it = creditByUid.get(acc.uid.toLowerCase());
+          return soonestCreditExpiry(it ? wbItemToView(it) : null);
+        },
+        viewPrefs.sort,
+      ),
+    [accounts, creditByUid, viewPrefs.sort],
+  );
 
   return (
     <div className="mx-auto w-full max-w-6xl px-4 py-6">
@@ -1249,35 +1305,53 @@ export default function WorkbuddySwitchPage() {
           </CardContent>
         </Card>
       ) : (
-        <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
-          {accounts.map((acc) => {
-            const key = acc.uid.toLowerCase();
-            return (
-              <WorkbuddyAccountCard
-                key={acc.id}
-                acc={acc}
-                credit={creditByUid.get(key) ?? null}
-                creditError={creditErrorByUid.get(key) ?? null}
-                creditsLoading={creditsLoading}
-                busy={busyId === acc.id}
-                clientState={clientLife.state}
-                onSwitch={() => powerAction(acc)}
-                onRename={() => {
-                  setRenameTarget(acc);
-                  setRenameValue(acc.name);
-                }}
-                onDelete={() => setDeleteTarget(acc)}
-                onAvatarClick={() => setTokenTarget(acc)}
-                onExpand={() => {
-                  const it = creditByUid.get(key);
-                  if (it) credits.setExpand(it);
-                }}
-                onRefreshCredits={() => void credits.refreshOne(acc.id)}
-                creditsRefreshing={credits.refreshingId === acc.id}
-              />
-            );
-          })}
-        </div>
+        <>
+          <div className="mb-3 flex justify-end">
+            <AccountViewControls
+              view={viewPrefs.view}
+              sort={viewPrefs.sort}
+              onViewChange={viewPrefs.setView}
+              onSortChange={viewPrefs.setSort}
+              count={sortedAccounts.length}
+            />
+          </div>
+          <div
+            className={
+              viewPrefs.view === "list"
+                ? "flex flex-col gap-2"
+                : "grid gap-4 sm:grid-cols-2 xl:grid-cols-3"
+            }
+          >
+            {sortedAccounts.map((acc) => {
+              const key = acc.uid.toLowerCase();
+              return (
+                <WorkbuddyAccountCard
+                  key={acc.id}
+                  acc={acc}
+                  credit={creditByUid.get(key) ?? null}
+                  creditError={creditErrorByUid.get(key) ?? null}
+                  creditsLoading={creditsLoading}
+                  viewMode={viewPrefs.view}
+                  busy={busyId === acc.id}
+                  clientState={clientLife.state}
+                  onSwitch={() => powerAction(acc)}
+                  onRename={() => {
+                    setRenameTarget(acc);
+                    setRenameValue(acc.name);
+                  }}
+                  onDelete={() => setDeleteTarget(acc)}
+                  onAvatarClick={() => setTokenTarget(acc)}
+                  onExpand={() => {
+                    const it = creditByUid.get(key);
+                    if (it) credits.setExpand(it);
+                  }}
+                  onRefreshCredits={() => void credits.refreshOne(acc.id)}
+                  creditsRefreshing={credits.refreshingId === acc.id}
+                />
+              );
+            })}
+          </div>
+        </>
       )}
 
       {/* 成长任务：**默认隐藏**，靠暗号叫出（版本号连点 5 次 / Ctrl+Shift+Alt+G）。

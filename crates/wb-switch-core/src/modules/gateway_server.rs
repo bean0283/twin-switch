@@ -1961,9 +1961,9 @@ async fn forward(
     };
     if scope.starts_with("trae") && spec.is_none() {
         return if want_stream {
-            trae_stream(model, req, trace, trae_uid.clone()).await
+            trae_stream(model, req, trace, trae_uid.clone(), scope).await
         } else {
-            trae_forward(model, req, trae_uid).await.map(Upstream::Json)
+            trae_forward(model, req, trae_uid, scope).await.map(Upstream::Json)
         };
     }
 
@@ -2507,7 +2507,7 @@ fn json_extends(acc: &str, new: &str) -> bool {
 /// - **完整快照**：先给 `{"city":"上海"}`，后面又给一个更完整的完整值 ⇒ 用新的
 ///   （拼起来会变成两段 JSON，客户端解析必失败）；
 /// - **重复旧值**：新值是已累积值的「子集或前缀」 ⇒ 丢掉。
-fn merge_arguments(acc: &str, new: &str) -> String {
+pub(crate) fn merge_arguments(acc: &str, new: &str) -> String {
     if new.is_empty() {
         return acc.to_string();
     }
@@ -2761,12 +2761,18 @@ fn aggregate_sse(text: &str, model: &str) -> Result<Value, (StatusCode, String)>
 /// Trae 对话上游（消耗 IDE 积分）。
 const TRAE_AGENT_HOST: &str = "https://trae-api-cn.mchost.guru";
 const TRAE_LLM_CHAT_PATH: &str = "/api/agent/v3/llm_utils_chat";
+/// 新版 Trae CN 主通道（官方客户端 3.4.x 走这条，`llm_utils_chat` 对 SOLO 账号已 4011）。
+const TRAE_AGENT_V3_HOST: &str = "https://api5-normal.mchost.guru";
+const TRAE_AGENT_V3_PATH: &str = "/api/agent/v3/create_agent_task";
+/// masticate 请求体加密的固定基钥（官方客户端内置；前 8 字节按 x-request-pin 做 XOR）。
+const TRAE_AGENT_V3_BASE_KEY: &str = "6195f24ca4d430f8a4833de7db8dac37d148a084e7464a351ffa68585c16b955";
 const TRAE_APP_ID: &str = "6eefa01c-1036-4c7e-9ca5-d891f63bfcd8";
-const TRAE_IDE_VERSION: &str = "0.1.50";
-const TRAE_IDE_VERSION_CODE: &str = "20260811";
+const TRAE_IDE_VERSION: &str = "3.4.42";
+const TRAE_IDE_VERSION_CODE: &str = "20261217";
 const TRAE_USER_AGENT: &str = "TraeClient/TTNet";
 /// TraeWork 的 chat 分组（上游按 `function` 做白名单）。
 const TRAE_FUNCTION: &str = "solo_work_lite";
+const TRAE_HISTORY_IMAGE_PLACEHOLDER: &str = "[历史图片（早前轮次已发过，本轮未重新附上）]";
 
 /// 一个 Trae 账号的对话凭据。
 struct TraeCred {
@@ -2795,11 +2801,869 @@ fn trae_cred(uid_hint: Option<&str>) -> Option<TraeCred> {
         None => logins.into_iter().next(),
     }?;
     Some(TraeCred {
+        device_id: trae_norm_device_id(&hit.device_id, &hit.uid),
+        machine_id: trae_norm_machine_id(&hit.machine_id, &hit.uid),
         uid: hit.uid,
         jwt: hit.jwt,
-        device_id: hit.device_id,
-        machine_id: hit.machine_id,
     })
+}
+
+/// Trae CN 2026-12 起要求：`X-Device-Id` 是 **15 位数字（首位非 0）**、`X-Machine-Id` 是 64 位 hex。
+///
+/// 旧凭证里存的是 16 位 device_id / 32 位 hex machine_id —— 直接发会整池 4011
+/// （同类项目实测：16 位必拒、15 位才过）。这里在**请求时规整**，不改写落库凭据
+/// （旧账号不需要重新登录）。
+fn trae_norm_device_id(raw: &str, uid: &str) -> String {
+    let r = raw.trim();
+    if r.len() == 15 && r.bytes().all(|b| b.is_ascii_digit()) && !r.starts_with('0') {
+        return r.to_string();
+    }
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(format!("device:{raw}:{uid}").as_bytes());
+    let d = h.finalize();
+    let mut n: u64 = 0;
+    for b in d.iter().take(8) {
+        n = (n << 8) | (*b as u64);
+    }
+    format!("{}", 100_000_000_000_000u64 + (n % 900_000_000_000_000u64))
+}
+
+fn trae_norm_machine_id(raw: &str, uid: &str) -> String {
+    let r = raw.trim();
+    if r.len() == 64 && r.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return r.to_ascii_lowercase();
+    }
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(format!("machine:{raw}:{uid}").as_bytes());
+    hex::encode(h.finalize())
+}
+
+/// 已知「conversation_id 中毒」的会话盐：同一会话中过 4011 就换一个 id 重试
+/// （同类项目实测：某些 id 在上游进入异常态后，换多少账号都持续 4011）。
+fn trae_conv_salts() -> &'static std::sync::Mutex<std::collections::HashMap<String, u64>> {
+    static S: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, u64>>,
+    > = std::sync::OnceLock::new();
+    S.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn trae_agent_conv_id(seed: &str) -> String {
+    let salt = trae_conv_salts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(seed)
+        .copied()
+        .unwrap_or(0);
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(format!("trae-agent-v3|{seed}|{salt}").as_bytes());
+    let d = h.finalize();
+    let mut raw = [0u8; 16];
+    raw.copy_from_slice(&d[..16]);
+    raw[6] = (raw[6] & 0x0f) | 0x40;
+    raw[8] = (raw[8] & 0x3f) | 0x80;
+    let hx = hex::encode(raw);
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hx[0..8],
+        &hx[8..12],
+        &hx[12..16],
+        &hx[16..20],
+        &hx[20..32]
+    )
+}
+
+fn trae_agent_rotate_conv(seed: &str) {
+    let mut m = trae_conv_salts().lock().unwrap_or_else(|e| e.into_inner());
+    let e = m.entry(seed.to_string()).or_insert(0);
+    *e = e.wrapping_add(1);
+}
+
+/// masticate 请求体加密（AES-256-GCM；AAD = 秒级时间戳）。
+fn trae_agent_encrypt(plain: &str) -> Result<(String, String, String), String> {
+    use aes_gcm::aead::{Aead, KeyInit, Payload};
+    use aes_gcm::{Aes256Gcm, Nonce};
+    let base = hex::decode(TRAE_AGENT_V3_BASE_KEY).map_err(|e| format!("基钥无效：{e}"))?;
+    if base.len() != 32 {
+        return Err("基钥长度不是 32 字节".into());
+    }
+    let mut salt = [0u8; 8];
+    let mut nonce = [0u8; 12];
+    getrandom::getrandom(&mut salt).map_err(|e| format!("随机数失败：{e}"))?;
+    getrandom::getrandom(&mut nonce).map_err(|e| format!("随机数失败：{e}"))?;
+    let ts = (crate::modules::qoder_accounts::now_ms() / 1000).to_string();
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&base);
+    for i in 0..8 {
+        key[i] ^= salt[i];
+    }
+    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|e| format!("构造 GCM 失败：{e}"))?;
+    let ct = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce),
+            Payload {
+                msg: plain.as_bytes(),
+                aad: ts.as_bytes(),
+            },
+        )
+        .map_err(|_| "GCM 加密失败".to_string())?;
+    let mut blob = Vec::with_capacity(12 + ct.len());
+    blob.extend_from_slice(&nonce);
+    blob.extend_from_slice(&ct);
+    use base64::Engine;
+    let body = base64::engine::general_purpose::STANDARD.encode(blob);
+    Ok((body, hex::encode(salt), ts))
+}
+
+/// 当前轮（末尾连续的 user 消息）里有没有图片。带图请求回退旧通道，避免静默丢图。
+fn trae_agent_has_current_image(messages: &[Value]) -> bool {
+    let is_user = |m: &Value| {
+        m.get("role")
+            .and_then(Value::as_str)
+            .map(|r| r.trim().eq_ignore_ascii_case("user"))
+            .unwrap_or(false)
+    };
+    let mut start = messages.len();
+    if let Some(last) = messages.last() {
+        if is_user(last) {
+            start = messages.len() - 1;
+            while start > 0 && is_user(&messages[start - 1]) {
+                start -= 1;
+            }
+        }
+    }
+    for m in messages.iter().skip(start) {
+        if let Some(parts) = m.get("content").and_then(Value::as_array) {
+            for p in parts {
+                let ty = p.get("type").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+                if matches!(ty.as_str(), "image_url" | "image" | "input_image") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn trae_render_content(content: &Value, current: bool) -> String {
+    match content {
+        Value::String(t) => t.clone(),
+        Value::Array(parts) => {
+            let mut out = Vec::new();
+            for p in parts {
+                if let Some(t) = p.as_str() {
+                    out.push(t.to_string());
+                    continue;
+                }
+                let ty = p.get("type").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+                match ty.as_str() {
+                    "text" | "input_text" | "output_text" => {
+                        if let Some(t) = p.get("text").and_then(Value::as_str) {
+                            out.push(t.to_string());
+                        }
+                    }
+                    "image_url" | "image" | "input_image" => {
+                        out.push(trae_history_image_placeholder(current));
+                    }
+                    _ => {
+                        if let Some(t) = p.get("text").and_then(Value::as_str) {
+                            out.push(t.to_string());
+                        }
+                    }
+                }
+            }
+            out.join("\n")
+        }
+        Value::Object(o) => o
+            .get("text")
+            .or_else(|| o.get("content"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        _ => String::new(),
+    }
+}
+
+fn trae_history_image_placeholder(current: bool) -> String {
+    let _ = current; // 当前轮带图已在入口回退旧通道，走到这里都是历史图
+    TRAE_HISTORY_IMAGE_PLACEHOLDER.to_string()
+}
+
+/// 把 OpenAI messages 扁平成 agent-v3 的「整段对话 prompt」（User/Assistant/Tool 分段）。
+fn trae_flatten_for_agent(messages: &[Value]) -> Result<(String, String), String> {
+    if messages.is_empty() {
+        return Err("messages 不能为空".into());
+    }
+    let is_user = |m: &Value| {
+        m.get("role").and_then(Value::as_str).map(|r| r.eq_ignore_ascii_case("user")).unwrap_or(false)
+    };
+    let mut turn_start = messages.len();
+    if let Some(last) = messages.last() {
+        if is_user(last) {
+            turn_start = messages.len() - 1;
+            while turn_start > 0 && is_user(&messages[turn_start - 1]) {
+                turn_start -= 1;
+            }
+        }
+    }
+    // 工具调用 id → 名字（工具结果里补 name 用）
+    let mut call_names: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for m in messages {
+        if let Some(calls) = m.get("tool_calls").and_then(Value::as_array) {
+            for c in calls {
+                let id = c.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+                let name = c
+                    .get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if !id.is_empty() && !name.is_empty() {
+                    call_names.insert(id, name);
+                }
+            }
+        }
+    }
+    let mut blocks: Vec<String> = Vec::new();
+    let mut systems: Vec<String> = Vec::new();
+    let mut seen_non_system = false;
+    for (idx, m) in messages.iter().enumerate() {
+        let role = m
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or("user")
+            .trim()
+            .to_ascii_lowercase();
+        let content = m.get("content").cloned().unwrap_or(Value::Null);
+        if role == "system" || role == "developer" {
+            let t = trae_render_content(&content, false);
+            if !t.is_empty() {
+                systems.push(t);
+            }
+            continue;
+        }
+        seen_non_system = true;
+        let current = idx >= turn_start;
+        if role == "user" {
+            blocks.push(format!("User: {}", trae_render_content(&content, current)));
+        } else if role == "assistant" {
+            let text = trae_render_content(&content, false);
+            let mut out = if text.is_empty() {
+                "Assistant:".to_string()
+            } else {
+                format!("Assistant: {text}")
+            };
+            if let Some(calls) = m.get("tool_calls").and_then(Value::as_array) {
+                for c in calls {
+                    let fn_ = c.get("function").cloned().unwrap_or(Value::Null);
+                    let name = fn_
+                        .get("name")
+                        .or_else(|| c.get("name"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("tool");
+                    let args = fn_
+                        .get("arguments")
+                        .or_else(|| c.get("arguments"))
+                        .map(|v| match v {
+                            Value::String(t) => t.clone(),
+                            other => other.to_string(),
+                        })
+                        .unwrap_or_else(|| "{}".into());
+                    let id = c.get("id").and_then(Value::as_str).unwrap_or("");
+                    out.push_str(&format!(
+                        "\n[Assistant called tool {name} (call_id={id}) with arguments: {args}]"
+                    ));
+                }
+            }
+            blocks.push(out);
+        } else if role == "tool" || role == "function" {
+            let text = trae_render_content(&content, false);
+            let id = m.get("tool_call_id").and_then(Value::as_str).unwrap_or("");
+            let name = m
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .or_else(|| call_names.get(id).map(String::as_str))
+                .unwrap_or("");
+            let label = if name.is_empty() {
+                format!("Tool result (call_id={id})")
+            } else {
+                format!("Tool result (call_id={id}, name={name})")
+            };
+            blocks.push(format!("{label}:\n{text}"));
+        } else {
+            blocks.push(format!("{}: {}", role, trae_render_content(&content, false)));
+        }
+    }
+    if !seen_non_system || blocks.is_empty() {
+        return Err("messages 里没有非 system 消息".into());
+    }
+    Ok((blocks.join("\n\n"), systems.join("\n\n")))
+}
+
+/// OpenAI tools → agent-v3 的 MCP 工具声明（单 server `client`）。
+fn trae_agent_tool_specs(req: &Value) -> (Vec<Value>, Value, Vec<Value>) {
+    let empty = || (Vec::new(), json!({}), Vec::new());
+    let choice = req.get("tool_choice");
+    let mut choice_name: Option<String> = None;
+    match choice {
+        Some(Value::String(s)) => {
+            let low = s.trim().to_ascii_lowercase();
+            if low == "none" {
+                return empty();
+            }
+            if !matches!(low.as_str(), "" | "auto" | "required" | "any") {
+                choice_name = Some(s.trim().to_string());
+            }
+        }
+        Some(Value::Object(o)) => {
+            let f = o.get("function").and_then(Value::as_object).unwrap_or(o);
+            if let Some(n) = f.get("name").and_then(Value::as_str).filter(|x| !x.trim().is_empty()) {
+                choice_name = Some(n.trim().to_string());
+            }
+        }
+        _ => {}
+    }
+    let Some(tools) = req.get("tools").and_then(Value::as_array) else {
+        return empty();
+    };
+    let mut specs: Vec<Value> = Vec::new();
+    let mut names: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for raw in tools {
+        let func = raw.get("function").unwrap_or(raw);
+        let Some(name) = func.get("name").and_then(Value::as_str).map(str::trim).filter(|x| !x.is_empty()) else {
+            continue;
+        };
+        if seen.contains(name) {
+            continue;
+        }
+        if let Some(cn) = &choice_name {
+            if cn != name {
+                continue;
+            }
+        }
+        let description = func.get("description").and_then(Value::as_str).unwrap_or("");
+        let schema = match func.get("parameters") {
+            Some(Value::String(t)) if serde_json::from_str::<Value>(t).is_ok() => t.clone(),
+            Some(Value::Object(o)) => serde_json::to_string(o).unwrap_or_else(|_| r#"{"type":"object","properties":{}}"#.into()),
+            _ => r#"{"type":"object","properties":{}}"#.to_string(),
+        };
+        specs.push(json!({
+            "name": name,
+            "label": name,
+            "full_label": format!("client_{name}"),
+            "description": description,
+            "input_schema": schema,
+        }));
+        names.push(name.to_string());
+        seen.insert(name.to_string());
+    }
+    if specs.is_empty() {
+        return empty();
+    }
+    let servers = vec![json!({
+        "server_name": "client",
+        "server_label": "client",
+        "defer_loading": false,
+        "defer_loading_server_name": "client",
+        "tools": specs,
+    })];
+    let mcp_names = json!({ "client": names });
+    let available: Vec<Value> = names.iter().map(|n| json!(format!("client_{n}"))).collect();
+    (servers, mcp_names, available)
+}
+
+fn trae_agent_request(
+    model: &str,
+    req: &Value,
+    cred: &TraeCred,
+) -> Result<(Value, String), String> {
+    let messages = req
+        .get("messages")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "messages 必须是数组".to_string())?;
+    if messages.is_empty() {
+        return Err("messages 不能为空".into());
+    }
+    let msgs_val = Value::Array(messages.clone());
+    let seed = crate::modules::gateway_stream::session_seed(model, &cred.uid, &msgs_val);
+    let conv_id = trae_agent_conv_id(&seed);
+    let (prompt, system_prompt) = trae_flatten_for_agent(messages)?;
+    let (servers, mcp_names, available) = trae_agent_tool_specs(req);
+    let query = json!([{ "type": "text", "data": { "content": prompt } }]).to_string();
+    let now = crate::modules::qoder_accounts::now_ms();
+    let now_secs = now / 1000;
+    // 日期/时间（Asia/Shanghai ≈ UTC+8；只用于 render_context 变量，取整日即可）
+    let days = now_secs / 86_400;
+    // 简单日期串：用 chrono 更准，但这里只需要稳定文本
+    let dt = chrono::DateTime::from_timestamp(now_secs, 0)
+        .map(|d| d + chrono::Duration::hours(8))
+        .map(|d| d.format("%Y-%m-%d").to_string())
+        .unwrap_or_else(|| "2026-12-22".into());
+    let weekday = chrono::DateTime::from_timestamp(now_secs, 0)
+        .map(|d| d + chrono::Duration::hours(8))
+        .map(|d| d.format("%A").to_string())
+        .unwrap_or_else(|| "Tuesday".into());
+    let variables = json!({
+        "agent_name": "Agent",
+        "agent_type": "solo_agent",
+        "is_solo_mode": true,
+        "is_in_chat_mode": false,
+        "is_in_plan_v2": true,
+        "finish_tool_name": "finish",
+        "response_can_be_text": true,
+        "native_function_call": true,
+        "is_auto_mode": false,
+        "powered_by": model,
+        "date": dt,
+        "current_time": format!("{dt} 00:00:00, {weekday}"),
+        "user_timezone": "Asia/Shanghai",
+        "workspace_folder": "",
+        "workspace_folders": "",
+        "workspace_rule": "",
+        "global_rule": "",
+        "left_turns": null,
+        "custom_agent_prompt": if system_prompt.is_empty() { Value::Null } else { json!(system_prompt) },
+        "system_type": "Windows",
+        "locale": "zh-cn",
+        "language_settings": "zh-cn",
+        "environment_context": "",
+        "os_version": "Windows 11 Pro",
+        "available_commands": null,
+        "actived_environments": "",
+        "supported_environments": "",
+        "init_env_enabled": "true",
+        "has_terminal_info": true,
+        "max_terminals_count": 5,
+        "available_terminals_count": 0,
+        "available_terminals": "<available_terminal>\nNo available terminals. Running command will automatically create a new terminal.\n</available_terminal>",
+        "terminal_shell_type": "powershell7+",
+        "memory_info": null,
+        "project_chat_memory_folder": "",
+        "chat_memory_folder": "",
+        "project_id_for_chat_memory": "",
+        "enable_chat_memory_with_history": false,
+        "enable_todo_list": true,
+        "empty_todo_list": true,
+        "current_filename": "",
+        "brand": "Trae",
+        "hash_workspace": false,
+        "hash_code": 0,
+        "hash_file": 0,
+        "hash_folder": 0,
+        "is_command": false,
+        "identifier": "",
+        "is_inline_chat": false,
+        "badge_clickable": true,
+        "workspace_path": "",
+        "file_path": null,
+        "is_workspace_folder_changed": false,
+        "is_worktree": false,
+        "home_dir": "",
+        "unique_user_id": if cred.device_id.is_empty() { cred.uid.clone() } else { cred.device_id.clone() },
+        "workspace_id": "",
+        "user_data_dir": "",
+        "skills_dir": null,
+        "vm_session_base_dir": null,
+        "work_dir": null,
+        "upload_dir": null,
+        "design_libraries_dir": null,
+        "enable_terminal_tool": null,
+        "enable_plan_mode": null,
+        "language": "",
+        "raw_input": prompt,
+        "input": prompt,
+        "doc_type": "",
+        "sandbox_mode_enabled": "true",
+        "sandbox_filesystem_config": "",
+        "sandbox_network_config": null,
+        "ralph_loop_context": null,
+        "is_scheduled_task": null,
+    });
+    let raw_rules: Vec<Value> = if system_prompt.is_empty() {
+        Vec::new()
+    } else {
+        vec![json!({
+            "file_path": "SYSTEM_INSTRUCTIONS.md",
+            "content": system_prompt,
+            "rule_type": "always_apply",
+        })]
+    };
+    let session_id = hex::encode({
+        let mut b = [0u8; 12];
+        let _ = getrandom::getrandom(&mut b);
+        b
+    });
+    let mut b = serde_json::Map::new();
+    b.insert("agent_id".into(), Value::Null);
+    b.insert("tunnel_id".into(), Value::Null);
+    b.insert("is_custom_model".into(), json!(false));
+    b.insert("provider".into(), json!(""));
+    b.insert("conversation_id".into(), json!(conv_id));
+    b.insert("session_id".into(), json!(session_id));
+    b.insert("user_id".into(), json!(cred.uid));
+    // ⚠️ body 里的 device_id 用的是 machine_id（#341 实测），与请求头 x-device-id 不同。
+    b.insert("device_id".into(), json!(cred.machine_id));
+    b.insert("ide_version".into(), json!(TRAE_IDE_VERSION));
+    b.insert("plugin_channel".into(), json!("stable_cn"));
+    b.insert("agent_type".into(), json!("solo_agent"));
+    b.insert("function".into(), json!("solo_agent"));
+    b.insert("config_name".into(), json!(model));
+    b.insert("model_name".into(), json!(model));
+    b.insert("config_source".into(), json!(1));
+    b.insert("agent_version".into(), json!("v3"));
+    b.insert("mode_type".into(), json!(2));
+    b.insert("is_solo_mode".into(), json!(true));
+    b.insert("session_type".into(), json!("side_chat"));
+    b.insert("permission_profile_id".into(), json!("auto_approval"));
+    b.insert(
+        "extra".into(),
+        json!({ "auth_token": cred.jwt, "user_scope": "marscode" }),
+    );
+    b.insert("query".into(), json!(query));
+    b.insert(
+        "user_input".into(),
+        json!({
+            "id": session_id,
+            "messages": [{"type": "text", "text_content": prompt}],
+            "query": query,
+        }),
+    );
+    b.insert("history_id_list".into(), json!([]));
+    b.insert("missing_history".into(), Value::Null);
+    b.insert("available_tool_list".into(), json!(available));
+    b.insert("mcp_tool_list".into(), json!(servers));
+    b.insert("mcp_tool_name".into(), mcp_names);
+    b.insert(
+        "render_context".into(),
+        json!({ "variables": variables.to_string(), "references": {} }),
+    );
+    b.insert("request_seq".into(), json!(1));
+    b.insert("queue_id".into(), Value::Null);
+    b.insert("custom_agent_list".into(), json!([]));
+    b.insert("custom_subagent_info".into(), json!({}));
+    b.insert(
+        "extra_config".into(),
+        json!({
+            "disable_parallel_agent": true,
+            "enable_todo_list": true,
+            "enable_core_memory": false,
+            "enable_ask_user_question_tool_user_config": true,
+            "enable_init_command_user_config": false,
+            "enable_chat_memory_user_config": false,
+            "enable_cloud_memory_client_config": false,
+            "disable_exit_plan_mode_tool": true,
+            "visible_session_ids": null,
+            "hooks_configured": false,
+        }),
+    );
+    b.insert("skill_list".into(), json!([]));
+    b.insert("skill_list_changed".into(), json!(false));
+    b.insert("access_type".into(), json!(0));
+    b.insert("is_remote_req".into(), json!(false));
+    b.insert("mcp_folder_base_path".into(), json!(""));
+    b.insert("enable_decouple_model_extra_config".into(), json!(true));
+    b.insert("history_message_limit".into(), json!(600));
+    b.insert("raw_rules".into(), json!(raw_rules));
+    let _ = days;
+    Ok((Value::Object(b), seed))
+}
+
+/// 发一次 agent-v3 `create_agent_task`（加密请求体 + 官方头）。
+async fn trae_agent_send(
+    cred: &TraeCred,
+    body: &Value,
+    timeout_s: u64,
+) -> Result<reqwest::Response, (StatusCode, String)> {
+    let plain = serde_json::to_string(body).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("序列化失败：{e}")))?;
+    let (enc, pin, ts) = trae_agent_encrypt(&plain)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(20))
+        .timeout(std::time::Duration::from_secs(timeout_s))
+        .build()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("构造客户端失败：{e}")))?;
+    let url = format!("{TRAE_AGENT_V3_HOST}{TRAE_AGENT_V3_PATH}");
+    let request_id = format!("req_{}", uuid::Uuid::new_v4());
+    let trae_request_id = uuid::Uuid::new_v4().to_string();
+    let trace = uuid::Uuid::new_v4().simple().to_string();
+    let span = &trace[..16];
+    let now_ms = crate::modules::qoder_accounts::now_ms().to_string();
+
+    let resp = client
+        .post(&url)
+        .header("content-type", "application/json")
+        .header("accept", "text/event-stream")
+        .header("user-agent", TRAE_USER_AGENT)
+        .header("authorization", format!("Cloud-IDE-JWT {}", cred.jwt))
+        .header("x-cloudide-token", &cred.jwt)
+        .header("x-ide-token", &cred.jwt)
+        .header("x-uid", &cred.uid)
+        .header("x-app-id", TRAE_APP_ID)
+        .header("app-version", TRAE_IDE_VERSION)
+        .header("x-app-version", TRAE_IDE_VERSION)
+        .header("x-ide-version", TRAE_IDE_VERSION)
+        .header("x-ide-version-code", TRAE_IDE_VERSION_CODE)
+        .header("x-app-version-code", TRAE_IDE_VERSION_CODE)
+        .header("x-ide-version-type", "stable")
+        .header("x-plugin-channel", "stable_cn")
+        .header("package-type", "stable_cn")
+        .header("x-device-id", &cred.device_id)
+        .header("x-machine-id", &cred.machine_id)
+        .header("x-device-type", "windows")
+        .header("x-device-cpu", "Intel")
+        .header("x-os-version", "Windows 11 Home China")
+        .header("x-device-brand", "CREFG-XX")
+        .header("request-traffic-type", "prod")
+        .header("x-user-region", "CN")
+        .header("x-harness", "1")
+        .header("x-bridge-transport", "aha")
+        .header("x-agent-host-type", "0")
+        .header("x-lgw-req-sdk-type", "3")
+        .header("x-custom-trace-id", &trace)
+        .header("traceparent", format!("00-{trace}-{span}-01"))
+        .header("x-flow-traceparent", format!("04-{trace}-{span}-01"))
+        .header("x-request-id", request_id)
+        .header("x-trae-request-id", trae_request_id)
+        .header("x-request-pin", pin)
+        .header("x-requested-at", ts)
+        .header("x-requested-at-ms", now_ms)
+        .body(enc)
+        .send()
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("请求 Trae 失败：{e}")))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let text = resp.text().await.unwrap_or_default();
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            format!(
+                "Trae 上游返回 HTTP {}：{}",
+                status.as_u16(),
+                text.chars().take(400).collect::<String>()
+            ),
+        ));
+    }
+    Ok(resp)
+}
+
+/// 把 agent-v3 的 `run_mcp` 调用还原成客户端声明的工具名与参数。
+pub(crate) fn trae_agent_unwrap_tool(name: &str, args: &str) -> (String, String) {
+    if name == "run_mcp" {
+        if let Ok(Value::Object(o)) = serde_json::from_str::<Value>(args) {
+            if let Some(inner) = o
+                .get("tool_name")
+                .or_else(|| o.get("name"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                let n = inner.strip_prefix("client_").unwrap_or(inner).to_string();
+                let a = o.get("args").cloned().unwrap_or_else(|| json!({}));
+                let astr = match a {
+                    Value::String(t) => t,
+                    other => serde_json::to_string(&other).unwrap_or_else(|_| "{}".into()),
+                };
+                return (n, astr);
+            }
+        }
+    }
+    let n = name.strip_prefix("client_").unwrap_or(name).to_string();
+    (n, args.to_string())
+}
+
+/// agent-v3 SSE → 非流式 OpenAI 响应（`trae_forward` 用）。
+fn aggregate_trae_agent_sse(text: &str, model: &str) -> Result<Value, (StatusCode, String)> {
+    let mut answer = String::new();
+    let mut event = String::new();
+    let mut finish: Option<String> = None;
+    let mut usage = Value::Null;
+    let mut error: Option<String> = None;
+    let mut calls: Vec<(String, String, String)> = Vec::new(); // id, name, args
+    for raw in text.lines() {
+        let line = raw.trim();
+        let line = line
+            .strip_prefix("id:")
+            .and_then(|rest| rest.split_once(' ').map(|(_, l)| l.trim()))
+            .unwrap_or(line);
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("event:") {
+            event = rest.trim().to_string();
+            continue;
+        }
+        let Some(data) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let data = data.trim();
+        if data.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(data) else {
+            continue;
+        };
+        match event.as_str() {
+            "thought" => {
+                // agent-v3：`thought` 是**正文**，`reasoning_content` 是思考。
+                if let Some(t) = v.get("thought").and_then(Value::as_str) {
+                    if !t.is_empty() {
+                        answer.push_str(t);
+                    }
+                }
+                if let Some(calls_v) = v.get("tool_calls").and_then(Value::as_array) {
+                    for c in calls_v {
+                        let id = c.get("id").or_else(|| c.get("toolcall_id")).and_then(Value::as_str).unwrap_or("").to_string();
+                        let name = c.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                        let args = c.get("arguments").map(|a| match a { Value::String(s) => s.clone(), o => o.to_string() }).unwrap_or_default();
+                        if !name.is_empty() { calls.push((id, name, args)); }
+                    }
+                }
+            }
+            "output" | "message" => {
+                let t = v
+                    .get("response")
+                    .or_else(|| v.get("content"))
+                    .or_else(|| v.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if !t.is_empty() {
+                    answer.push_str(t);
+                }
+                if let Some(calls_v) = v.get("tool_calls").and_then(Value::as_array) {
+                    for c in calls_v {
+                        let id = c.get("id").or_else(|| c.get("toolcall_id")).and_then(Value::as_str).unwrap_or("").to_string();
+                        let name = c.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                        let args = c.get("arguments").map(|a| match a { Value::String(s) => s.clone(), o => o.to_string() }).unwrap_or_default();
+                        if !name.is_empty() { calls.push((id, name, args)); }
+                    }
+                }
+            }
+            "tool_call" => {
+                let id = v
+                    .get("toolcall_id")
+                    .or_else(|| v.get("tool_call_id"))
+                    .or_else(|| v.get("toolCallId"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let name = v
+                    .get("tool_name")
+                    .or_else(|| v.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if id.is_empty() && name.is_empty() {
+                    continue;
+                }
+                let args = v
+                    .get("arguments")
+                    .or_else(|| v.get("args"))
+                    .map(|a| match a { Value::String(s) => s.clone(), o => o.to_string() })
+                    .unwrap_or_default();
+                if let Some(slot) = calls
+                    .iter_mut()
+                    .find(|(i, n, _)| (!id.is_empty() && i == &id) || (i.is_empty() && n == &name))
+                {
+                    if !name.is_empty() {
+                        slot.1 = name;
+                    }
+                    if !id.is_empty() {
+                        slot.0 = id;
+                    }
+                    if !args.is_empty() {
+                        slot.2 = merge_arguments(&slot.2, &args);
+                    }
+                } else {
+                    calls.push((id, name, args));
+                }
+            }
+            "token_usage" => usage = v.clone(),
+            "turn_completion" | "done" | "chat_done" => {
+                if let Some(f) = v
+                    .get("finish_reason")
+                    .or_else(|| v.get("stop_reason"))
+                    .and_then(Value::as_str)
+                {
+                    finish = Some(match f.trim().to_ascii_lowercase().as_str() {
+                        "end_turn" => "stop".into(),
+                        "tool_use" | "tool_calls" => "tool_calls".into(),
+                        "max_tokens" => "length".into(),
+                        other => other.to_string(),
+                    });
+                }
+                if finish.is_none() {
+                    finish = Some(if calls.is_empty() { "stop".into() } else { "tool_calls".into() });
+                }
+            }
+            "error" => {
+                let code = v.get("code").and_then(Value::as_i64).unwrap_or(0);
+                let msg = v.get("message").and_then(Value::as_str).unwrap_or("上游返回了未描述的错误");
+                error = Some(format!("code {code}: {msg}"));
+            }
+            _ => {}
+        }
+    }
+    if let Some(err) = error {
+        return Err((StatusCode::BAD_GATEWAY, format!("Trae 上游报错：{err}")));
+    }
+    let mut out_calls: Vec<Value> = Vec::new();
+    let mut seen: Vec<(String, String)> = Vec::new();
+    for (id, name, args) in calls {
+        if name.trim().is_empty() {
+            continue;
+        }
+        let (name, args) = trae_agent_unwrap_tool(&name, &args);
+        let args = if args.trim().is_empty() { "{}".to_string() } else { args };
+        let key = (name.clone(), args.clone());
+        if seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        let id = if id.is_empty() { format!("call_{}", &uuid::Uuid::new_v4().simple().to_string()[..24]) } else { id };
+        let idx = out_calls.len() as u64;
+        out_calls.push(json!({
+            "index": idx,
+            "id": id,
+            "type": "function",
+            "function": { "name": name, "arguments": args }
+        }));
+    }
+    if answer.trim().is_empty() && out_calls.is_empty() {
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            format!(
+                "Trae 返回了事件流，但没有正文也没有工具调用（只可能是空回答或被拦）。原始前 500 字：{}",
+                text.chars().take(500).collect::<String>()
+            ),
+        ));
+    }
+    let finish_reason = finish_with_calls(finish, !out_calls.is_empty());
+    let mut message = json!({ "role": "assistant" });
+    if answer.is_empty() && !out_calls.is_empty() {
+        message["content"] = Value::Null;
+    } else {
+        message["content"] = json!(answer);
+    }
+    if !out_calls.is_empty() {
+        message["tool_calls"] = json!(out_calls);
+    }
+    Ok(json!({
+        "id": format!("chatcmpl-trae-{}", uuid::Uuid::new_v4()),
+        "object": "chat.completion",
+        "created": crate::modules::qoder_accounts::now_ms() / 1000,
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "message": message,
+            "finish_reason": finish_reason
+        }],
+        "usage": usage,
+    }))
 }
 
 
@@ -3669,11 +4533,64 @@ async fn trae_post(
     Ok(TraeResp::Live(resp))
 }
 
-async fn trae_forward(
+/// Trae CN 新版主通道（agent-v3 `create_agent_task`）非流式。
+///
+/// 4011（软限流 / 会话 id 中毒）时**同账号换 conversation_id 重试一次**；
+/// 仍失败再交回外层换号（4011 常被误当限流，实际是这条端点/这个会话 id 不放行）。
+async fn trae_agent_forward(
     model: &str,
     req: &Value,
     uid: Option<String>,
 ) -> Result<Value, (StatusCode, String)> {
+    let cred = trae_cred(uid.as_deref()).ok_or_else(|| {
+        (
+            StatusCode::BAD_GATEWAY,
+            "找不到可用的 Trae 登录态（账号可能在 vault 里但解不开）".to_string(),
+        )
+    })?;
+    let mut last: Option<(StatusCode, String)> = None;
+    for attempt in 0..2u8 {
+        let (body, seed) = trae_agent_request(model, req, &cred)
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("Trae 请求构造失败：{e}")))?;
+        let resp = match trae_agent_send(&cred, &body, 180).await {
+            Ok(r) => r,
+            Err((st, msg)) if attempt == 0 && msg.contains("4011") => {
+                trae_agent_rotate_conv(&seed);
+                last = Some((st, msg));
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let text = resp.text().await.unwrap_or_default();
+        match aggregate_trae_agent_sse(&text, model) {
+            Ok(v) => return Ok(v),
+            Err((st, msg)) if attempt == 0 && msg.contains("4011") => {
+                trae_agent_rotate_conv(&seed);
+                last = Some((st, msg));
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| (StatusCode::BAD_GATEWAY, "Trae agent-v3 重试后仍失败".into())))
+}
+
+async fn trae_forward(
+    model: &str,
+    req: &Value,
+    uid: Option<String>,
+    scope: &str,
+) -> Result<Value, (StatusCode, String)> {
+    // 新版 Trae CN 主通道：`llm_utils_chat` 对 SOLO 账号已不再放行（4011），
+    // 走 agent-v3 `create_agent_task`。带当前轮图片时回退旧通道，避免静默丢图。
+    let has_current_image = req
+        .get("messages")
+        .and_then(Value::as_array)
+        .map(|m| trae_agent_has_current_image(m))
+        .unwrap_or(false);
+    if scope == "trae-cn" && !has_current_image {
+        return trae_agent_forward(model, req, uid).await;
+    }
     let resp = match trae_post(model, req, 180, uid.as_deref()).await? {
         TraeResp::Live(r) => r,
         TraeResp::Failed(status, text) => return Err(trae_upstream_err(status, &text)),
@@ -3697,12 +4614,102 @@ async fn trae_forward(
 ///
 /// **首字探测**在这里做：先把第一批增量读到手里，再交出响应体。这样「上游 200 但
 /// 立刻报错 / 空流」仍然能走换号重试（一旦开始往客户端发字节就没法换了）。
-async fn trae_stream(
+/// Trae CN 新版主通道（agent-v3 `create_agent_task`）真流式。
+async fn trae_agent_stream(
     model: &str,
     req: &Value,
     trace: Trace,
     uid: Option<String>,
 ) -> Result<Upstream, (StatusCode, String)> {
+    let cred = trae_cred(uid.as_deref()).ok_or_else(|| {
+        (
+            StatusCode::BAD_GATEWAY,
+            "找不到可用的 Trae 登录态（账号可能在 vault 里但解不开）".to_string(),
+        )
+    })?;
+    let mut last: Option<(StatusCode, String)> = None;
+    for attempt in 0..2u8 {
+        let (body, seed) = match trae_agent_request(model, req, &cred) {
+            Ok(v) => v,
+            Err(e) => {
+                return Err((StatusCode::BAD_REQUEST, format!("Trae 请求构造失败：{e}")))
+            }
+        };
+        let resp = match trae_agent_send(&cred, &body, 900).await {
+            Ok(r) => r,
+            Err((st, msg)) if attempt == 0 && msg.contains("4011") => {
+                trae_agent_rotate_conv(&seed);
+                last = Some((st, msg));
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let mut reader = StreamReader::new(resp, Kind::TraeAgent)
+            .with_tools(req.get("tools").unwrap_or(&Value::Null));
+        reader.set_live(trace.live_id);
+        let first = match reader.next_batch().await {
+            Ok(Some(v)) => v,
+            Ok(None) => {
+                if attempt == 0 {
+                    trae_agent_rotate_conv(&seed);
+                    last = Some((
+                        StatusCode::BAD_GATEWAY,
+                        "Trae agent-v3 返回了空事件流".to_string(),
+                    ));
+                    continue;
+                }
+                return Err((
+                    StatusCode::BAD_GATEWAY,
+                    "Trae agent-v3 返回了事件流，但没有正文也没有工具调用".to_string(),
+                ));
+            }
+            Err(e) => {
+                if attempt == 0 && e.contains("4011") {
+                    trae_agent_rotate_conv(&seed);
+                    last = Some((StatusCode::BAD_GATEWAY, e));
+                    continue;
+                }
+                return Err((StatusCode::BAD_GATEWAY, e));
+            }
+        };
+        let useful = first
+            .iter()
+            .any(|d| has_payload(d) || matches!(d, Delta::Reasoning(_)));
+        if !useful {
+            if attempt == 0 {
+                trae_agent_rotate_conv(&seed);
+                continue;
+            }
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                "Trae agent-v3 只回了结束事件，没有正文也没有工具调用".to_string(),
+            ));
+        }
+        return Ok(Upstream::Sse(crate::modules::gateway_stream::respond(
+            Emitter::new(model),
+            reader,
+            first,
+            trace,
+        )));
+    }
+    Err(last.unwrap_or_else(|| (StatusCode::BAD_GATEWAY, "Trae agent-v3 重试后仍失败".into())))
+}
+
+async fn trae_stream(
+    model: &str,
+    req: &Value,
+    trace: Trace,
+    uid: Option<String>,
+    scope: &str,
+) -> Result<Upstream, (StatusCode, String)> {
+    let has_current_image = req
+        .get("messages")
+        .and_then(Value::as_array)
+        .map(|m| trae_agent_has_current_image(m))
+        .unwrap_or(false);
+    if scope == "trae-cn" && !has_current_image {
+        return trae_agent_stream(model, req, trace, uid).await;
+    }
     let resp = match trae_post(model, req, 900, uid.as_deref()).await? {
         TraeResp::Live(r) => r,
         TraeResp::Failed(status, text) => return Err(trae_upstream_err(status, &text)),
@@ -4926,5 +5933,77 @@ mod trae_model_name_tests {
             trae_model_config("doubao-seed-2.1-turbo").1,
             "Doubao-Seed-2.1-Turbo__dev"
         );
+    }
+}
+
+#[cfg(test)]
+mod trae_agent_tests {
+    use super::*;
+
+    #[test]
+    fn trae_device_shapes_are_normalized() {
+        let dev = trae_norm_device_id("2081789759006043", "4052137095223728");
+        assert_eq!(dev.len(), 15);
+        assert!(dev.chars().all(|c| c.is_ascii_digit()));
+        assert!(!dev.starts_with('0'));
+        // 已是 15 位合法值时原样保留
+        assert_eq!(trae_norm_device_id("123456789012345", "x"), "123456789012345");
+        let mid = trae_norm_machine_id("abc", "u");
+        assert_eq!(mid.len(), 64);
+        assert!(mid.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn flatten_agent_messages_puts_user_text_in_prompt() {
+        let msgs = vec![
+            json!({"role":"system","content":"你是助手"}),
+            json!({"role":"user","content":"你好"}),
+            json!({"role":"assistant","content":"你好呀"}),
+            json!({"role":"user","content":[{"type":"text","text":"再见"}]}),
+        ];
+        let (prompt, system) = trae_flatten_for_agent(&msgs).unwrap();
+        assert!(system.contains("你是助手"));
+        assert!(prompt.contains("User: 你好"));
+        assert!(prompt.contains("Assistant: 你好呀"));
+        assert!(prompt.contains("User: 再见"));
+    }
+
+    #[test]
+    fn agent_unwraps_run_mcp_tool_calls() {
+        let (n, a) = trae_agent_unwrap_tool(
+            "run_mcp",
+            r#"{"server_name":"client","tool_name":"client_get_time","args":{"tz":"UTC"}}"#,
+        );
+        assert_eq!(n, "get_time");
+        assert!(a.contains("UTC"));
+    }
+
+    #[test]
+    fn agent_sse_thought_is_content_and_tools_are_parsed() {
+        let sse = r#"event: thought
+data: {"reasoning_content":"先想","thought":""}
+
+event: thought
+data: {"reasoning_content":"","thought":"你好"}
+
+event: token_usage
+data: {"prompt_tokens":10,"completion_tokens":2}
+
+event: turn_completion
+data: {"task_completion":true}
+"#;
+        let v = aggregate_trae_agent_sse(sse, "glm-5.3-flash").unwrap();
+        assert_eq!(v["choices"][0]["message"]["content"], "你好");
+        assert_eq!(v["choices"][0]["finish_reason"], "stop");
+
+        let sse_tool = r#"event: tool_call
+data: {"toolcall_id":"call_1","tool_name":"run_mcp","arguments":"{\"tool_name\":\"client_get_time\",\"args\":{}}"}
+
+event: turn_completion
+data: {"task_completion":true}
+"#;
+        let v = aggregate_trae_agent_sse(sse_tool, "glm-5.3-flash").unwrap();
+        assert_eq!(v["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(v["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "get_time");
     }
 }

@@ -1219,47 +1219,7 @@ pub fn resolve_scopes(model: &str) -> Result<(String, Vec<String>), String> {
     // 清单三元组（作用域 / 代号 / 公开名）—— 与界面分组、`/v1/models` 同一个出口。
     // Qoder 的公开名是客户端里显示的名字（`GLM-5.3`），代号 `gmodel` 不外露。
     let rows = crate::modules::gateway_models::catalog_rows(None);
-
-    // ① 代号精确匹配
-    let mut scopes: Vec<String> = rows
-        .iter()
-        .filter(|(_, code, _)| code == model)
-        .map(|(scope, _, _)| scope.clone())
-        .collect();
-    let mut canonical = rows
-        .iter()
-        .find(|(_, code, _)| code == model)
-        .map(|(_, _, public)| public.clone())
-        .unwrap_or_else(|| model.to_string());
-
-    // ② 公开名精确匹配（Qoder 客户端里那个名字）
-    if scopes.is_empty() {
-        scopes = rows
-            .iter()
-            .filter(|(_, _, public)| public == model)
-            .map(|(scope, _, _)| scope.clone())
-            .collect();
-        if !scopes.is_empty() {
-            canonical = model.to_string();
-        }
-    }
-
-    // ③ 精确匹配不到时，按归一化指纹再找一次（大小写 / 连字符差异是常见输入误差）。
-    //    找到就用**清单里的规范名**，避免把 `DeepSeek-V4-Flash` 原样转给只认小写的上游。
-    if scopes.is_empty() {
-        let want = normalize_model_key(model);
-        for (scope, code, public) in &rows {
-            if normalize_model_key(code) == want || normalize_model_key(public) == want {
-                if !scopes.contains(scope) {
-                    scopes.push(scope.clone());
-                }
-                if canonical == model {
-                    canonical = public.clone();
-                }
-            }
-        }
-    }
-
+    let (canonical, scopes) = match_scopes_in_rows(&rows, model);
     if scopes.is_empty() {
         let known = rows
             .iter()
@@ -1268,9 +1228,65 @@ pub fn resolve_scopes(model: &str) -> Result<(String, Vec<String>), String> {
             .join("、");
         return Err(format!("模型 {model:?} 不在模型目录里。已知：{known}"));
     }
+    Ok((canonical.unwrap_or_else(|| model.to_string()), scopes))
+}
+
+/// 按模型名在一份目录行里找候选作用域（纯函数，单测直接喂合成行）。
+///
+/// 三层匹配**取并集**，不再「先命中哪层就停」：
+/// - ① 代号精确匹配（`glm-5.3`）
+/// - ② 公开名精确匹配（Qoder 的 `GLM-5.3`）
+/// - ③ 归一化指纹匹配（大小写 / 连字符差异，`GLM-5.3` ⇔ `glm-5.3`）
+///
+/// 为什么必须并集（issue #37）：Qoder 对外叫 `GLM-5.3`（公开名大写），Trae / WorkBuddy
+/// 的代号是 `glm-5.3`。以前 ② 命中 Qoder 就 return，只留 `qoder-cn`；用户账号库里早已
+/// 没有 Qoder 号时，预览/网关就恒报「候选作用域 qoder-cn 里没有可用账号」，哪怕
+/// Trae / WorkBuddy 账号都好好的。同名的模型本来就该跨产品选号（裸名规则），
+/// 不能因为某一家展示名正好大小写不同就把候选池缩成一家。
+///
+/// 返回 `(规范名, 作用域列表)`；规范名仅用于展示与日志，发上游前仍按作用域各自
+/// 做 `upstream_model` 转换（Qoder `GLM-5.3` → `gmodel`，Trae `GLM-5.3` → `glm-5.3`）。
+fn match_scopes_in_rows(
+    rows: &[(String, String, String)],
+    model: &str,
+) -> (Option<String>, Vec<String>) {
+    let mut scopes: Vec<String> = Vec::new();
+    let mut canonical: Option<String> = None;
+    let mut push = |scope: &str, canonical_candidate: Option<String>| {
+        if !scopes.iter().any(|s| s == scope) {
+            scopes.push(scope.to_string());
+        }
+        if canonical.is_none() {
+            if let Some(c) = canonical_candidate {
+                canonical = Some(c);
+            }
+        }
+    };
+
+    // ① 代号精确匹配
+    for (scope, code, public) in rows {
+        if code == model {
+            push(scope, Some(public.clone()));
+        }
+    }
+    // ② 公开名精确匹配（Qoder 客户端里那个名字）
+    for (scope, _, public) in rows {
+        if public == model {
+            push(scope, Some(model.to_string()));
+        }
+    }
+    // ③ 归一化命中（大小写 / 连字符差异；无论前面是否命中都要并入，见函数注释）
+    let want = normalize_model_key(model);
+    if !want.is_empty() {
+        for (scope, code, public) in rows {
+            if normalize_model_key(code) == want || normalize_model_key(public) == want {
+                push(scope, Some(public.clone()));
+            }
+        }
+    }
     scopes.sort();
     scopes.dedup();
-    Ok((canonical, scopes))
+    (canonical, scopes)
 }
 
 /// 模型名的归一化指纹：只留字母数字并小写。
@@ -1651,6 +1667,39 @@ mod tests {
         let (model, scopes) = resolve_scopes("trae-cn:glm-5").unwrap();
         assert_eq!(model, "glm-5");
         assert_eq!(scopes, vec!["trae-cn".to_string()]);
+    }
+
+    /// issue #37：`GLM-5.3`（Qoder 公开名）在 Trae / WorkBuddy 的代号是 `glm-5.3`。
+    /// 裸名必须把三家作用域都列为候选，不能只锁在 qoder-cn。
+    #[test]
+    fn bare_public_name_unions_normalized_scopes() {
+        let rows = vec![
+            ("qoder-cn".to_string(), "gmodel".to_string(), "GLM-5.3".to_string()),
+            ("qoder-global".to_string(), "gmodel".to_string(), "GLM-5.3".to_string()),
+            ("trae-cn".to_string(), "glm-5.3".to_string(), "glm-5.3".to_string()),
+            ("trae-global".to_string(), "glm-5.3".to_string(), "glm-5.3".to_string()),
+            ("wb-cn".to_string(), "glm-5.3".to_string(), "glm-5.3".to_string()),
+        ];
+        let (canonical, scopes) = match_scopes_in_rows(&rows, "GLM-5.3");
+        assert_eq!(canonical.as_deref(), Some("GLM-5.3"));
+        assert_eq!(
+            scopes,
+            vec![
+                "qoder-cn".to_string(),
+                "qoder-global".to_string(),
+                "trae-cn".to_string(),
+                "trae-global".to_string(),
+                "wb-cn".to_string(),
+            ],
+            "裸名应跨所有同名作用域，而不是只留 qoder"
+        );
+        // 小写代号同样要并进 Qoder 的公开名
+        let (_, lower) = match_scopes_in_rows(&rows, "glm-5.3");
+        assert!(lower.contains(&"qoder-cn".to_string()));
+        assert!(lower.contains(&"trae-cn".to_string()));
+        // 未知模型仍是空集（由 resolve_scopes 报错）
+        let (_, none) = match_scopes_in_rows(&rows, "no-such-model");
+        assert!(none.is_empty());
     }
 
     #[test]

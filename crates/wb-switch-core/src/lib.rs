@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 //! TwinSwitch（双栖）核心逻辑库（纯 Rust，不依赖 Tauri）。
 //!
 //! 可被两种宿主复用：

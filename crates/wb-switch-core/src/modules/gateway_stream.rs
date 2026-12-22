@@ -35,6 +35,9 @@ type BoxStream = Pin<Box<dyn futures_util::Stream<Item = reqwest::Result<Bytes>>
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Trae,
+    /// Trae CN 新版主通道（agent-v3 `create_agent_task`）：
+    /// `thought` 事件里 `thought` 是**正文**、`reasoning_content` 是思考（与旧通道相反）。
+    TraeAgent,
     Qoder,
 }
 
@@ -51,7 +54,7 @@ impl Kind {
     pub fn idle_after_start_secs(&self) -> u64 {
         match self {
             Kind::Qoder => 8,
-            Kind::Trae => 120,
+            Kind::Trae | Kind::TraeAgent => 120,
         }
     }
 }
@@ -471,6 +474,15 @@ pub struct StreamReader {
     live_id: u64,
     /// 自上次上报以来又收了多少字节（给活跃条目的「已收字节」用）。
     live_pending: usize,
+    /// agent-v3 的 `tool_call` 分片累积（到 `turn_completion` 才统一交出）。
+    agent_tools: Vec<AgentToolSlot>,
+}
+
+#[derive(Debug, Default)]
+struct AgentToolSlot {
+    id: String,
+    name: String,
+    args: String,
 }
 
 impl StreamReader {
@@ -488,6 +500,7 @@ impl StreamReader {
             tools: Value::Null,
             live_id: 0,
             live_pending: 0,
+            agent_tools: Vec::new(),
         }
     }
 
@@ -522,6 +535,7 @@ impl StreamReader {
             tools: Value::Null,
             live_id: 0,
             live_pending: 0,
+            agent_tools: Vec::new(),
         }
     }
 
@@ -627,6 +641,7 @@ impl StreamReader {
         };
         match self.kind {
             Kind::Trae => self.parse_trae(&v),
+            Kind::TraeAgent => self.parse_trae_agent(&v),
             Kind::Qoder => self.parse_qoder(&v),
         }
     }
@@ -698,6 +713,173 @@ impl StreamReader {
         }
         Ok(out)
     }
+
+    /// Trae agent-v3（create_agent_task）事件流。
+    ///
+    /// 与旧 `llm_utils_chat` 的两处关键差异：
+    /// - `event: thought` 里 `thought` 是**正文**、`reasoning_content` 是思考（旧通道反过来）；
+    /// - 工具调用走 `event: tool_call` 分片，到 `turn_completion` 才统一交出，
+    ///   并把 `run_mcp` 还原成客户端声明的工具名。
+    fn parse_trae_agent(&mut self, v: &Value) -> Result<Vec<Delta>, String> {
+        let mut out = Vec::new();
+        match self.event.as_str() {
+            "thought" => {
+                if let Some(t) = v.get("reasoning_content").and_then(Value::as_str) {
+                    if !t.is_empty() {
+                        out.push(Delta::Reasoning(t.to_string()));
+                    }
+                }
+                if let Some(t) = v.get("thought").and_then(Value::as_str) {
+                    if !t.is_empty() {
+                        out.push(Delta::Content(t.to_string()));
+                        self.started = true;
+                    }
+                }
+            }
+            "output" | "message" => {
+                let text = v
+                    .get("response")
+                    .or_else(|| v.get("content"))
+                    .or_else(|| v.get("message"))
+                    .and_then(Value::as_str);
+                if let Some(t) = text {
+                    if !t.is_empty() {
+                        out.push(Delta::Content(t.to_string()));
+                        self.started = true;
+                    }
+                }
+                if let Some(t) = v
+                    .get("reasoning_content")
+                    .or_else(|| v.get("reasoning"))
+                    .and_then(Value::as_str)
+                {
+                    if !t.is_empty() {
+                        out.push(Delta::Reasoning(t.to_string()));
+                    }
+                }
+                if let Some(calls) = v.get("tool_calls").and_then(Value::as_array) {
+                    for c in calls {
+                        out.push(Delta::ToolCall(c.clone()));
+                        self.started = true;
+                    }
+                }
+            }
+            "tool_call" => {
+                let id = v
+                    .get("toolcall_id")
+                    .or_else(|| v.get("tool_call_id"))
+                    .or_else(|| v.get("toolCallId"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let name = v
+                    .get("tool_name")
+                    .or_else(|| v.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if id.is_empty() && name.is_empty() {
+                    return Ok(out);
+                }
+                let args = v
+                    .get("arguments")
+                    .or_else(|| v.get("args"))
+                    .map(|a| match a {
+                        Value::String(t) => t.clone(),
+                        other => other.to_string(),
+                    })
+                    .unwrap_or_default();
+                let key = if !id.is_empty() {
+                    id.clone()
+                } else {
+                    format!("name:{name}")
+                };
+                if let Some(slot) = self.agent_tools.iter_mut().find(|s| {
+                    (!id.is_empty() && s.id == id)
+                        || (s.id.is_empty() && !name.is_empty() && s.name == name)
+                }) {
+                    if !name.is_empty() {
+                        slot.name = name;
+                    }
+                    if !id.is_empty() {
+                        slot.id = id;
+                    }
+                    if !args.is_empty() {
+                        slot.args = crate::modules::gateway_server::merge_arguments(&slot.args, &args);
+                    }
+                } else {
+                    let _ = key;
+                    self.agent_tools.push(AgentToolSlot { id, name, args });
+                }
+            }
+            "token_usage" => {
+                self.usage = v.clone();
+                out.push(Delta::Usage(v.clone()));
+            }
+            "turn_completion" | "done" | "chat_done" => {
+                let slots = std::mem::take(&mut self.agent_tools);
+                let mut emitted_calls = 0usize;
+                for (i, slot) in slots.into_iter().enumerate() {
+                    if slot.name.trim().is_empty() {
+                        continue;
+                    }
+                    let (name, args) =
+                        crate::modules::gateway_server::trae_agent_unwrap_tool(&slot.name, &slot.args);
+                    let args = if args.trim().is_empty() {
+                        "{}".to_string()
+                    } else {
+                        args
+                    };
+                    let id = if slot.id.is_empty() {
+                        format!("call_{}", &uuid::Uuid::new_v4().simple().to_string()[..24])
+                    } else {
+                        slot.id
+                    };
+                    out.push(Delta::ToolCall(json!({
+                        "index": i,
+                        "id": id,
+                        "type": "function",
+                        "function": { "name": name, "arguments": args }
+                    })));
+                    emitted_calls += 1;
+                    self.started = true;
+                }
+                let reason = v
+                    .get("finish_reason")
+                    .or_else(|| v.get("stop_reason"))
+                    .and_then(Value::as_str)
+                    .map(|f| match f.trim().to_ascii_lowercase().as_str() {
+                        "end_turn" => "stop".to_string(),
+                        "tool_use" | "tool_calls" => "tool_calls".to_string(),
+                        "max_tokens" => "length".to_string(),
+                        other => other.to_string(),
+                    })
+                    .unwrap_or_else(|| {
+                        if emitted_calls > 0 {
+                            "tool_calls".to_string()
+                        } else {
+                            "stop".to_string()
+                        }
+                    });
+                self.finish = Some(reason.clone());
+                out.push(Delta::Finish(reason));
+                self.done = true;
+            }
+            "error" => {
+                let code = v.get("code").and_then(Value::as_i64).unwrap_or(0);
+                let msg = v
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("上游返回了未描述的错误");
+                return Err(format!("Trae 上游报错 code {code}: {msg}"));
+            }
+            _ => {}
+        }
+        Ok(out)
+    }
+
 
     /// Qoder 信封 SSE：`data:{"body":"<内层 JSON 字符串>","statusCodeValue":200,…}`。
     fn parse_qoder(&mut self, envelope: &Value) -> Result<Vec<Delta>, String> {

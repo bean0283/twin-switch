@@ -575,6 +575,11 @@ pub fn update_tokens(id: &str, refreshed: &Value) -> Result<(), String> {
             accounts[pos][key] = v.clone();
         }
     }
+    // 新凭据写回后，旧的 401 失效标记就不再成立（若新凭据仍 401，调用方会重新 mark）。
+    if let Some(obj) = accounts[pos].as_object_mut() {
+        obj.remove("authError");
+        obj.remove("authErrorAt");
+    }
     save_accounts(&accounts).map_err(|e| e.to_string())
 }
 

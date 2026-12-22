@@ -81,12 +81,37 @@ const AUTH_DIR_NEW_REL: &str = ".workbuddy/auth";
 ///
 /// 判定用「新文件存在」而不是版本号：5.13 之前没有这个目录，老版本照旧走原来的路径。
 pub fn auth_file_path() -> PathBuf {
-    let home = crate::modules::config::home_dir();
-    let new = home.join(AUTH_DIR_NEW_REL).join(AUTH_FILE_NAME);
-    if new.is_file() {
+    resolve_auth_file_path(&crate::modules::config::home_dir())
+}
+
+/// 路径判定的纯函数版本（单测可注入临时家目录）。
+///
+/// 判定顺序（对齐 5.13.x 客户端自己的状态机）：
+/// 1. 新路径 `.info` 或它的 `.logged-out` 标记存在 ⇒ 新路径；
+/// 2. 新路径迁移标记 `workbuddy-desktop.info.migrated` 存在 ⇒ 新路径（旧路径已被客户端废弃）；
+/// 3. 旧主路径 `.info` 存在 ⇒ 旧路径（≤ 5.12.x 正常态）；
+/// 4. 都没有：新目录已存在则新路径，否则旧路径（首次安装的保守落点）。
+///
+/// ⚠️ 只认新 `.info` 会在「用户在新路径登出后 `.info` 被删（只剩 `.logged-out`）」时
+///    回落到旧路径，写入看似成功、校验也能过，但 5.13.x 客户端根本不读旧路径。
+fn resolve_auth_file_path(home: &Path) -> PathBuf {
+    let new_dir = home.join(AUTH_DIR_NEW_REL);
+    let new = new_dir.join(AUTH_FILE_NAME);
+    if new.is_file() || logout_marker_path(&new).exists() {
         return new;
     }
-    home.join(AUTH_DIR_REL).join(AUTH_FILE_NAME)
+    let migrated = new_dir.join(format!("{AUTH_FILE_NAME}.migrated"));
+    if migrated.exists() {
+        return new;
+    }
+    let old = home.join(AUTH_DIR_REL).join(AUTH_FILE_NAME);
+    if old.is_file() {
+        return old;
+    }
+    if new_dir.is_dir() {
+        return new;
+    }
+    old
 }
 
 /// 客户端数据根 `~/.workbuddy`。
@@ -301,33 +326,13 @@ pub fn write_account_to_auth_file_at(acc: &Value, path: &Path) -> Result<(), Str
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
 
-    let existing = read_auth_file_at(path).unwrap_or_else(|| json!({}));
-    let all_accounts = existing
-        .get("allAccounts")
-        .cloned()
-        .or_else(|| existing.get("accounts").cloned())
-        .filter(|v| v.is_array())
-        .unwrap_or_else(|| json!([]));
     let account_obj = build_account_obj(acc);
     let auth_obj = build_auth_obj(acc);
 
-    // 目标账号并入 allAccounts（按 uid / id 去重）
-    let target_uid = get_str(acc, "uid").unwrap_or_default();
-    let mut all: Vec<Value> = all_accounts.as_array().cloned().unwrap_or_default();
-    all.retain(|a| {
-        let primary = a
-            .get("uid")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                a.get("id")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-            })
-            .unwrap_or("");
-        primary != target_uid
-    });
-    all.push(account_obj.clone());
+    // ★ 官方登录态文件是**当前账号的单账号快照**，不是账号库镜像（对齐参考项目 P 系列
+    //   风控隔离）：旧实现把历史 allAccounts 合并写回，官方客户端一次能看到多个账号。
+    //   账号历史仍由本工具账号库保管；这里只交目标账号。
+    let all: Vec<Value> = vec![account_obj.clone()];
 
     let session = json!({
         "account": &account_obj,
@@ -618,21 +623,52 @@ mod tests {
     }
 
     #[test]
-    fn write_merges_all_accounts_without_duplicate_uid() {
+    fn write_keeps_single_account_snapshot() {
         let dir = TempAuth::new();
         let path = dir.path();
         write_account_to_auth_file_at(&json!({"uid": "u-1", "access_token": "t1"}), &path).unwrap();
         write_account_to_auth_file_at(&json!({"uid": "u-2", "access_token": "t2"}), &path).unwrap();
-        // 再写 u-1：应替换而不是新增
         write_account_to_auth_file_at(&json!({"uid": "u-1", "access_token": "t1b"}), &path).unwrap();
 
-        let all = read_auth_file_at(&path).unwrap()["allAccounts"]
-            .as_array()
-            .unwrap()
-            .clone();
-        assert_eq!(all.len(), 2, "同 uid 不应重复入列: {all:?}");
-        let uids: Vec<&str> = all.iter().filter_map(|a| a["uid"].as_str()).collect();
-        assert!(uids.contains(&"u-1") && uids.contains(&"u-2"));
+        let written = read_auth_file_at(&path).unwrap();
+        let all = written["allAccounts"].as_array().unwrap();
+        assert_eq!(all.len(), 1, "官方文件只写当前账号快照，不留历史账号: {all:?}");
+        assert_eq!(all[0]["uid"], "u-1");
+        assert_eq!(written["account"]["uid"], "u-1");
+        assert_eq!(written["accounts"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn auth_path_resolution_prefers_relocated_when_markers_exist() {
+        let root = std::env::temp_dir().join(format!(
+            "wb-auth-path-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let new_dir = root.join(AUTH_DIR_NEW_REL);
+        let old_dir = root.join(AUTH_DIR_REL);
+        std::fs::create_dir_all(&new_dir).unwrap();
+        std::fs::create_dir_all(&old_dir).unwrap();
+        let new = new_dir.join(AUTH_FILE_NAME);
+        let old = old_dir.join(AUTH_FILE_NAME);
+
+        // 只有旧文件：走旧路径
+        std::fs::write(&old, "{}").unwrap();
+        assert_eq!(resolve_auth_file_path(&root), old);
+
+        // 迁移标记（旧文件还在）⇒ 新路径（客户端已迁走）
+        std::fs::write(new_dir.join(format!("{AUTH_FILE_NAME}.migrated")), "{}").unwrap();
+        assert_eq!(resolve_auth_file_path(&root), new);
+        std::fs::remove_file(new_dir.join(format!("{AUTH_FILE_NAME}.migrated"))).unwrap();
+
+        // 只有新路径登出标记 ⇒ 新路径，不得回落旧路径
+        std::fs::write(logout_marker_path(&new), "").unwrap();
+        assert_eq!(resolve_auth_file_path(&root), new);
+        std::fs::remove_file(logout_marker_path(&new)).unwrap();
+
+        std::fs::write(&new, "{}").unwrap();
+        assert_eq!(resolve_auth_file_path(&root), new);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
