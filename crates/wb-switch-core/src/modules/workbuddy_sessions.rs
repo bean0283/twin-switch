@@ -1368,8 +1368,9 @@ fn body_relation(
     use std::io::{BufRead, BufReader};
     let sf = std::fs::File::open(src).map_err(|e| format!("读源正文失败：{e}"))?;
     let tf = std::fs::File::open(tgt).map_err(|e| format!("读目标正文失败：{e}"))?;
-    let mut s_lines = BufReader::new(sf).lines();
-    let mut t_lines = BufReader::new(tf).lines();
+    // 1 MB 缓冲：大文件逐行读时少几倍系统调用。
+    let mut s_lines = BufReader::with_capacity(1 << 20, sf).lines();
+    let mut t_lines = BufReader::with_capacity(1 << 20, tf).lines();
     loop {
         let s = s_lines.next();
         let t = t_lines.next();
@@ -1383,7 +1384,15 @@ fn body_relation(
             (Some(s), Some(t)) => {
                 let s = s.map_err(|e| format!("读源正文失败：{e}"))?;
                 let t = t.map_err(|e| format!("读目标正文失败：{e}"))?;
-                if s.replace(src_id, SELF_ID_MARK) != t.replace(tgt_id, SELF_ID_MARK) {
+                // 绝大多数行不含会话 id：走免分配的字节比较快路径。
+                let s_hit = s.contains(src_id);
+                let t_hit = t.contains(tgt_id);
+                let same = if !s_hit && !t_hit {
+                    s == t
+                } else {
+                    s.replace(src_id, SELF_ID_MARK) == t.replace(tgt_id, SELF_ID_MARK)
+                };
+                if !same {
                     return Ok(BodyRelation::Diverge);
                 }
             }
@@ -1420,6 +1429,10 @@ fn overwrite_body_from(src: &Path, src_id: &str, tgt: &Path, tgt_id: &str) -> Re
 }
 
 /// 把源行的可变字段刷到目标副本行上（**不动 id / user_id / deleted_at**）。
+///
+/// 时间字段口径与 [`override_value`] / `unify` 一致：**继承源值**而不是写成本机
+/// 同步时刻。`last_activity_at`（客户端按它排「最后活动」）必须一起刷 ——
+/// 早先只写了 `updated_at`，副本的最后活动时间一直停在旧值，跨账号排序/筛选会漂。
 fn update_copy_row(
     conn: &Connection,
     source: &[(String, SqlValue)],
@@ -1427,10 +1440,26 @@ fn update_copy_row(
     target_uid: &str,
     now: i64,
 ) -> Result<(), String> {
-    // 只刷「内容相关」的字段：标题跟着内容走，时间是这次写入的时间。
+    let src_time = |col: &str| -> Option<i64> {
+        source.iter().find(|(name, _)| name == col).and_then(|(_, v)| match v {
+            SqlValue::Integer(t) if *t > 0 => Some(*t),
+            _ => None,
+        })
+    };
+    let updated_at = src_time("updated_at").unwrap_or(now);
+    let last_activity_at = src_time("last_activity_at").unwrap_or(updated_at);
+    let has_last_activity = target_columns(conn)
+        .map(|cols| cols.iter().any(|c| c == "last_activity_at"))
+        .unwrap_or(false);
+
+    // 只刷「内容相关」的字段：标题跟着内容走，时间跟源副本走。
     // ⚠️ 不刷 cwd —— 目标副本的正文就放在它自己的工作区目录里，改 cwd 会让它找不到正文。
     let mut sets: Vec<String> = vec!["updated_at = ?1".to_string()];
-    let mut vals: Vec<SqlValue> = vec![SqlValue::Integer(now)];
+    let mut vals: Vec<SqlValue> = vec![SqlValue::Integer(updated_at)];
+    if has_last_activity {
+        sets.push(format!("last_activity_at = ?{}", vals.len() + 1));
+        vals.push(SqlValue::Integer(last_activity_at));
+    }
     for col in ["title", "custom_title", "model"] {
         if let Some((_, v)) = source.iter().find(|(name, _)| name == col) {
             sets.push(format!("{col} = ?{}", vals.len() + 1));
@@ -1476,6 +1505,7 @@ fn refresh_linked_copies(
     now: i64,
     backup_dir: &Path,
     done: &mut Vec<(PathBuf, PathBuf)>,
+    progress: Option<&(dyn Fn(usize, usize) + Sync)>,
 ) -> (Vec<Value>, Vec<Value>, Vec<Value>, usize) {
     let mut refreshed: Vec<Value> = Vec::new();
     // ⚠️ `skipped` 只放**真问题**（分歧 / 正文缺失 / 读失败）。
@@ -1484,19 +1514,38 @@ fn refresh_linked_copies(
     let mut skipped: Vec<Value> = Vec::new();
     let mut diverged: Vec<Value> = Vec::new();
     let mut same = 0usize;
-    for p in pairs {
+    if pairs.is_empty() {
+        return (refreshed, skipped, diverged, same);
+    }
+    // 读盘比对是切号最重的一环（几份上百 MB 的正文），并行算完再顺序写：
+    // 写阶段（备份 / 覆盖 / 改库行）保持单线程，顺序确定、失败回滚语义不变。
+    let total = pairs.len();
+    let compared_done = std::sync::atomic::AtomicUsize::new(0);
+    let checks: Vec<Result<(PathBuf, BodyRelation), (PathBuf, String)>> =
+        workbuddy_source::parallel_map(pairs, |p| {
+            let tgt_path = target_body_path(&p.src_path, &p.tgt_cid);
+            let res = if !tgt_path.is_file() {
+                Err((
+                    tgt_path.clone(),
+                    "目标副本正文不在磁盘上，未做内容同步".to_string(),
+                ))
+            } else {
+                match body_relation(&p.src_path, &p.src_cid, &tgt_path, &p.tgt_cid) {
+                    Ok(rel) => Ok((tgt_path.clone(), rel)),
+                    Err(e) => Err((tgt_path.clone(), e)),
+                }
+            };
+            if let Some(cb) = progress {
+                let n = compared_done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                cb(n, total);
+            }
+            res
+        });
+    for (idx, p) in pairs.iter().enumerate() {
         let (src_cid, src_title, src_path, tgt_cid) = (&p.src_cid, &p.src_title, &p.src_path, &p.tgt_cid);
-        let tgt_path = target_body_path(src_path, tgt_cid);
-        if !tgt_path.is_file() {
-            skipped.push(json!({
-                "id": src_cid, "title": src_title, "targetSessionId": tgt_cid,
-                "reason": "目标副本正文不在磁盘上，未做内容同步",
-            }));
-            continue;
-        }
-        let relation = match body_relation(src_path, src_cid, &tgt_path, tgt_cid) {
-            Ok(r) => r,
-            Err(e) => {
+        let (tgt_path, relation) = match &checks[idx] {
+            Ok((path, rel)) => (path.clone(), *rel),
+            Err((_, e)) => {
                 skipped.push(json!({
                     "id": src_cid, "title": src_title, "targetSessionId": tgt_cid, "reason": e,
                 }));
@@ -2643,6 +2692,14 @@ fn plan_links(
 /// （`done_rows` / `done_files`）撤掉本次**全部**写入 —— 不会留下「复制了一半」的
 /// 账号组合，也不会留下指向不存在副本的关联成员。
 pub fn link_all(opt: LinkOptions) -> Result<Value, String> {
+    link_all_with_progress(opt, None)
+}
+
+/// [`link_all`] 的带进度版本：`progress(0~100, 中文阶段说明)` 供切换弹窗显示百分比。
+pub fn link_all_with_progress(
+    opt: LinkOptions,
+    progress: Option<&(dyn Fn(u8, &str) + Sync)>,
+) -> Result<Value, String> {
     let db = db_path();
     assert_not_edge_sync(&db)?;
     if opt.require_closed && workbuddy_switch::is_running() {
@@ -2652,14 +2709,22 @@ pub fn link_all(opt: LinkOptions) -> Result<Value, String> {
                 .to_string(),
         );
     }
+    let tick = |pct: u8, label: &str| {
+        if let Some(cb) = progress {
+            cb(pct, label);
+        }
+    };
+    tick(2, "读取会话库");
 
     let all = workbuddy_source::list_sessions()?;
+    tick(12, "规划同步范围");
 
     let mut uids = link_target_uids(&all);
     // 指定了目标账号（切号勾选）就只对它一个同步 —— 别的账号一个字节都不碰。
     if let Some(t) = &opt.target_uid {
         uids.retain(|u| u == t);
         if uids.is_empty() {
+            tick(100, "没有需要同步的账号");
             return Ok(json!({
                 "ok": true,
                 "notNeeded": true,
@@ -2669,6 +2734,7 @@ pub fn link_all(opt: LinkOptions) -> Result<Value, String> {
         }
     }
     if uids.len() < 2 && opt.target_uid.is_none() {
+        tick(100, "没有可互通的对方");
         return Ok(json!({
             "ok": true,
             "notNeeded": true,
@@ -2802,6 +2868,7 @@ pub fn link_all(opt: LinkOptions) -> Result<Value, String> {
             "storePath": links_file().to_string_lossy(),
         }));
     }
+    tick(22, "写入会话副本");
 
     let backup = backup_db("link-all")?;
     let conn = open_rw(&db)?;
@@ -2832,6 +2899,7 @@ pub fn link_all(opt: LinkOptions) -> Result<Value, String> {
                 now,
             );
         }
+        let mut copied_done = 0usize;
         for ((src, dst), items) in &plan {
             let (c, s) = write_copies(
                 &conn,
@@ -2849,6 +2917,11 @@ pub fn link_all(opt: LinkOptions) -> Result<Value, String> {
             )?;
             // 先计数再 move（`extend` 会把 c 吃掉）。
             *per_target.entry(dst.clone()).or_insert(0) += c.len();
+            copied_done += c.len();
+            tick(
+                (25 + (copied_done * 25 / planned.max(1))) as u8,
+                "复制会话副本",
+            );
             copied.extend(c);
             skipped.extend(s);
         }
@@ -2861,6 +2934,14 @@ pub fn link_all(opt: LinkOptions) -> Result<Value, String> {
             )
             .join(format!("wb_bodies_link_{stamp}"));
             let target_uid = opt.target_uid.clone().unwrap_or_default();
+            let refresh_progress = |done: usize, total: usize| {
+                let pct = if total > 0 {
+                    52 + (done * 40 / total) as u8
+                } else {
+                    92
+                };
+                tick(pct.min(92), "比对并同步已关联会话");
+            };
             let (r, rs, dv, sm) = refresh_linked_copies(
                 &conn,
                 &refresh_pairs,
@@ -2868,12 +2949,14 @@ pub fn link_all(opt: LinkOptions) -> Result<Value, String> {
                 now,
                 &dir,
                 &mut done_bodies,
+                Some(&refresh_progress),
             );
             refreshed = r;
             refresh_skipped = rs;
             diverged = dv;
             refresh_same = sm;
         }
+        tick(96, "保存关联记录");
         save_links(&store)?;
         Ok(())
     })();
@@ -2908,6 +2991,7 @@ pub fn link_all(opt: LinkOptions) -> Result<Value, String> {
             json!({ "uid": uid, "label": workbuddy_accounts::label_for(uid), "count": n })
         })
         .collect();
+    tick(100, "会话同步完成");
 
     Ok(json!({
         "ok": true,

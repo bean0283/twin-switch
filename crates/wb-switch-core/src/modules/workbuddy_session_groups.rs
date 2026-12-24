@@ -268,6 +268,12 @@ fn collect() -> Result<(Vec<Group>, Vec<(String, String)>), String> {
 /// `force = true` ⇒ 会话列表走 [`workbuddy_source::list_sessions_forced`]，
 /// **忽略体积/成员数上限真的逐行比对**（用户手动点了「强制比对」才走这条）。
 fn collect_opt(force: bool) -> Result<(Vec<Group>, Vec<(String, String)>), String> {
+    // 整轮装配共用一份文件指纹备忘：`list_sessions` 里的同标题簇标注与下面
+    // 关联组的补齐比对会反复问同一批正文的 len/mtime，同一次装配里只 stat 一次。
+    workbuddy_source::with_meta_memo(|| collect_opt_inner(force))
+}
+
+fn collect_opt_inner(force: bool) -> Result<(Vec<Group>, Vec<(String, String)>), String> {
     let trace = std::env::var("WB_GROUPS_TRACE").as_deref() == Ok("1");
     let t0 = std::time::Instant::now();
     let all = if force {
@@ -675,28 +681,33 @@ pub fn groups_for(keys: &[String]) -> Result<Vec<Value>, String> {
     groups_for_opt(keys, false)
 }
 
-/// 对这些组的成员做一次**真读盘**的比对，并把结论落盘。
-///
-/// 返回 `(成功比对的份数, 因超限跳过的字节数)`。
-///
-/// - 只碰传入的组，不重扫整个会话库（`list_sessions_forced` 会读全部会话，几万个文件）
-/// - 有总字节上限：超了就跳过剩下的，界面按 `newestByTimeSessionId` 兜底
-/// - 跳过不等于「一致」：跳过的成员结论仍然是「未比对」，绝不冒充
-pub fn force_compare(keys: &[String]) -> (usize, u64) {
-    /// 一次最多读多少字节：本机四份 288 MB 的组约 1.2 GB，留一倍余量。
-    const MAX_BYTES: u64 = 3_000_000_000;
+/// 一次最多读多少字节：本机四份 288 MB 的组约 1.2 GB，留一倍余量。
+const COMPARE_MAX_BYTES: u64 = 3_000_000_000;
 
-    let want: std::collections::HashSet<&str> = keys.iter().map(String::as_str).collect();
-    // 强制比对的口径跟随设置（用户已确认：设置选快速，强制比对也走快速）。
-    let fast = workbuddy_source::settings_compare_mode_is_fast();
-    let Ok((groups, _)) = collect() else {
-        return (0, 0);
-    };
-    let mut values: Vec<workbuddy_source::StampRecord> = Vec::new();
+/// 一个待真读盘比对的成员。
+struct StampTask {
+    cid: String,
+    path: std::path::PathBuf,
+    /// 整组 id（归一化时要把组内所有副本 id 都换成同一标记）。
+    group_ids: std::sync::Arc<Vec<String>>,
+}
+
+/// 收集目标组的待比对成员；按总字节上限截断（超限部分计入 skipped）。
+fn stamp_tasks(
+    groups: &[Group],
+    want: &HashSet<&str>,
+) -> (Vec<StampTask>, u64) {
+    let mut tasks: Vec<StampTask> = Vec::new();
     let mut used: u64 = 0;
-    let mut skipped_bytes: u64 = 0;
-
+    let mut skipped: u64 = 0;
     for g in groups.iter().filter(|g| want.contains(g.key.as_str())) {
+        let group_ids: std::sync::Arc<Vec<String>> = std::sync::Arc::new(
+            g.members
+                .iter()
+                .map(|m| m.cid().to_string())
+                .filter(|cid| !cid.is_empty())
+                .collect(),
+        );
         for m in &g.members {
             let cid = m.cid();
             if cid.is_empty() || !m.has_body() {
@@ -706,44 +717,165 @@ pub fn force_compare(keys: &[String]) -> (usize, u64) {
                 continue;
             };
             let size = std::fs::metadata(&path).map(|md| md.len()).unwrap_or(0);
-            if used + size > MAX_BYTES {
-                skipped_bytes += size;
+            if used + size > COMPARE_MAX_BYTES {
+                skipped += size;
                 continue;
             }
             used += size;
-            let ids = [cid.to_string()];
-            if fast {
-                // 快速口径：一次读盘算全行+提问两种口径（落盘后复用路径都能命中）。
-                if let Some((lines, digest, q_lines, q_digest)) =
-                    workbuddy_source::stamp_both(&path, &ids)
-                {
-                    values.push(workbuddy_source::StampRecord {
-                        id: cid.to_string(),
-                        path,
-                        lines,
-                        digest,
-                        q_lines: Some(q_lines),
-                        q_digest: Some(q_digest),
-                    });
-                }
-            } else if let Some((lines, digest)) = workbuddy_source::content_stamp(&path, &ids) {
-                values.push(workbuddy_source::StampRecord {
-                    id: cid.to_string(),
-                    path,
+            tasks.push(StampTask {
+                cid: cid.to_string(),
+                path,
+                group_ids: group_ids.clone(),
+            });
+        }
+    }
+    (tasks, skipped)
+}
+
+/// 并行算完所有任务的摘要并落盘；`progress(done, total)` 每完成一份回调一次。
+fn run_stamp_tasks(
+    tasks: &[StampTask],
+    fast: bool,
+    progress: &(dyn Fn(usize, usize) + Sync),
+) -> Vec<workbuddy_source::StampRecord> {
+    let total = tasks.len();
+    let done = std::sync::atomic::AtomicUsize::new(0);
+    let stamps = workbuddy_source::parallel_map(tasks, |t| {
+        let rec = if fast {
+            // 快速口径：一次读盘算全行+提问两种口径（落盘后复用路径都能命中）。
+            workbuddy_source::stamp_both(&t.path, &t.group_ids).map(
+                |(lines, digest, q_lines, q_digest)| workbuddy_source::StampRecord {
+                    id: t.cid.clone(),
+                    path: t.path.clone(),
+                    lines,
+                    digest,
+                    q_lines: Some(q_lines),
+                    q_digest: Some(q_digest),
+                },
+            )
+        } else {
+            workbuddy_source::content_stamp(&t.path, &t.group_ids).map(|(lines, digest)| {
+                workbuddy_source::StampRecord {
+                    id: t.cid.clone(),
+                    path: t.path.clone(),
                     lines,
                     digest,
                     q_lines: None,
                     q_digest: None,
-                });
-            }
-        }
+                }
+            })
+        };
+        let n = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        progress(n, total);
+        rec
+    });
+    stamps.into_iter().flatten().collect()
+}
+
+/// 对这些组的成员做一次**真读盘**的比对，并把结论落盘。
+///
+/// 返回 `(成功比对的份数, 因超限跳过的字节数)`。
+///
+/// - 只碰传入的组，不重扫整个会话库（`list_sessions_forced` 会读全部会话，几万个文件）
+/// - 有总字节上限：超了就跳过剩下的，界面按 `newestByTimeSessionId` 兜底
+/// - 跳过不等于「一致」：跳过的成员结论仍然是「未比对」，绝不冒充
+pub fn force_compare(keys: &[String]) -> (usize, u64) {
+    if keys.is_empty() {
+        return (0, 0);
     }
+    let want: std::collections::HashSet<&str> = keys.iter().map(String::as_str).collect();
+    // 强制比对的口径跟随设置（用户已确认：设置选快速，强制比对也走快速）。
+    let fast = workbuddy_source::settings_compare_mode_is_fast();
+    let Ok((groups, _)) = collect() else {
+        return (0, 0);
+    };
+    let (tasks, skipped_bytes) = stamp_tasks(&groups, &want);
+    let values = run_stamp_tasks(&tasks, fast, &|_, _| {});
     let n = if values.is_empty() {
         0
     } else {
         workbuddy_source::mark_compared(&values)
     };
     (n, skipped_bytes)
+}
+
+/// 强制比对 + 取明细的**单次装配**版本（切号分歧弹窗用）。
+///
+/// 旧实现是 `force_compare`（内部 collect 一次）再 `groups_for`（再 collect 一次），
+/// 等于切一次号把整张会话库扫两遍。这里只 collect 一次；读完摘要后仅对目标组
+/// 就地重新标注关系（摘要已进缓存，零额外读盘）。
+///
+/// `progress(done, total)` 每读完一份正文回调一次，供界面展示百分比。
+pub fn compare_groups_with_progress(
+    keys: &[String],
+    progress: &(dyn Fn(usize, usize) + Sync),
+) -> Result<(usize, u64, Vec<Value>), String> {
+    if keys.is_empty() {
+        return Ok((0, 0, Vec::new()));
+    }
+    let want: std::collections::HashSet<&str> = keys.iter().map(String::as_str).collect();
+    let fast = workbuddy_source::settings_compare_mode_is_fast();
+    let (mut groups, accounts) = collect()?;
+    let targets: Vec<usize> = groups
+        .iter()
+        .enumerate()
+        .filter(|(_, g)| want.contains(g.key.as_str()))
+        .map(|(i, _)| i)
+        .collect();
+    let (tasks, skipped_bytes) = stamp_tasks(&groups, &want);
+    progress(0, tasks.len());
+    let values = run_stamp_tasks(&tasks, fast, progress);
+    let compared = if values.is_empty() {
+        0
+    } else {
+        workbuddy_source::mark_compared(&values)
+    };
+
+    let has_dup_target = targets
+        .iter()
+        .any(|&i| groups[i].group_id.is_none());
+    // `dup:` 组的关系由同标题全簇决定，就地重标不等于整体重装；保留旧行为：
+    // 仅当目标里真有这种组时才再 collect 一次（切号分歧永远是 `link:` 组，不会走到）。
+    let fresh = if has_dup_target { collect().ok() } else { None };
+    let mut built: HashMap<String, Value> = HashMap::new();
+    for &gi in &targets {
+        if groups[gi].group_id.is_some() {
+            annotate_group_members(&mut groups[gi], fast);
+            built.insert(groups[gi].key.clone(), group_payload(&groups[gi], &accounts));
+        }
+    }
+    if let Some((fresh_groups, fresh_accounts)) = fresh {
+        for g in fresh_groups
+            .iter()
+            .filter(|g| want.contains(g.key.as_str()) && g.group_id.is_none())
+        {
+            built.insert(g.key.clone(), group_payload(g, &fresh_accounts));
+        }
+    }
+    let out: Vec<Value> = targets
+        .iter()
+        .filter_map(|&gi| built.remove(&groups[gi].key))
+        .collect();
+    Ok((compared, skipped_bytes, out))
+}
+
+/// 目标组的成员摘要已在缓存里：就地重新标注关系，不碰磁盘。
+fn annotate_group_members(g: &mut Group, fast: bool) {
+    let had: Vec<bool> = g.members.iter().map(|m| m.session.is_some()).collect();
+    let mut sessions: Vec<WbSession> = g
+        .members
+        .iter_mut()
+        .filter_map(|m| m.session.take())
+        .collect();
+    if sessions.len() >= 2 {
+        workbuddy_source::annotate_sessions_group(&mut sessions, false, fast);
+    }
+    let mut iter = sessions.into_iter();
+    for (m, had) in g.members.iter_mut().zip(had) {
+        if had {
+            m.session = iter.next();
+        }
+    }
 }
 
 /// [`groups_for`] 的**强制比对**版本：先把这些组的成员逐份读回算摘要并落盘，再取明细。
@@ -760,7 +892,8 @@ pub fn groups_for_opt(keys: &[String], force: bool) -> Result<Vec<Value>, String
         return Ok(Vec::new());
     }
     if force {
-        let _ = force_compare(keys);
+        let (_, _, groups) = compare_groups_with_progress(keys, &|_, _| {})?;
+        return Ok(groups);
     }
     let want: std::collections::HashSet<&str> = keys.iter().map(String::as_str).collect();
     let (groups, accounts) = collect()?;

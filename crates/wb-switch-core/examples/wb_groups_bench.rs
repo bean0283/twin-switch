@@ -21,23 +21,26 @@ fn main() {
         ids.len()
     );
 
-    // 旧实现复刻：对每个 id 都走一遍目录（修复前的真实成本）
-    let t0 = Instant::now();
-    let mut hit_old = 0usize;
-    for id in &ids {
-        if old_find_jsonl(id).is_some() {
-            hit_old += 1;
+    // 旧实现复刻：对每个 id 都走一遍目录（修复前的真实成本）。
+    // ⚠️ 默认跳过：本机 3177 次全目录 walk 会制造几分钟的磁盘风暴，把后面的
+    // 新实现测量一起拖慢（尤其带实时杀软时）。要对比旧实现就设 `WB_BENCH_OLD=1`。
+    if std::env::var("WB_BENCH_OLD").as_deref() == Ok("1") {
+        let t0 = Instant::now();
+        let mut hit_old = 0usize;
+        for id in &ids {
+            if old_find_jsonl(id).is_some() {
+                hit_old += 1;
+            }
         }
+        println!(
+            "[2] find_jsonl × {}（旧·逐目录 walk）: {:>10.1?}  (命中 {})",
+            ids.len(),
+            t0.elapsed(),
+            hit_old
+        );
     }
-    let t_old = t0.elapsed();
-    println!(
-        "[2] find_jsonl × {}（旧·逐目录 walk）: {:>10.1?}  (命中 {})",
-        ids.len(),
-        t_old,
-        hit_old
-    );
 
-    // 新实现：第一次调用建索引，之后查表（含命中 is_file 校验）
+    // 新实现：查表（命中带指纹）
     let t0 = Instant::now();
     let mut hit_new = 0usize;
     for id in &ids {
@@ -47,11 +50,10 @@ fn main() {
     }
     let t_new = t0.elapsed();
     println!(
-        "[3] find_jsonl × {}（新·索引查表）  : {:>10.1?}  (命中 {})  —— 提升约 {:.0}×",
+        "[3] find_jsonl × {}（新·索引查表）  : {:>10.1?}  (命中 {})",
         ids.len(),
         t_new,
-        hit_new,
-        t_old.as_secs_f64() / t_new.as_secs_f64().max(1e-9)
+        hit_new
     );
 
     // 热索引下再来一次 e2e（模拟「刷新」）

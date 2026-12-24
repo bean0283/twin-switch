@@ -12,12 +12,45 @@
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::modules::config::{now_ms, store_dir};
 use crate::modules::{process_list, settings};
 use crate::modules::workbuddy_auth;
 use crate::modules::workbuddy_vault;
+
+/// 同一时刻只允许一个切换 / 收尾 / 回滚在跑。
+///
+/// 界面已禁用按钮，但命令可能被并发入口（快捷键、重放、另一个窗口）再次触发；
+/// 后端这道闸是最后防线：第二个请求直接拒绝，绝不出现两个线程交错杀进程/写登录态。
+static SWITCH_BUSY: AtomicBool = AtomicBool::new(false);
+
+struct SwitchBusyGuard;
+
+impl SwitchBusyGuard {
+    fn acquire() -> Result<Self, String> {
+        SWITCH_BUSY
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .map_err(|_| "已有切换操作正在进行中，请等待当前操作完成".to_string())?;
+        Ok(SwitchBusyGuard)
+    }
+}
+
+impl Drop for SwitchBusyGuard {
+    fn drop(&mut self) {
+        SWITCH_BUSY.store(false, Ordering::SeqCst);
+    }
+}
+
+/// 是否有切换 / 收尾 / 回滚正在进行中。
+///
+/// 给窗口层用：切换中是「登录态已改写、会话同步/客户端拉起还没完成」的半截状态，
+/// 此时关窗（哪怕是隐藏到托盘）会让用户以为操作被中断，也让托盘入口在之后
+/// 重新切回这个半截状态。窗口层据此拦截关闭并提示「切换进行中」。
+pub fn switch_in_progress() -> bool {
+    SWITCH_BUSY.load(Ordering::SeqCst)
+}
 
 // ---------------------------------------------------------------------------
 // 进程
@@ -291,6 +324,20 @@ pub fn switch_to(
     relaunch: bool,
     sessions: Option<SessionSelection>,
 ) -> Result<Value, String> {
+    switch_to_with_progress(id, relaunch, sessions, &|_, _| {})
+}
+
+/// [`switch_to`] 的带进度版本：`progress(0~100, 中文阶段说明)`，供界面显示实时百分比。
+///
+/// 阶段划分按实际耗时权重给：杀客户端（最多 20s）与会话比对/复制是大头。
+pub fn switch_to_with_progress(
+    id: &str,
+    relaunch: bool,
+    sessions: Option<SessionSelection>,
+    progress: &(dyn Fn(u8, &str) + Sync),
+) -> Result<Value, String> {
+    let _busy = SwitchBusyGuard::acquire()?;
+    progress(2, "准备切换");
     let acc = workbuddy_vault::find_account(id)
         .ok_or_else(|| format!("账号不存在：{id}"))?;
     if crate::modules::workbuddy_auth::secret_value(&acc, "access_token").is_none() {
@@ -317,9 +364,11 @@ pub fn switch_to(
     };
 
     // 1) 备份当前登录态（可能没有登录态 → None）
+    progress(5, "备份当前登录态");
     let backup = workbuddy_auth::backup_auth_file();
 
     // 2) 结束客户端并等待退出（反复重试；区分「杀不掉」与「被更新器拉起来」）
+    progress(8, "正在退出 WorkBuddy 客户端");
     let quit = quit_client(20_000);
     if !quit.ok {
         return Err(format!(
@@ -331,6 +380,7 @@ pub fn switch_to(
     let killed = quit.killed;
 
     // 3) 写登录态
+    progress(34, "写入登录态");
     if let Err(e) = workbuddy_auth::write_account_to_auth_file(&acc) {
         // 写失败：立刻用备份还原，不让用户停在「登录态被写坏」的状态
         if let Some(b) = &backup {
@@ -340,6 +390,7 @@ pub fn switch_to(
     }
 
     // 4) 写后校验：当前 uid 必须是目标
+    progress(40, "校验登录态");
     let now_uid = workbuddy_auth::current_uid();
     if !target_uid.is_empty() && now_uid.as_deref() != Some(target_uid.as_str()) {
         if let Some(b) = &backup {
@@ -361,6 +412,7 @@ pub fn switch_to(
     //    没有源账号 / 目标已有同款）在界面上一模一样，用户只能靠猜。
     //    现在开关状态与两个 uid 一并回传，界面上写清楚「为什么没同步」。
     let automation_enabled = settings::sync_workbuddy_automations();
+    progress(44, "同步定时任务");
     // 目标账号已有同一个任务时：`skip`（跳过，默认）/ `overwrite`（用源内容覆盖）。
     // 真正的分支判定在 `workbuddy_automations::sync_owner_with_mode` 里 —— 两种模式
     // 共用同一套「同一个任务」的判定键（name + 等价 rrule，不比 prompt），这里只负责传模式、
@@ -422,12 +474,17 @@ pub fn switch_to(
     });
     let skip_all = sessions.as_ref().map(|s| s.mode == "none").unwrap_or(false);
 
+    progress(52, "同步会话内容");
+    let link_progress = |sub: u8, label: &str| {
+        let pct = (52u16 + (sub as u16 * 36 / 100)).min(89) as u8;
+        progress(pct, label);
+    };
     let session_link = if let Some(ids) = selected {
         // ⚠️ 勾了但一条都没勾上 = 用户就是不想同步，不是「同步失败」。
         if ids.is_empty() {
             json!({ "ok": true, "notNeeded": true, "reason": "本次切换没有勾选任何会话" })
         } else {
-            match crate::modules::workbuddy_sessions::link_all(
+            match crate::modules::workbuddy_sessions::link_all_with_progress(
                 crate::modules::workbuddy_sessions::LinkOptions {
                     require_closed: false,
                     copy_missing: true,
@@ -437,6 +494,7 @@ pub fn switch_to(
                     // 勾选的「已关联」会话要把内容同步过去 —— 这正是「切号自动同步」。
                     refresh_linked: true,
                 },
+                Some(&link_progress),
             ) {
                 Ok(v) => v,
                 Err(e) => json!({ "ok": false, "error": e, "selectedCount": ids.len() }),
@@ -447,8 +505,9 @@ pub fn switch_to(
     } else if settings::auto_link_workbuddy_sessions() {
         let since = settings::wb_link_since();
         let first = since <= 0;
-        match crate::modules::workbuddy_sessions::link_all(
+        match crate::modules::workbuddy_sessions::link_all_with_progress(
             crate::modules::workbuddy_sessions::LinkOptions::new(false, !first, since),
+            Some(&link_progress),
         ) {
             Ok(mut v) => {
                 // 成功才推进起点（失败时下次还会重试这批，不会漏）。
@@ -493,6 +552,7 @@ pub fn switch_to(
     let diverged_keys = diverged_group_keys(&session_link);
     let mut divergence: Vec<Value> = Vec::new();
     let mut restart_deferred = false;
+    progress(90, "检查会话差异");
     if relaunch && !diverged_keys.is_empty() {
         // ⚠️ **不在切换路径上强制比对**：实测 4 份 × 288 MB 要 34 秒（2026-11-02 本机），
         // 卡在这里用户只会以为程序挂了。改用「按修改时间给默认值（后端已算好
@@ -515,6 +575,7 @@ pub fn switch_to(
     // 光看「进程起来了」不够 —— 这里复查真正落盘的 uid。
     let mut reverted_to: Option<String> = None;
     if relaunch && !restart_deferred {
+        progress(95, "启动 WorkBuddy 客户端");
         // ⚠️ 用 `launch_and_wait` 而不是 `launch`：`spawn` 成功只代表命令发出去了。
         // 客户端刚被强杀时单实例锁没释放，新进程会**立刻退出**，而 `launch` 仍返回 Ok ⇒
         // 界面报「切换成功、客户端已重启」，用户看到的却是旧窗口/没窗口
@@ -534,6 +595,7 @@ pub fn switch_to(
         }
     }
 
+    progress(100, if restart_deferred { "等待确认会话差异" } else { "切换完成" });
     Ok(json!({
         "ok": true,
         "accountId": id,
@@ -626,11 +688,31 @@ pub fn diverged_group_keys(session_link: &Value) -> Vec<String> {
 ///
 /// 每条独立成败：一份失败不影响其它份，也不影响启动 —— 用户至少能拿回客户端。
 pub fn finish_deferred(resolutions: &[SwitchResolution], relaunch: bool) -> Result<Value, String> {
+    finish_deferred_with_progress(resolutions, relaunch, &|_, _| {})
+}
+
+/// [`finish_deferred`] 的带进度版本：`progress(0~100, 阶段说明)`。
+pub fn finish_deferred_with_progress(
+    resolutions: &[SwitchResolution],
+    relaunch: bool,
+    progress: &(dyn Fn(u8, &str) + Sync),
+) -> Result<Value, String> {
+    let _busy = SwitchBusyGuard::acquire()?;
+    progress(2, "同步会话内容");
     let mut applied: Vec<Value> = Vec::new();
+    let valid: Vec<&SwitchResolution> = resolutions
+        .iter()
+        .filter(|r| !r.group_key.trim().is_empty() && !r.session_id.trim().is_empty())
+        .collect();
+    let total = valid.len().max(1);
+    let mut done = 0usize;
     for r in resolutions {
         if r.group_key.trim().is_empty() || r.session_id.trim().is_empty() {
             continue;
         }
+        let pct = (5 + (done * 65 / total)) as u8;
+        done += 1;
+        progress(pct, "同步会话内容");
         // 客户端此时是关的（切号时被推迟），所以 `close_client = false` 不会被拒。
         match crate::modules::workbuddy_session_groups::unify(&r.group_key, &r.session_id, false) {
             Ok(v) => applied.push(json!({
@@ -650,6 +732,7 @@ pub fn finish_deferred(resolutions: &[SwitchResolution], relaunch: bool) -> Resu
         }
     }
     // 与 `switch_to` 同一口径：`spawn` 成功 ≠ 客户端起来了（单实例锁未释放时会秒退）。
+    progress(78, "启动 WorkBuddy 客户端");
     let (relaunched, relaunch_error) = if relaunch {
         match launch_and_wait(15_000) {
             Ok(_) => (true, None),
@@ -660,6 +743,7 @@ pub fn finish_deferred(resolutions: &[SwitchResolution], relaunch: bool) -> Resu
     };
     // 清标记：走到这里客户端已经（尝试）启动，标记的使命结束。
     mark_pending_restart(false);
+    progress(100, "收尾完成");
     Ok(json!({
         "ok": true,
         "applied": applied,
@@ -680,6 +764,7 @@ pub struct SwitchResolution {
 
 /// 回滚到上一次切换前的登录态。
 pub fn rollback() -> Result<Value, String> {
+    let _busy = SwitchBusyGuard::acquire()?;
     let last = last_switch().ok_or_else(|| "没有可回滚的切换记录".to_string())?;
     let backup = last
         .get("backup")
@@ -742,7 +827,10 @@ fn merge_local_credentials(acc: Value, local: Option<&Value>, target_uid: &str) 
 }
 
 /// 账号记录里 access token 的到期时间（毫秒）；没有或信封解不出明文返回 `0`。
-fn token_exp_ms(acc: &Value) -> i64 {
+///
+/// `pub(crate)`：切号前的凭据健康门禁（`workbuddy_credits::switch_credential_gate`）
+/// 用同一口径判断 AT 是否过期，避免两处各算各的。
+pub(crate) fn token_exp_ms(acc: &Value) -> i64 {
     if let Some(ms) = acc.get("expiresAt").and_then(|v| v.as_i64()) {
         if ms > 0 {
             return crate::modules::jwt::normalize_ms(ms);

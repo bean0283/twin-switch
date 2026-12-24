@@ -49,7 +49,17 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => focus_main_window(app),
-            "quit" => app.exit(0),
+            "quit" => {
+                // 切换 / 收尾 / 回滚进行中：同样不允许退出（与窗口关闭拦截一致），
+                // 把主窗口叫回来并让界面提示「切换进行中」。
+                if wb_switch_core::modules::workbuddy_switch::switch_in_progress() {
+                    focus_main_window(app);
+                    use tauri::Emitter;
+                    let _ = app.emit("workbuddy-switch-close-blocked", ());
+                } else {
+                    app.exit(0);
+                }
+            }
             _ => {}
         })
         // ⚠️ 左键必须接 —— 不接的话单击/双击都是「点了没反应」（T67 的成因）
@@ -299,6 +309,15 @@ pub fn run() {
         // 点窗口关闭按钮：先记窗口几何（用户感知的「退出」时刻），再隐藏到托盘
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
+                // 切换 / 收尾 / 回滚进行中：**连隐藏都不做**，直接拦下并通知界面
+                // 提示「切换进行中」。此时登录态已改写、会话同步或客户端拉起还没
+                // 完成，关窗（隐藏到托盘）会让用户以为切换被中断，托盘也没有进度可看。
+                if wb_switch_core::modules::workbuddy_switch::switch_in_progress() {
+                    api.prevent_close();
+                    use tauri::Emitter;
+                    let _ = window.emit("workbuddy-switch-close-blocked", ());
+                    return;
+                }
                 window_state::save(window);
                 api.prevent_close();
                 let _ = window.hide();

@@ -1263,6 +1263,108 @@ async fn refresh_account_locked_seen(
     Ok((refreshed, why))
 }
 
+// ---------------------------------------------------------------------------
+// 切号前的凭据健康门禁
+// ---------------------------------------------------------------------------
+
+/// 切号前验证目标账号的 refresh_token 是否真的可用（在锁内真刷一次，落盘一体）。
+///
+/// 背景（2026-12-24 排查「武-5362 切过去弹回登录页」）：refresh_token 是一次性轮换的，
+/// 账号库里残留的若是**已被消费的旧代**，客户端启动时自刷会被上游判「令牌复用」而
+/// **吊销整个令族**（12153）—— 之后切号照写不误，客户端一启动就把身份注销、弹回
+/// 登录页，用户只看到「切换成功 → 回到登录页」，完全无从排查。
+///
+/// 为什么必须**真刷**而不是只读探活（2026-12-24 实测）：
+/// - access_token 是无状态 JWT，整族被吊销后 billing 接口照样放行（当天积分快照
+///   就是拿死账号的 AT 查成功的）—— 探 AT 判不出「客户端一启动就弹登录页」；
+/// - 客户端恢复会话时的自刷才是登录页的直接开关，自刷成功与否只取决于 RT；
+/// - 而刷新走 [`refresh_account_locked`]（门闩 + 落盘一体）：RT 活着 ⇒ 新代已落盘，
+///   切号写进登录态的就是最新一代，客户端启动自刷必成功；RT 死着 ⇒ 12153 就是
+///   吊销的实锤，拦下来比让用户撞一次登录页强。每次切号刷一次 = 客户端启动本来
+///   就要刷的那一次，只是把落盘点提前到了写登录态之前。
+///
+/// 放行条件（宁放行不误拦）：目标账号就是当前登录账号（客户端正拿着这批凭据在跑）、
+/// AT/RT 缺失或为加密信封（探不了，交给切号原流程）、传输失败、客户端占用、
+/// transport 退避、账号库异常 —— 都不拦。
+pub async fn switch_credential_gate(account_id: &str) -> Result<(), String> {
+    let base = workbuddy_vault::find_account(account_id)
+        .ok_or_else(|| format!("账号不存在：{account_id}"))?;
+    let uid = str_at(&base, "uid");
+
+    // 目标账号就是当前登录账号：客户端正拿着这批凭据在跑，自刷只会误伤，直接放行。
+    if !uid.is_empty()
+        && crate::modules::workbuddy_auth::current_uid().as_deref() == Some(uid.as_str())
+    {
+        return Ok(());
+    }
+    if str_at(&base, "access_token").is_empty() || str_at(&base, "refresh_token").is_empty() {
+        // 没有凭据 / RT 是加密信封（`str_at` 读不出明文）：探不了，交给切号原流程。
+        return Ok(());
+    }
+
+    // 备份里若有**严格更新一代**的凭据，本次切换会写备份代（见 `switch_to` 步骤 0.5），
+    // 账号库这枚旧 RT 判不了备份代的死活 —— 门禁让路，别拿账号库的旧代误拦。
+    if !uid.is_empty() {
+        if let Some(backup) = crate::modules::workbuddy_auth::latest_backup_for_uid(&uid) {
+            if super::workbuddy_switch::token_exp_ms(&backup)
+                > super::workbuddy_switch::token_exp_ms(&base) + 1000
+            {
+                return Ok(());
+            }
+        }
+    }
+
+    // 同一枚 RT 已在吊销 / 落盘丢失退避期内：不必再打一次服务端，直接拦。
+    let rt = str_at(&base, "refresh_token");
+    if let Some((until, kind)) = refresh_backoff_hit(&base, &rt, now_ms()) {
+        if kind != "transport" {
+            return Err(dead_credential_message(&base, &refresh_backoff_message(until, &kind)));
+        }
+        return Ok(());
+    }
+
+    // 锁内真刷（成功 ⇒ 新凭据已落盘，`switch_to` 重读账号库即得最新代）。
+    match refresh_account_locked(account_id).await {
+        Ok((_, None)) => Ok(()),
+        Ok((_, Some(why))) if is_revoked_refresh_failure(&why) => {
+            crate::modules::diag_log::warn(
+                "workbuddy-switch-gate",
+                format!("切号被拦：uid={uid} 刷新被判吊销：{why}"),
+            );
+            Err(dead_credential_message(&base, &why))
+        }
+        // 客户端占用 / 传输失败 / 退避中 / 账号库异常：不拦，交给切号原流程。
+        Ok((_, Some(_))) => Ok(()),
+        Err(_) => Ok(()),
+    }
+}
+
+/// 拦截时的用户文案：说清「为什么切不了、该怎么恢复、其他账号不受影响」。
+fn dead_credential_message(acc: &Value, reason: &str) -> String {
+    let name = {
+        let display = str_at(acc, "display_name");
+        let nick = str_at(acc, "nickname");
+        if !display.is_empty() {
+            display
+        } else if !nick.is_empty() {
+            nick
+        } else {
+            let uid = str_at(acc, "uid");
+            if uid.is_empty() {
+                str_at(acc, "id")
+            } else {
+                uid.chars().take(8).collect()
+            }
+        }
+    };
+    format!(
+        "账号「{name}」的登录凭据已被服务端吊销（{reason}），切上去客户端会立刻弹回登录页，\
+         本次已取消切换：未写登录态、未结束客户端，其他账号不受影响。\
+         请先在 WorkBuddy 客户端里重新登录这个账号，再用「扫码添加账号 / 导入当前登录态」更新本工具里的凭据，之后即可正常切换。"
+    )
+}
+
+
 /// 刷新成功后，若该账号正是本机客户端的当前登录账号，把新凭据同步进登录态文件。
 ///
 /// ⚠️ 为什么必须同步：客户端与账号库持有的是**同一枚**一次性 refresh_token ——

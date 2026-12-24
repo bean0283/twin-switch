@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { toast } from "sonner";
 import {
   AlertTriangle,
@@ -144,6 +145,8 @@ function WorkbuddyAccountCard({
   creditsLoading,
   viewMode,
   busy,
+  busyLabel,
+  locked,
   clientState,
   /**
    * 电源按钮：当前账号 = 直接启动客户端（不切号）；非当前账号 = 打开切号向导，
@@ -164,6 +167,10 @@ function WorkbuddyAccountCard({
   /** 卡片 / 紧凑列表（issue #34）。 */
   viewMode: "cards" | "list";
   busy: boolean;
+  /** 进行中的文案（如「切换中 42% · 同步会话内容」），给电源按钮做 title。 */
+  busyLabel?: string;
+  /** 有别的切换/导入/回滚在跑：电源按钮禁用，避免重复触发。 */
+  locked?: boolean;
   /** 客户端生命周期状态（页级，所有卡共用同一个客户端）。 */
   clientState: "stopped" | "starting" | "running";
   onSwitch: () => void;
@@ -190,19 +197,21 @@ function WorkbuddyAccountCard({
       <IconAction
         icon={<Power className="size-4" />}
         label={
-          acc.isCurrent && clientState !== "stopped"
-            ? clientState === "running"
-              ? "客户端运行中 · 当前登录账号"
-              : "客户端启动中 · 当前登录账号"
-            : acc.isCurrent
-              ? "启动客户端（当前登录账号）"
-              : "切换到这个账号"
+          busy && busyLabel
+            ? busyLabel
+            : acc.isCurrent && clientState !== "stopped"
+              ? clientState === "running"
+                ? "客户端运行中 · 当前登录账号"
+                : "客户端启动中 · 当前登录账号"
+              : acc.isCurrent
+                ? "启动客户端（当前登录账号）"
+                : "切换到这个账号"
         }
         // 「已启动」只亮在**当前登录账号**的卡上：这张卡就是客户端此刻生效的账号。
         // 客户端退出（含异常）后这张卡也回「未启动」，此时点按钮 = 仅启动客户端。
-        active={acc.isCurrent && clientState !== "stopped"}
-        // 启动中禁用：客户端半启动状态再点一次等于要求重复启动。
-        disabled={!acc.hasToken || clientState === "starting"}
+        active={acc.isCurrent && clientState !== "stopped" && !busy}
+        // 启动中/切换中禁用：半截状态再点一次等于要求重复启动或重复切换。
+        disabled={!acc.hasToken || clientState === "starting" || busy || !!locked}
         spinning={busy}
         onClick={onSwitch}
       />
@@ -266,6 +275,25 @@ function WorkbuddyAccountCard({
   );
 }
 
+/** 切换/收尾进度条：阶段文案 + 百分比（后端实时事件驱动）。 */
+function ProgressLine({ percent, label }: { percent: number; label: string }) {
+  const pct = Math.max(0, Math.min(100, Math.round(percent)));
+  return (
+    <div className="mt-3 space-y-1" role="status" aria-live="polite">
+      <div className="flex items-center justify-between text-xs text-muted-foreground">
+        <span className="truncate">{label || "进行中…"}</span>
+        <span className="ml-2 shrink-0 tabular-nums">{pct}%</span>
+      </div>
+      <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+        <div
+          className="h-full rounded-full bg-primary transition-[width] duration-300 ease-out"
+          style={{ width: `${pct}%` }}
+        />
+      </div>
+    </div>
+  );
+}
+
 export default function WorkbuddySwitchPage() {
   const [list, setList] = useState<WorkbuddyAccountList | null>(null);
 
@@ -283,6 +311,65 @@ export default function WorkbuddySwitchPage() {
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  /**
+   * 切换（含分歧收尾）进行中。
+   *
+   * 用途：按钮显示「进行中 X%」并禁用、弹窗禁止关闭、卡片电源键锁定。
+   * 后端另有一道互斥闸（`SWITCH_BUSY`）兜底并发入口，前端这层只负责观感与防误点。
+   */
+  const [switching, setSwitching] = useState(false);
+  /** 切换实时进度（后端 `workbuddy-switch-progress`）；`null` = 没有进行中的切换。 */
+  const [switchProgress, setSwitchProgress] = useState<{ percent: number; label: string } | null>(null);
+  /** 后台逐份比对的进度（后端 `workbuddy-compare-progress`）。 */
+  const [compareProgress, setCompareProgress] = useState<{
+    done: number;
+    total: number;
+    percent: number;
+  } | null>(null);
+  /** 同帧连点的锁（state 还没渲染出来时 `disabled` 拦不住第二次点击）。 */
+  const switchLock = useRef(false);
+  const finishLock = useRef(false);
+  const compareLock = useRef(false);
+
+  // 后端进度事件：切换与收尾共用 `workbuddy-switch-progress`（同一时刻只可能有一个在跑）。
+  useEffect(() => {
+    let disposed = false;
+    const offs: Array<() => void> = [];
+    const reg = <T,>(name: string, handler: (p: T) => void) => {
+      void listen<T>(name, (e) => {
+        if (!disposed) handler((e.payload ?? {}) as T);
+      })
+        .then((off) => {
+          if (disposed) off();
+          else offs.push(off);
+        })
+        .catch(() => {
+          /* 非 Tauri 环境（单测 / 浏览器预览）没有事件总线：静默忽略 */
+        });
+    };
+    reg<{ percent?: number; label?: string }>("workbuddy-switch-progress", (p) => {
+      const percent = Math.max(0, Math.min(100, Math.round(Number(p.percent) || 0)));
+      setSwitchProgress({ percent, label: String(p.label || "") });
+    });
+    reg<{ done?: number; total?: number; percent?: number }>("workbuddy-compare-progress", (p) => {
+      setCompareProgress({
+        done: Number(p.done) || 0,
+        total: Number(p.total) || 0,
+        percent: Math.max(0, Math.min(100, Math.round(Number(p.percent) || 0))),
+      });
+    });
+    // 窗口层拦下了关闭请求（切换中）：提示用户为什么关不掉。
+    reg<unknown>("workbuddy-switch-close-blocked", () => {
+      toast.info("切换进行中，暂时不能关闭窗口", {
+        id: "wb-switch-close-blocked",
+        description: "请等待当前切换完成（进度见切换窗口）",
+      });
+    });
+    return () => {
+      disposed = true;
+      offs.forEach((off) => off());
+    };
+  }, []);
 
   // 客户端生命周期（电源按钮的「已启动/启动中/未启动」）：轮询真实进程，
   // 切号成功后乐观置「启动中」，失败/进程消失自动回「未启动」。
@@ -512,8 +599,10 @@ export default function WorkbuddySwitchPage() {
    * **用户已经点过的组一律不动**。
    */
   const runCompare = async (groups: WbSessionGroup[]) => {
-    if (groups.length === 0) return;
+    if (groups.length === 0 || compareLock.current) return;
+    compareLock.current = true;
     setComparing(true);
+    setCompareProgress({ done: 0, total: groups.length, percent: 0 });
     try {
       const r = await api.workbuddySessionGroupCompare(groups.map((g) => g.key));
       const byKey = new Map(r.groups.map((g) => [g.key, g]));
@@ -530,7 +619,9 @@ export default function WorkbuddySwitchPage() {
     } catch {
       // 比对失败就维持「按修改时间」的结论，不打扰用户（它多数时候是对的）。
     } finally {
+      compareLock.current = false;
       setComparing(false);
+      setCompareProgress(null);
     }
   };
 
@@ -545,7 +636,11 @@ export default function WorkbuddySwitchPage() {
    * `resolutions` 为空 = 不改任何内容，只启动。
    */
   const finishDivergence = async (resolutions: { groupKey: string; sessionId: string }[]) => {
+    // 进行中不许重复触发（按钮已禁用，这里防同帧连点 / 关窗路径重入）。
+    if (finishLock.current) return;
+    finishLock.current = true;
     setFinishing(true);
+    setSwitchProgress({ percent: 0, label: "准备收尾" });
     try {
       const r = await api.workbuddySwitchFinish(resolutions, true);
       // 收尾是客户端唯一的启动时机（切换时后端推迟了）：拉起即乐观置「启动中」。
@@ -581,7 +676,9 @@ export default function WorkbuddySwitchPage() {
       // 启动没成功：电源按钮立即按真实进程状态回退（多半是「未启动」，可再点）。
       void clientLife.recheck();
     } finally {
+      finishLock.current = false;
       setFinishing(false);
+      setSwitchProgress(null);
     }
   };
 
@@ -626,7 +723,11 @@ export default function WorkbuddySwitchPage() {
 
   const runSwitch = async () => {
     const acc = switchTarget;
-    if (!acc) return;
+    // 进行中不许重复触发（按钮已禁用，这里防同帧连点 / 键盘回车重入）。
+    if (!acc || switchLock.current) return;
+    switchLock.current = true;
+    setSwitching(true);
+    setSwitchProgress({ percent: 0, label: "准备切换" });
     setBusyId(acc.id);
     try {
       // 勾选表 → 后端的同步范围。⚠️ 读不到清单（planError）时**不传**，
@@ -709,6 +810,9 @@ export default function WorkbuddySwitchPage() {
       // 切号失败：立即按真实进程状态回退电源按钮（客户端若还在跑就仍是「已启动」）。
       void clientLife.recheck();
     } finally {
+      switchLock.current = false;
+      setSwitching(false);
+      setSwitchProgress(null);
       setBusyId(null);
     }
   };
@@ -1333,6 +1437,12 @@ export default function WorkbuddySwitchPage() {
                   creditsLoading={creditsLoading}
                   viewMode={viewPrefs.view}
                   busy={busyId === acc.id}
+                  busyLabel={
+                    busyId === acc.id && switching
+                      ? `切换中${switchProgress ? ` ${switchProgress.percent}%` : ""}${switchProgress?.label ? ` · ${switchProgress.label}` : ""}`
+                      : undefined
+                  }
+                  locked={busyId !== null || switching || finishing}
                   clientState={clientLife.state}
                   onSwitch={() => powerAction(acc)}
                   onRename={() => {
@@ -1376,7 +1486,7 @@ export default function WorkbuddySwitchPage() {
           <CardContent>
             <Button variant="outline" onClick={() => void runRollback()} disabled={busyId !== null}>
               {busyId === "rollback" ? <Loader2 className="size-4 animate-spin" /> : <RotateCcw className="size-4" />}
-              回滚到上一次切换前
+              {busyId === "rollback" ? "回滚中…" : "回滚到上一次切换前"}
             </Button>
           </CardContent>
         </Card>
@@ -1386,6 +1496,8 @@ export default function WorkbuddySwitchPage() {
       <Dialog
         open={switchTarget !== null}
         onOpenChange={(o) => {
+          // 切换进行中禁止关闭（Esc / 点遮罩 / 右上角 X 都走这里）；关闭按钮也禁用。
+          if (!o && switching) return;
           if (!o) closeSwitch();
         }}
       >
@@ -1570,15 +1682,30 @@ export default function WorkbuddySwitchPage() {
               )}
             </div>
           )}
+          {switching ? (
+            <ProgressLine
+              percent={switchProgress?.percent ?? 0}
+              label={switchProgress?.label || "正在切换，请稍候…"}
+            />
+          ) : null}
           <DialogFooter>
-            <Button variant="ghost" onClick={closeSwitch}>
+            <Button variant="ghost" onClick={closeSwitch} disabled={switching}>
               关闭
             </Button>
             <Button
               onClick={() => void runSwitch()}
-              disabled={busyId !== null || !precheck?.hasToken || precheck?.alreadyCurrent}
+              disabled={
+                busyId !== null || switching || !precheck?.hasToken || precheck?.alreadyCurrent
+              }
             >
-              确认切换
+              {switching ? (
+                <>
+                  <Loader2 className="size-4 animate-spin" />
+                  切换中 {switchProgress?.percent ?? 0}%
+                </>
+              ) : (
+                "确认切换"
+              )}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -1646,8 +1773,12 @@ export default function WorkbuddySwitchPage() {
       <Dialog
         open={divergence !== null}
         onOpenChange={(o) => {
-          // 关窗也要把客户端拉起来 —— 否则 WorkBuddy 一直被晾着。
-          if (!o && !finishing) void finishDivergence([]);
+          // 收尾（同步 + 启动客户端）进行中禁止关窗：Esc / 点遮罩都不行。
+          if (!o) {
+            if (finishing) return;
+            // 关窗也要把客户端拉起来 —— 否则 WorkBuddy 一直被晾着。
+            void finishDivergence([]);
+          }
         }}
       >
         <DialogContent className="max-w-2xl">
@@ -1659,7 +1790,11 @@ export default function WorkbuddySwitchPage() {
             {comparing ? (
               <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
                 <Loader2 className="size-3 animate-spin" />
-                正在逐份重新比对内容（大文件可能要几十秒）—— 结论出来后会自动更新
+                正在逐份重新比对内容
+                {compareProgress
+                  ? `（${compareProgress.done}/${compareProgress.total} 份 · ${compareProgress.percent}%）`
+                  : ""}
+                （大文件可能要几十秒）—— 结论出来后会自动更新
               </div>
             ) : null}
             <DialogDescription className="space-y-2">
@@ -1741,13 +1876,19 @@ export default function WorkbuddySwitchPage() {
             ))}
           </div>
 
+          {finishing ? (
+            <ProgressLine
+              percent={switchProgress?.percent ?? 0}
+              label={switchProgress?.label || "正在同步并启动客户端…"}
+            />
+          ) : null}
           <DialogFooter>
             <Button
               variant="outline"
               disabled={finishing}
               onClick={() => void finishDivergence([])}
             >
-              不做改动，直接启动
+              {finishing ? "进行中" : "不做改动，直接启动"}
             </Button>
             <Button
               disabled={finishing}
@@ -1759,8 +1900,14 @@ export default function WorkbuddySwitchPage() {
                 )
               }
             >
-              {finishing ? <Loader2 className="size-4 animate-spin" /> : null}
-              按所选同步并启动
+              {finishing ? (
+                <>
+                  <Loader2 className="size-4 animate-spin" />
+                  进行中 {switchProgress?.percent ?? 0}%
+                </>
+              ) : (
+                "按所选同步并启动"
+              )}
             </Button>
           </DialogFooter>
         </DialogContent>

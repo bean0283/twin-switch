@@ -22,6 +22,50 @@ use std::path::{Path, PathBuf};
 use crate::modules::config::store_dir;
 use crate::modules::settings;
 
+/// 有界并行 `map`：按 CPU 核数（最多 8 路）分摊，结果顺序与输入一致。
+///
+/// 会话正文比对是「多份大文件各读各的」—— 顺序读 8 份 60 MB 要让用户等十几秒，
+/// 并行后每份各占一个核/一条 IO，墙钟时间接近单份。纯只读计算，不会改变结果语义。
+pub(crate) fn parallel_map<T, R>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R>
+where
+    T: Sync,
+    R: Send,
+{
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(8)
+        .min(items.len());
+    if workers <= 1 {
+        return items.iter().map(f).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let out: std::sync::Mutex<Vec<Option<R>>> =
+        std::sync::Mutex::new((0..items.len()).map(|_| None).collect());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if i >= items.len() {
+                    break;
+                }
+                let value = f(&items[i]);
+                if let Ok(mut guard) = out.lock() {
+                    guard[i] = Some(value);
+                }
+            });
+        }
+    });
+    out.into_inner()
+        .unwrap_or_else(|e| e.into_inner())
+        .into_iter()
+        .map(|v| v.expect("parallel_map 每项都应被填充"))
+        .collect()
+}
+
 /// WorkBuddy 数据根目录名（位于用户主目录下）。
 const WB_DIR_NAME: &str = ".workbuddy";
 
@@ -312,13 +356,9 @@ fn digest_cache() -> &'static std::sync::Mutex<DigestCache> {
 /// id 集用「排序后哈希」入键：组内顺序不影响归一化结果，避免仅仅换个顺序就 miss。
 fn cache_key(path: &std::path::Path, ids: &[String]) -> Option<String> {
     use std::hash::{Hash, Hasher};
-    let meta = std::fs::metadata(path).ok()?;
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+    // 统一走 `file_stamp`：一次装配里它带线程局部备忘（见 `with_meta_memo`），
+    // 同一份文件不会被摘要缓存键、落盘校验、登记各 stat 一遍。
+    let (len, mtime) = file_stamp(path)?;
     let mut ids_sorted: Vec<&str> = ids.iter().map(String::as_str).collect();
     ids_sorted.sort_unstable();
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -326,7 +366,7 @@ fn cache_key(path: &std::path::Path, ids: &[String]) -> Option<String> {
     Some(format!(
         "{}|{}|{}|{:x}",
         path.to_string_lossy(),
-        meta.len(),
+        len,
         mtime,
         h.finish()
     ))
@@ -887,7 +927,56 @@ fn verified_store_path() -> PathBuf {
     store_dir().join("workbuddy").join("verified-bodies.json")
 }
 
-fn file_stamp(path: &Path) -> Option<(u64, u128)> {
+// 一次装配内的文件指纹备忘（线程局部）。
+//
+// ## 为什么必须有
+//
+// 本机实测单次 `metadata` 约 1–2.5 ms（1200 份 jsonl 仅 stat 就要 1.2–3 秒）：
+// 大库 + 实时杀软扫描下，**每次 stat 都是实打实的成本**。而 `list_sessions`
+// 对同一份文件会反复问「长度/mtime」—— 摘要缓存键（`cache_key`）、同步回读校验、
+// 落盘记录复用、写回登记各一次，3175 个会话一轮就是上万次 stat（实测 24 秒）。
+//
+// ## 为什么按「一次装配」记忆是安全的
+//
+// 作用域只覆盖一次 `list_sessions`（毫秒~秒级的只读装配），结束即丢弃；
+// 下一次调用重新 stat。所以文件「刚被追写」最多影响本次装配的结论，下一次必然看到
+// 新指纹 —— 不会像带 TTL 的全局缓存那样把旧结论一直留着。`save_verified_at` 之后
+// 的文件指纹也走同一次 stat，不会拿装配前的值冒充。
+thread_local! {
+    static META_MEMO: std::cell::RefCell<
+        Option<std::collections::HashMap<PathBuf, Option<(u64, u128)>>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+struct MetaMemoGuard(bool);
+
+impl Drop for MetaMemoGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            META_MEMO.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
+        }
+    }
+}
+
+/// 在文件指纹备忘生效的作用域内执行 `f`（可嵌套；只有最外层负责建立/清理）。
+pub(crate) fn with_meta_memo<R>(f: impl FnOnce() -> R) -> R {
+    let guard = MetaMemoGuard(META_MEMO.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_some() {
+            false
+        } else {
+            *slot = Some(std::collections::HashMap::new());
+            true
+        }
+    }));
+    let out = f();
+    drop(guard);
+    out
+}
+
+fn stat_file(path: &Path) -> Option<(u64, u128)> {
     let meta = std::fs::metadata(path).ok()?;
     let mtime = meta
         .modified()
@@ -898,11 +987,66 @@ fn file_stamp(path: &Path) -> Option<(u64, u128)> {
     Some((meta.len(), mtime))
 }
 
+fn file_stamp(path: &Path) -> Option<(u64, u128)> {
+    META_MEMO.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        match slot.as_mut() {
+            Some(map) => *map
+                .entry(path.to_path_buf())
+                .or_insert_with(|| stat_file(path)),
+            None => stat_file(path),
+        }
+    })
+}
+
+/// 把索引里已知的文件指纹（目录枚举时带回的 len/mtime）喂给当前装配的备忘。
+///
+/// `list_sessions` 刚为每个会话从索引拿到指纹，紧接着 `annotate` 又要问同一批
+/// 文件的 `len/mtime`（摘要缓存键、回读校验、落盘复用）—— 把索引结果喂进备忘，
+/// 整轮装配就**一次 stat 都不用发**（本机 3000+ 次 stat 要 3–10 秒）。
+/// 指纹的时效与索引一致（≤ 5 秒），与 `has_body` / `body_bytes` 同一口径。
+fn seed_file_stamp(path: &Path, len: u64, mtime: u128) {
+    META_MEMO.with(|cell| {
+        if let Some(map) = cell.borrow_mut().as_mut() {
+            map.insert(path.to_path_buf(), Some((len, mtime)));
+        }
+    });
+}
+
+/// 落盘一份「会话 id → 已校验结论」时的原始文件读取（不走内存缓存）。
 fn load_verified_at(path: &Path) -> std::collections::HashMap<String, VerifiedEntry> {
     std::fs::read_to_string(path)
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_default()
+}
+
+/// 落盘结论的内存副本：整份 JSON 只解析一次，之后每次查询零 IO。
+///
+/// 为什么：`annotate_cluster` 对每个同标题簇都要查一次「有没有回读校验记录」和
+/// 「上次比对结论」；旧实现每簇 `read_to_string + serde_json::from_str` 一遍
+/// （store 可到 4000 条 ≈ 1 MB），几百个簇就是几百 MB 的重复解析（实测 annotate
+/// 段 24 秒里相当一部分花在这里）。写入（`save_verified_at`）直接刷新这份副本。
+///
+/// 缓存只保留**一份路径**（正常运行永远是 `verified_store_path()`）；测试用临时
+/// 路径各自写入时也会被 `save_verified_at` 同步替换，不会读到别的路径的旧数据。
+static VERIFIED_CACHE: std::sync::Mutex<
+    Option<(PathBuf, std::sync::Arc<std::collections::HashMap<String, VerifiedEntry>>)>,
+> = std::sync::Mutex::new(None);
+
+fn verified_shared(path: &Path) -> std::sync::Arc<std::collections::HashMap<String, VerifiedEntry>> {
+    if let Ok(guard) = VERIFIED_CACHE.lock() {
+        if let Some((p, map)) = guard.as_ref() {
+            if p == path {
+                return map.clone();
+            }
+        }
+    }
+    let map = std::sync::Arc::new(load_verified_at(path));
+    if let Ok(mut guard) = VERIFIED_CACHE.lock() {
+        *guard = Some((path.to_path_buf(), map.clone()));
+    }
+    map
 }
 
 /// 落盘结论的封顶条数。
@@ -926,12 +1070,19 @@ fn save_verified_at(path: &Path, map: &std::collections::HashMap<String, Verifie
         items.sort_by_key(|(_, e)| std::cmp::Reverse(e.at));
         items.truncate(VERIFIED_MAX_ENTRIES);
     }
-    let trimmed: std::collections::HashMap<&String, &VerifiedEntry> = items.into_iter().collect();
+    let trimmed: std::collections::HashMap<String, VerifiedEntry> = items
+        .into_iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
     if let Ok(text) = serde_json::to_string_pretty(&trimmed) {
         let tmp = path.with_extension("json.tmp");
         if std::fs::write(&tmp, text).is_ok() {
             let _ = std::fs::rename(&tmp, path);
         }
+    }
+    // 落盘即刷新内存副本（含裁剪结果）：后续查询不读盘，也不会读到写入前的旧表。
+    if let Ok(mut guard) = VERIFIED_CACHE.lock() {
+        *guard = Some((path.to_path_buf(), std::sync::Arc::new(trimmed)));
     }
 }
 
@@ -949,7 +1100,7 @@ fn mark_verified_at(
     if digest.is_empty() {
         return Err("摘要为空，不能登记「已校验」".to_string());
     }
-    let mut map = load_verified_at(path);
+    let mut map = (*verified_shared(path)).clone();
     let at = chrono::Local::now().timestamp_millis();
     for (id, p) in pairs {
         let Some((len, mtime)) = file_stamp(p) else {
@@ -984,7 +1135,7 @@ fn verified_after_sync_at(path: &Path, pairs: &[(String, PathBuf)]) -> Option<(u
     if pairs.len() < 2 {
         return None;
     }
-    let map = load_verified_at(path);
+    let map = verified_shared(path);
     let mut lines = 0usize;
     let mut digest = String::new();
     for (id, p) in pairs {
@@ -1050,7 +1201,7 @@ fn mark_compared_at(path: &Path, values: &[StampRecord]) -> usize {
     if values.is_empty() {
         return 0;
     }
-    let mut map = load_verified_at(path);
+    let mut map = (*verified_shared(path)).clone();
     let at = chrono::Local::now().timestamp_millis();
     let mut n = 0;
     for v in values {
@@ -1110,7 +1261,7 @@ fn compared_from_disk_at(
     if pairs.len() < 2 {
         return None;
     }
-    let map = load_verified_at(path);
+    let map = verified_shared(path);
     let mut hit = 0usize;
     let mut out: Vec<Option<ComparedStamp>> = Vec::with_capacity(pairs.len());
     for (id, p) in pairs {
@@ -1535,33 +1686,50 @@ fn annotate_cluster(list: &mut [WbSession], idx: &[usize], force: bool, fast: bo
         // 本组是否走快速口径（设置选了 fast，且本次确实要算 —— Forced/CompareFast）。
         let fast_compare = fast
             && matches!(mode, Decide::Forced | Decide::CompareFast);
-        for &i in idx {
-            if !list[i].has_body {
-                ids.push(None);
-                qs.push(None);
-                continue;
-            }
-            if detailed {
-                let path = find_jsonl(&list[i].id);
+        // 先把每份的定位/ID 备好（不读文件），再并行算摘要 —— 同标题副本常是
+        // 4~8 份几十 MB 的大文件，并行读盘能把等待时间压到接近单份。
+        let work: Vec<(bool, String, Option<PathBuf>)> = idx
+            .iter()
+            .map(|&i| {
+                let s = &list[i];
+                let path = if detailed && s.has_body {
+                    find_jsonl(&s.id)
+                } else {
+                    None
+                };
+                (s.has_body, s.id.clone(), path)
+            })
+            .collect();
+        let computed: Vec<(Option<ContentId>, Option<QuestionId>)> = if detailed {
+            parallel_map(&work, |(has_body, _, path)| {
+                if !*has_body {
+                    return (None, None);
+                }
+                let Some(p) = path else {
+                    return (None, None);
+                };
                 if fast_compare {
                     // 快速口径：一次读盘同时算全行+提问两种口径（落盘后两条
                     // 复用路径都能命中）。行口径照样填，字段不浪费。
-                    let stamp = path.and_then(|p| combined_stamp_cached(&p, &group_ids));
-                    qs.push(stamp.as_ref().map(|s| s.questions.clone()));
-                    ids.push(stamp.map(|s| s.lines));
+                    match combined_stamp_cached(p, &group_ids) {
+                        Some(stamp) => (Some(stamp.lines), Some(stamp.questions)),
+                        None => (None, None),
+                    }
                 } else {
-                    let id = path.and_then(|p| content_id_cached(&p, &group_ids));
-                    qs.push(None);
-                    ids.push(id);
+                    (content_id_cached(p, &group_ids), None)
                 }
-            } else {
-                ids.push(None);
-                qs.push(None);
+            })
+        } else {
+            (0..idx.len()).map(|_| (None, None)).collect()
+        };
+        for (pos, &i) in idx.iter().enumerate() {
+            let (id, q) = computed[pos].clone();
+            if let Some(cid) = id.as_ref() {
+                list[i].body_lines = cid.lines;
+                list[i].content_digest = cid.total.chars().take(16).collect();
             }
-            if let (Some(cid), j) = (ids.last().and_then(|v| v.as_ref()), i) {
-                list[j].body_lines = cid.lines;
-                list[j].content_digest = cid.total.chars().take(16).collect();
-            }
+            ids.push(id);
+            qs.push(q);
         }
 
         let updated: Vec<i64> = idx.iter().map(|&i| list[i].updated_at).collect();
@@ -1858,7 +2026,16 @@ fn prune_old_snapshots(dir: &Path) {
 }
 
 /// 列出本机全部 WorkBuddy 会话（含已删除标记，由前端决定是否展示）。
+///
+/// 整轮装配包在 [`with_meta_memo`] 里：`annotate_duplicates` 对同一份正文会反复
+/// 问文件指纹（摘要缓存键 / 回读校验 / 落盘复用 / 写回登记），一次装配里只 stat 一次。
 pub fn list_sessions() -> Result<Vec<WbSession>, String> {
+    with_meta_memo(list_sessions_inner)
+}
+
+fn list_sessions_inner() -> Result<Vec<WbSession>, String> {
+    let trace = std::env::var("WB_GROUPS_TRACE").as_deref() == Ok("1");
+    let t_all = std::time::Instant::now();
     if !is_available() {
         return Err(format!(
             "本机未检测到 WorkBuddy 数据（缺 projects/ 或 workbuddy.db）：{}",
@@ -1866,6 +2043,7 @@ pub fn list_sessions() -> Result<Vec<WbSession>, String> {
         ));
     }
     let db = snapshot_db()?;
+    let t_snap = t_all.elapsed();
     let conn = rusqlite::Connection::open(&db).map_err(|e| format!("打开 WorkBuddy 快照失败: {e}"))?;
     let mut stmt = conn
         .prepare(
@@ -1895,18 +2073,24 @@ pub fn list_sessions() -> Result<Vec<WbSession>, String> {
     let space_owner: std::collections::HashMap<String, std::collections::HashSet<String>> =
         load_space_owners(&conn);
     drop(conn);
+    let t_query = t_all.elapsed();
+    let mut t_find = std::time::Duration::ZERO;
 
     let mut out: Vec<WbSession> = Vec::with_capacity(rows.len());
     // 每个账号的置顶快照只读一次（快照按账号分目录）。
     let mut pinned_cache: std::collections::HashMap<String, std::collections::HashMap<String, bool>> =
         std::collections::HashMap::new();
     for (id, cwd, user_id, title, custom, created, updated, deleted, model, space_id) in rows {
-        let body = find_jsonl(&id);
-        let body_bytes = body
-            .as_ref()
-            .and_then(|p| std::fs::metadata(p).ok())
-            .map(|m| m.len())
-            .unwrap_or(0);
+        let t_f = std::time::Instant::now();
+        // 定位正文 + 取文件长度：索引条目来自目录枚举，**零 stat**（见 `JsonlEntry`）。
+        let body = jsonl_entry(&id);
+        if let Some(e) = &body {
+            // 指纹喂进本轮装配的备忘：后面的 annotate 不再为同一文件 stat。
+            seed_file_stamp(&e.path, e.len, e.mtime);
+        }
+        t_find += t_f.elapsed();
+        let body_bytes = body.as_ref().map(|e| e.len).unwrap_or(0);
+        let body = body.map(|e| e.path);
         // 置顶取自该账号的侧栏快照（按 uid 分目录，一个账号只读一次）。
         let sid = user_id.clone().unwrap_or_default();
         // 置顶取自该账号的侧栏快照（按 uid 分目录，一个账号只读一次）。
@@ -1953,8 +2137,19 @@ pub fn list_sessions() -> Result<Vec<WbSession>, String> {
     out.sort_by(|a, b| b.pinned.cmp(&a.pinned).then_with(|| b.updated_at.cmp(&a.updated_at)));
     // 同标题副本的新旧判定（多账号时同一段对话会有多份，必须能分清谁是最新）。
     // 不重排列表：重复副本的时间本来就接近，天然相邻，全局「最近优先」的顺序更顺手。
+    let t_before_annotate = t_all.elapsed();
     annotate_duplicates(&mut out);
     annotate_space_dangling(&mut out);
+    if trace {
+        eprintln!(
+            "[wb-list] 总 {:.2?}：snapshot {:.2?}，查询+空间 {:.2?}，逐行 find_jsonl {:.2?}，annotate {:.2?}",
+            t_all.elapsed(),
+            t_snap,
+            t_query - t_snap,
+            t_find,
+            t_all.elapsed() - t_before_annotate
+        );
+    }
     Ok(out)
 }
 
@@ -1968,8 +2163,10 @@ pub fn list_sessions() -> Result<Vec<WbSession>, String> {
 pub fn list_sessions_forced() -> Result<Vec<WbSession>, String> {
     let fast = settings_compare_mode_is_fast();
     let mut out = list_sessions()?;
-    annotate_duplicates_opt(&mut out, true, fast);
-    annotate_space_dangling(&mut out);
+    with_meta_memo(|| {
+        annotate_duplicates_opt(&mut out, true, fast);
+        annotate_space_dangling(&mut out);
+    });
     Ok(out)
 }
 
@@ -2055,77 +2252,119 @@ pub fn pinned_snapshot(uid: &str) -> std::collections::HashMap<String, bool> {
     out
 }
 
+/// 一份正文在 `projects/` 下的定位结果：路径 + 文件指纹（长度 / mtime 纳秒）。
+///
+/// ## 为什么挂在索引条目上
+///
+/// 本机实测单次 `fs::metadata(path)` 约 1–2.5 ms（大库 + 实时杀软下更慢）。旧实现
+/// 命中索引后还要 `is_file()` 一次、`list_sessions` 又 `metadata()` 一次、
+/// `annotate` 再按需 `file_stamp` 若干次 —— 3225 个会话一轮列表光 stat 就要十几秒。
+/// 而建索引时目录项本身就带着长度与最后写入时间（`DirEntry::metadata()` 在
+/// Windows 上**不额外发系统调用**，见 Rust 标准库文档），所以建索引时顺手把指纹
+/// 带上：查表命中即可拿到 `has_body` / `body_bytes`，**零 stat**。
+///
+/// 指纹的时效由索引 TTL 决定（见 [`JSONL_INDEX_TTL`]）：索引只比磁盘旧 ≤ 5 秒，
+/// 期间文件被改写/删除最多影响这一轮的展示；真要读内容的地方（摘要、同步比对）
+/// 都会直接打开文件，读不到就失败，不会把"读不到"当成"一样"。
+#[derive(Debug, Clone)]
+pub struct JsonlEntry {
+    pub path: PathBuf,
+    pub len: u64,
+    pub mtime: u128,
+}
+
+fn dir_entry_stamp(meta: &std::fs::Metadata) -> (u64, u128) {
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    (meta.len(), mtime)
+}
+
+fn jsonl_entry_of(de: &std::fs::DirEntry) -> Option<(String, JsonlEntry)> {
+    let path = de.path();
+    let stem = jsonl_stem(&path)?;
+    // Windows：直接取目录项缓存（零系统调用）；其它平台一次 lstat，可接受。
+    let meta = de.metadata().ok()?;
+    if meta.is_dir() {
+        return None;
+    }
+    let (len, mtime) = dir_entry_stamp(&meta);
+    Some((stem, JsonlEntry { path, len, mtime }))
+}
+
 /// 在 `projects/` 下任意子目录中定位 `{会话id}.jsonl`。
 pub fn find_jsonl(session_id: &str) -> Option<PathBuf> {
-    // 快路径：查索引。命中还要 `is_file()` 校验一次 —— 文件可能在 TTL 窗口内
-    // 被删掉，拿一个不存在的路径去读会让「有正文」误判。一次 stat 换正确性，值。
-    if let Some(map) = jsonl_index() {
-        if let Some(p) = map.get(session_id) {
-            if p.is_file() {
-                return Some(p.clone());
+    jsonl_entry(session_id).map(|e| e.path)
+}
+
+/// 定位正文并带回文件指纹（长度 / mtime）；找不到返回 `None`。
+pub fn jsonl_entry(session_id: &str) -> Option<JsonlEntry> {
+    let mut guard = JSONL_INDEX.lock().ok()?;
+    if let Some((at, map)) = guard.as_ref() {
+        if at.elapsed() < JSONL_INDEX_TTL {
+            if let Some(slot) = map.get(session_id) {
+                // `Some(e)` = 命中；`None` = 构建索引时已确认缺失（负缓存）。
+                return slot.clone();
+            }
+            // 未命中：索引很新 ⇒ 新会话正文还没来得及写出来，直接当没有；
+            // 索引有点旧（> RECHECK）⇒ 重建一次再看，避免漏掉刚写入的正文。
+            if at.elapsed() < JSONL_INDEX_RECHECK {
+                return None;
             }
         }
     }
-    // 慢路径：兜底走一遍目录（新会话正文刚写出来、索引还没刷新时走这里），
-    // 找到就回填进索引自愈，之后同 id 不再走目录。
-    let found = walk_jsonl(session_id);
-    if found.is_some() {
-        heal_jsonl_index(session_id, found.as_ref());
-    }
+    // 首次 / 过期 / miss 且索引已旧：重建一次（一次目录枚举，不逐文件 stat）。
+    let map = std::sync::Arc::new(build_jsonl_index()?);
+    let found = map.get(session_id).cloned().flatten();
+    *guard = Some((std::time::Instant::now(), map));
     found
 }
 
-/// `projects/` 下全部 `.jsonl` 的索引缓存（stem → 路径）。
+/// `projects/` 下全部 `.jsonl` 的索引缓存（stem → 条目 / 已确认缺失）。
 ///
 /// 为什么需要：`list_sessions` 要对**每个会话**各找一次正文，而旧实现每次都
-/// `read_dir(projects)` + 逐目录 stat —— 本机 758 个会话 × 22 个子目录 ≈ 3.4 万次
-/// 文件系统调用，仅这一步就耗掉数秒（「关联会话」页打开慢的主因）。
-/// 索引把成本摊成一次全树遍历（约 800 次），之后 O(1) 查表。
+/// `read_dir(projects)` + 逐目录 stat —— 3.4 万次文件系统调用，仅这一步就耗掉
+/// 数十秒（「关联会话」页打开慢、切号后查差异慢的主因）。
+/// 索引把成本摊成一次目录枚举，之后 O(1) 查表（零系统调用），且命中即带指纹。
 ///
-/// TTL 只有 2 秒：宁可偶尔重建，也不冒「正文刚写出来却查不到」的险。
-/// 索引命中的 `is_file()` 校验 + miss 后兜底自愈保证正确性与旧实现一致。
-static JSONL_INDEX: std::sync::Mutex<Option<(std::time::Instant, std::collections::HashMap<String, PathBuf>)>> =
-    std::sync::Mutex::new(None);
-const JSONL_INDEX_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+/// TTL 5 秒：目录枚举本身便宜（且带指纹），宁可偶尔重建，也不冒「正文刚写出来
+/// 却查不到」的险；真正刚写出的正文用 `JSONL_INDEX_RECHECK`（0.5 秒）兜底。
+static JSONL_INDEX: std::sync::Mutex<
+    Option<(
+        std::time::Instant,
+        std::sync::Arc<std::collections::HashMap<String, Option<JsonlEntry>>>,
+    )>,
+> = std::sync::Mutex::new(None);
+const JSONL_INDEX_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+/// 未命中时允许「提前重建」的最小间隔（新正文刚写出来的兜底窗口）。
+const JSONL_INDEX_RECHECK: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// 取当前有效的索引；过期就重建。构建失败（无 projects/）返回 `None`。
-fn jsonl_index() -> Option<std::collections::HashMap<String, PathBuf>> {
-    let mut guard = JSONL_INDEX.lock().ok()?;
-    let fresh = match guard.as_ref() {
-        Some((at, map)) if at.elapsed() < JSONL_INDEX_TTL => Some(map.clone()),
-        _ => None,
-    };
-    if let Some(map) = fresh {
-        return Some(map);
-    }
-    let map = build_jsonl_index()?;
-    *guard = Some((std::time::Instant::now(), map.clone()));
-    Some(map)
-}
-
-/// 一次性遍历 `projects/` 建「会话 id → 正文路径」索引。
+/// 一次性遍历 `projects/` 建「会话 id → 正文条目」索引。
 ///
-/// 规则与 [`walk_jsonl`] 一致：根下的 `.jsonl` 优先，其次一级子目录（先到先得）。
-fn build_jsonl_index() -> Option<std::collections::HashMap<String, PathBuf>> {
+/// 规则：根下的 `.jsonl` 优先，其次一级子目录（先到先得）。
+fn build_jsonl_index() -> Option<std::collections::HashMap<String, Option<JsonlEntry>>> {
     let projects = data_root().join("projects");
     if !projects.is_dir() {
         return None;
     }
-    let mut map = std::collections::HashMap::new();
+    let mut map: std::collections::HashMap<String, Option<JsonlEntry>> =
+        std::collections::HashMap::new();
     for entry in std::fs::read_dir(&projects).ok()?.flatten() {
-        let p = entry.path();
-        if p.is_dir() {
+        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        if is_dir {
             // 读不了的子目录跳过（不因一个目录失败就放弃整棵树）。
-            if let Ok(rd) = std::fs::read_dir(&p) {
+            if let Ok(rd) = std::fs::read_dir(entry.path()) {
                 for sub in rd.flatten() {
-                    let sp = sub.path();
-                    if let Some(stem) = jsonl_stem(&sp) {
-                        map.entry(stem).or_insert(sp);
+                    if let Some((stem, item)) = jsonl_entry_of(&sub) {
+                        map.entry(stem).or_insert(Some(item));
                     }
                 }
             }
-        } else if let Some(stem) = jsonl_stem(&p) {
-            map.insert(stem, p);
+        } else if let Some((stem, item)) = jsonl_entry_of(&entry) {
+            map.insert(stem, Some(item));
         }
     }
     Some(map)
@@ -2139,49 +2378,6 @@ fn jsonl_stem(p: &Path) -> Option<String> {
         return None;
     }
     Some(stem.to_string())
-}
-
-/// 把刚找到的正文路径回填进还活着的索引（miss 自愈；索引过期了就算了，
-/// 下次重建自然会带上）。
-fn heal_jsonl_index(session_id: &str, path: Option<&PathBuf>) {
-    let Ok(mut guard) = JSONL_INDEX.lock() else {
-        return;
-    };
-    let Some((at, map)) = guard.as_mut() else {
-        return;
-    };
-    if at.elapsed() >= JSONL_INDEX_TTL {
-        return;
-    }
-    match path {
-        Some(p) => {
-            map.insert(session_id.to_string(), p.clone());
-        }
-        None => {
-            map.remove(session_id);
-        }
-    }
-}
-
-/// 旧实现：逐目录找 `{session_id}.jsonl`。只做兜底与测试基准。
-fn walk_jsonl(session_id: &str) -> Option<PathBuf> {
-    let projects = data_root().join("projects");
-    if !projects.is_dir() {
-        return None;
-    }
-    let file_name = format!("{session_id}.jsonl");
-    // 直接位于 projects/ 根下的情况
-    let direct = projects.join(&file_name);
-    if direct.is_file() {
-        return Some(direct);
-    }
-    for entry in std::fs::read_dir(&projects).ok()?.flatten() {
-        let candidate = entry.path().join(&file_name);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
 }
 
 // ---------------------------------------------------------------------------

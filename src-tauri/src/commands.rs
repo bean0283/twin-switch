@@ -2285,14 +2285,37 @@ pub async fn workbuddy_switch_precheck(account_id: String) -> Value {
 ///
 /// `sessions` 来自切号弹窗的会话勾选表：`{ mode: "selected", sessionIds: [...] }`
 /// 只同步这些会话；`{ mode: "none" }` 本次不同步；不传 = 按设置（老行为）。
+///
+/// ⚠️ 写登录态前先过**凭据健康门禁**（2026-12-24 武-5362 排查）：RT 已被服务端吊销的
+/// 账号，写进去客户端一启动就弹回登录页 —— 门禁在动任何东西之前锁内真刷一次验证，
+/// 死账号拦下来并说清楚恢复办法；活账号刷出的新代直接落盘，切号用的就是最新代。
+/// 刷新走门闩 + 落盘一体路径，不会与其它刷新路径互撞，也不影响其他账号。
 #[tauri::command]
 pub async fn workbuddy_switch_to(
+    app: tauri::AppHandle,
     account_id: String,
     relaunch: Option<bool>,
     sessions: Option<workbuddy_switch::SessionSelection>,
 ) -> Result<Value, String> {
+    // 先报「校验凭据」：凭据刷新要联网，可能占好几秒，不能让进度条停在 0%。
+    let _ = app.emit(
+        "workbuddy-switch-progress",
+        json!({ "percent": 1, "label": "校验账号凭据" }),
+    );
+    workbuddy_credits::switch_credential_gate(&account_id).await?;
     tauri::async_runtime::spawn_blocking(move || {
-        workbuddy_switch::switch_to(&account_id, relaunch.unwrap_or(true), sessions)
+        let progress = |percent: u8, label: &str| {
+            let _ = app.emit(
+                "workbuddy-switch-progress",
+                json!({ "percent": percent, "label": label }),
+            );
+        };
+        workbuddy_switch::switch_to_with_progress(
+            &account_id,
+            relaunch.unwrap_or(true),
+            sessions,
+            &progress,
+        )
     })
     .await
     .map_err(|e| format!("切换任务失败: {e}"))?
@@ -2325,11 +2348,24 @@ pub async fn workbuddy_automations_merge_duplicates(uid: Option<String>) -> Resu
 /// 绝不放在切号路径上；结果回来后只刷新徽标与关系，不动用户已经点过的选择。
 #[tauri::command]
 pub async fn workbuddy_session_group_compare(
+    app: tauri::AppHandle,
     group_keys: Vec<String>,
 ) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let (compared, skipped) = workbuddy_session_groups::force_compare(&group_keys);
-        let groups = workbuddy_session_groups::groups_for(&group_keys)?;
+        let progress = |done: usize, total: usize| {
+            let percent = if total == 0 {
+                100u8
+            } else {
+                ((done * 100) / total).min(100) as u8
+            };
+            let _ = app.emit(
+                "workbuddy-compare-progress",
+                json!({ "done": done, "total": total, "percent": percent }),
+            );
+        };
+        // 单次装配：只扫一遍会话库 + 并行逐份读盘，不再 force_compare/groups_for 各 collect 一次。
+        let (compared, skipped, groups) =
+            workbuddy_session_groups::compare_groups_with_progress(&group_keys, &progress)?;
         Ok::<Value, String>(json!({
             "ok": true,
             "compared": compared,
@@ -2347,11 +2383,22 @@ pub async fn workbuddy_session_group_compare(
 /// 被故意留在关闭状态，等这里统一启动（用户反馈：还没确认就重启了）。
 #[tauri::command]
 pub async fn workbuddy_switch_finish(
+    app: tauri::AppHandle,
     resolutions: Vec<workbuddy_switch::SwitchResolution>,
     relaunch: Option<bool>,
 ) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        workbuddy_switch::finish_deferred(&resolutions, relaunch.unwrap_or(true))
+        let progress = |percent: u8, label: &str| {
+            let _ = app.emit(
+                "workbuddy-switch-progress",
+                json!({ "percent": percent, "label": label }),
+            );
+        };
+        workbuddy_switch::finish_deferred_with_progress(
+            &resolutions,
+            relaunch.unwrap_or(true),
+            &progress,
+        )
     })
     .await
     .map_err(|e| format!("收尾任务失败: {e}"))?
