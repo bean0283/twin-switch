@@ -486,9 +486,29 @@ fn is_unauthorized(response: &Value) -> bool {
         .and_then(|value| value.as_str())
         .unwrap_or("")
         .to_lowercase();
-    ["unauthorized", "401", "登录", "失效", "过期", "token"]
-        .iter()
-        .any(|keyword| message.contains(keyword))
+    // 只认明确的鉴权失效文案：以前把「过期 / 登录 / token」这类词全算 401，
+    // 业务报错（如「积分包已过期」）也会误触发刷新、白烧一代 refresh_token。
+    [
+        "unauthorized",
+        "invalid token",
+        "invalid_token",
+        "token expired",
+        "token 已过期",
+        "token已过期",
+        "token 过期",
+        "token过期",
+        "token失效",
+        "token 失效",
+        "token无效",
+        "token 无效",
+        "登录状态已失效",
+        "登录已失效",
+        "登录态已失效",
+        "登录失效",
+        "认证失败",
+    ]
+    .iter()
+    .any(|keyword| message.contains(keyword))
 }
 
 fn is_route_missing(response: &Value) -> bool {
@@ -656,12 +676,22 @@ async fn refresh_account_token(mut account: Value) -> (Value, Option<String>) {
         );
     };
     account["access_token"] = json!(new_at);
-    if let Some(new_rt) = data
+    let rotated_rt = data
         .get("refreshToken")
         .and_then(|v| v.as_str())
         .or_else(|| data.get("refresh_token").and_then(|v| v.as_str()))
-    {
-        account["refresh_token"] = json!(new_rt);
+        .filter(|s| !s.trim().is_empty());
+    match rotated_rt {
+        Some(new_rt) => account["refresh_token"] = json!(new_rt),
+        // 成功码却没回新 refresh_token：若是静默轮换，旧枚已被消费、下一轮刷新会被判复用。
+        // 不改变行为（部分实现本就不轮换），但留一条诊断便于排查。
+        None => crate::modules::diag_log::info(
+            "workbuddy-credits",
+            format!(
+                "刷新响应未返回新的 refreshToken，沿用旧值 uid={}",
+                str_at(&account, "uid")
+            ),
+        ),
     }
     // 官方只返回相对 expiresIn（秒），换算成绝对时间戳。
     let new_exp = workbuddy_auth::norm_ts(data.get("expiresAt").or_else(|| data.get("expires_at")))
@@ -715,12 +745,19 @@ async fn ensure_fresh_token_locked(account: &CreditAccount) -> Value {
     {
         return snapshot;
     }
-    match refresh_account_locked(&account.id).await {
+    let seen_at = str_at(&snapshot, "access_token");
+    match refresh_account_locked_seen(&account.id, Some(&seen_at)).await {
         Ok((refreshed, None)) => refreshed,
-        // 刷新失败（服务端拒绝 / 网络）：沿用快照继续查；401 分支还会再走一次
-        // 锁内刷新 / 自愈，这里**不**拿快照重刷。
-        Ok((_, Some(_))) => snapshot,
-        // 账号档写不回去（已被删 / 写回失败）：同样沿用快照，避免新令牌无处落盘。
+        // 刷新被跳过 / 失败（客户端运行中 / 服务端拒绝 / 网络）：沿用快照继续查；
+        // 若锁内已有别的路径刷新出另一枚 access_token，直接用那一枚（不再重刷）。
+        Ok((latest, Some(_))) => {
+            if !seen_at.is_empty() && str_at(&latest, "access_token") != seen_at {
+                latest
+            } else {
+                snapshot
+            }
+        }
+        // 账号档写不回去（已被删 / 写回失败）：同样沿用快照，避免拿旧令牌重试。
         Err(e) => {
             crate::modules::diag_log::error(
                 "workbuddy-credits",
@@ -731,14 +768,21 @@ async fn ensure_fresh_token_locked(account: &CreditAccount) -> Value {
     }
 }
 
-/// 刷新结果落盘。
+/// 自愈采用的登录态文件凭据落盘（只动凭据字段）。
 ///
-/// 能落盘的原因只有一条：这些账号本来就取自 `workbuddy_vault`（本工具自己的库）。
-/// T42 之前这里还要判 `origin != Own` 才写——那是为了不碰别人的文件，现在唯一的来源
-/// 就是自己的库，判断也随之消失（账号仍是唯一来源，见模块头）。
+/// 走 vault 的**条件写**：exp 比较与落盘在账号库写锁内一次完成 ——
+/// 否则「比较通过」与「写回」之间并发路径可能刚好写入更新的一代，
+/// 这里再落盘就把新代覆盖回旧代，下一轮刷新就是「令牌复用」。
 fn persist_if_owned(account: &CreditAccount, refreshed: &Value) {
-    let _ = workbuddy_vault::update_tokens(&account.id, refreshed);
+    if account.id.is_empty() {
+        return;
+    }
+    let _ = workbuddy_vault::update_tokens_if(&account.id, refreshed, |current| {
+        access_exp_ms(refreshed) > access_exp_ms(current)
+    });
 }
+
+// 归一函数收编在 `workbuddy_auth::normalize_cred_ts`（switch 侧备份合并同用一份）。
 
 // ---------------------------------------------------------------------------
 // 账号 token：看 / 复制 / 续期
@@ -876,6 +920,13 @@ pub fn account_token_info(account_id: &str) -> Result<Value, String> {
 /// 令牌复用判定。退避期内不再发刷新请求；令牌换掉（重新登录 / 回捕新代）后自然放行。
 const REVOCATION_BACKOFF_MS: i64 = 6 * 3600 * 1000;
 
+/// 传输失败的退避时长：5 分钟。
+///
+/// 请求可能已到服务端并完成轮换、只是响应丢了（超时 / 断连）。此时账号库还留着旧 RT，
+/// 立刻拿它重试就会被判「令牌复用」；短退避让后续自动查询不马上去撞，等用户手动重试前
+/// 也有一道提示。
+const TRANSPORT_BACKOFF_MS: i64 = 5 * 60 * 1000;
+
 /// 退避台账文件名（`store_dir()` 下）。只存令牌指纹与截止时刻，不存令牌原文。
 const BACKOFF_STORE_FILE: &str = "workbuddy-refresh-backoff.json";
 
@@ -931,8 +982,11 @@ fn save_backoff_entries(entries: &BTreeMap<String, Value>) {
     }
 }
 
-/// 若账号仍处于吊销退避窗口且当前持有的正是被吊销的那枚 rt，返回截止时刻（毫秒）。
-fn revocation_backoff_until(account: &Value, rt: &str, now: i64) -> Option<i64> {
+/// 若账号仍处于刷新退避窗口且当前持有的正是那枚 RT，返回 `(截止时刻, 原因)`。
+///
+/// 原因：`revoked`（服务端判吊销）/ `transport`（请求结果未知）/ `persist_lost`
+/// （已轮换但新令牌没写回账号库）—— 三者都不能再拿同一枚 RT 去刷。
+fn refresh_backoff_hit(account: &Value, rt: &str, now: i64) -> Option<(i64, String)> {
     let _guard = backoff_lock().lock().ok()?;
     let entries = load_backoff_entries();
     let entry = entries.get(&backoff_key(account))?;
@@ -944,10 +998,15 @@ fn revocation_backoff_until(account: &Value, rt: &str, now: i64) -> Option<i64> 
     if fp.is_empty() || token_fingerprint(rt) != fp {
         return None;
     }
-    Some(until)
+    let kind = entry
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("revoked")
+        .to_string();
+    Some((until, kind))
 }
 
-fn mark_revocation_backoff(account: &Value, rt: &str, now: i64) {
+fn mark_refresh_backoff(account: &Value, rt: &str, now: i64, kind: &str, hold_ms: i64) {
     let fp = token_fingerprint(rt);
     if fp.is_empty() {
         return;
@@ -960,11 +1019,26 @@ fn mark_revocation_backoff(account: &Value, rt: &str, now: i64) {
         backoff_key(account),
         json!({
             "revokedAt": now,
-            "coolingUntilMs": now.saturating_add(REVOCATION_BACKOFF_MS),
+            "coolingUntilMs": now.saturating_add(hold_ms),
             "rtFp": fp,
+            "kind": kind,
         }),
     );
     save_backoff_entries(&entries);
+}
+
+fn refresh_backoff_message(until: i64, kind: &str) -> String {
+    let what = match kind {
+        "transport" => {
+            "上次刷新请求可能已到服务端但响应丢失，为避免拿旧令牌重试被判复用，暂停刷新"
+        }
+        "persist_lost" => "上次刷新已成功但新凭据未能写回账号库，旧令牌不能再用，暂停刷新",
+        _ => "凭据已被服务端吊销，暂停刷新",
+    };
+    format!(
+        "{what}至 {} 后再试（同一枚 refresh token 不再重复请求；重新登录后可立即恢复）",
+        fmt_backoff_time(until)
+    )
 }
 
 fn clear_revocation_backoff(account: &Value) {
@@ -983,6 +1057,11 @@ fn is_revoked_refresh_failure(why: &str) -> bool {
         || why.contains("12153")
         || lower.contains("invalid_grant")
         || lower.contains("revoked")
+}
+
+/// 传输层失败（请求没能完成交互）：服务端可能已轮换，需要短退避。
+fn is_transport_refresh_failure(why: &str) -> bool {
+    why.contains("请求没能与服务端完成交互")
 }
 
 /// 刷新前回捕本机 WorkBuddy 登录态里**同 uid 且更新一代**的凭据。
@@ -1040,14 +1119,57 @@ fn fmt_backoff_time(ms: i64) -> String {
         .unwrap_or_else(|| ms.to_string())
 }
 
+/// 客户端是否正在运行且当前登录的就是这个账号（两边共用同一枚一次性 refresh_token）。
+///
+/// 信封凭据无法被 adopt，所以客户端运行中工具侧刷新后两条链必然撕裂：上游只保留
+/// 最近两代，再刷就会让客户端手里的旧代被推出窗口 → 判复用 → 整族吊销。
+pub(crate) fn client_holds_account(account: &Value) -> bool {
+    client_holds_uid(
+        &str_at(account, "uid"),
+        crate::modules::workbuddy_switch::is_running(),
+        crate::modules::workbuddy_auth::current_uid().as_deref(),
+    )
+}
+
+/// 纯判定：客户端是否在跑且登录的正是该 uid（uid 缺失时保守按「是」处理）。
+fn client_holds_uid(uid: &str, client_running: bool, current_uid: Option<&str>) -> bool {
+    if !client_running {
+        return false;
+    }
+    if uid.is_empty() {
+        return true;
+    }
+    current_uid == Some(uid)
+}
+
 pub async fn refresh_account_locked(account_id: &str) -> Result<(Value, Option<String>), String> {
+    refresh_account_locked_seen(account_id, None).await
+}
+
+/// 锁内刷新：`seen_access` 是调用方读到的那枚 access_token。
+///
+/// 锁内重读账号库若已经换成另一枚（并发路径刚刷过），直接返回新凭据、**不再消耗下一代**；
+/// 客户端正在运行并登录着该账号时拒绝网络刷新（避免与客户端争用一次性 RT）；
+/// 同一枚 RT 在退避期内（吊销 / 传输未知 / 落盘丢失）不再重复请求。
+async fn refresh_account_locked_seen(
+    account_id: &str,
+    seen_access: Option<&str>,
+) -> Result<(Value, Option<String>), String> {
     // 门闩按「客户端 + 账号」分开，Trae / Qoder 用的是同一套（见 `modules::token_gate`）。
     let gate = crate::modules::token_gate::gate(&format!("workbuddy::{account_id}"));
     let _held = gate.lock().await;
     let latest = workbuddy_vault::find_account(account_id)
         .ok_or_else(|| format!("账号 {account_id} 不在账号库里（可能已被删除）"))?;
 
-    // ⓪ 先回捕本机客户端里可能更新的一代；有就直接采用并跳过网络刷新。
+    // ⓪ 已由其他路径刷过（锁内重读的 access_token 变了）：直接采用，别再刷一代。
+    if let Some(seen) = seen_access.filter(|s| !s.is_empty()) {
+        let cur = str_at(&latest, "access_token");
+        if !cur.is_empty() && cur != seen {
+            return Ok((latest, None));
+        }
+    }
+
+    // ⓪.5 先回捕本机客户端里可能更新的一代；有就直接采用并跳过网络刷新。
     if let Some(adopted) = adopt_newer_client_credentials(&latest) {
         workbuddy_vault::update_tokens(account_id, &adopted)
             .map_err(|e| format!("已回捕客户端新凭据，但写回账号库失败：{e}"))?;
@@ -1061,23 +1183,68 @@ pub async fn refresh_account_locked(account_id: &str) -> Result<(Value, Option<S
         return Ok((adopted, None));
     }
 
-    // ① 同一枚已被吊销的 rt 在退避窗口内不再发请求。
-    let rt_before = str_at(&latest, "refresh_token");
-    if let Some(until) = revocation_backoff_until(&latest, &rt_before, now_ms()) {
+    // ⓪.6 客户端运行中且登录着该账号：绝不发起网络刷新（见 `client_holds_account`）。
+    if client_holds_account(&latest) {
+        crate::modules::diag_log::info(
+            "workbuddy-credits",
+            format!(
+                "WorkBuddy 客户端运行中（当前账号 uid={}），跳过刷新 id={account_id}",
+                str_at(&latest, "uid")
+            ),
+        );
         return Ok((
             latest,
-            Some(format!(
-                "凭据已被服务端吊销，退避至 {} 后再试（同一枚 refresh token 不再重复请求；重新登录后可立即恢复）",
-                fmt_backoff_time(until)
-            )),
+            Some(
+                "WorkBuddy 客户端正在运行并登录着这个账号，已跳过自动续期（双方争用一次性 \
+                 refresh_token 会被上游判复用而吊销会话）。请退出客户端后再刷新，\
+                 或用「切换账号」重写登录态后再试"
+                    .to_string(),
+            ),
         ));
+    }
+
+    // ① 同一枚已作废 / 结果未知的 rt 在退避窗口内不再发请求。
+    let rt_before = str_at(&latest, "refresh_token");
+    if let Some((until, kind)) = refresh_backoff_hit(&latest, &rt_before, now_ms()) {
+        return Ok((latest, Some(refresh_backoff_message(until, &kind))));
     }
 
     let (mut refreshed, why) = refresh_account_token(latest.clone()).await;
     if why.is_none() {
         // 锁内写回：否则后到的调用可能拿旧值把刚刷好的令牌覆盖回去。
-        workbuddy_vault::update_tokens(account_id, &refreshed)
-            .map_err(|e| format!("token 已刷新，但写回账号库失败：{e}"))?;
+        let mut persist_err = None;
+        for attempt in 0..3 {
+            match workbuddy_vault::update_tokens(account_id, &refreshed) {
+                Ok(()) => {
+                    persist_err = None;
+                    break;
+                }
+                Err(e) => {
+                    persist_err = Some(e);
+                    if attempt < 2 {
+                        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                    }
+                }
+            }
+        }
+        if let Some(e) = persist_err {
+            // 刷新已成功 ⇒ 旧 RT 已被服务端消费、新 RT 只在内存里。绝不能让旧 RT 留给下一轮
+            // （会触发令牌复用整族吊销）：用退避把旧 RT 锁死，并让用户重新登录。
+            mark_refresh_backoff(
+                &latest,
+                &rt_before,
+                now_ms(),
+                "persist_lost",
+                REVOCATION_BACKOFF_MS,
+            );
+            return Ok((
+                refreshed,
+                Some(format!(
+                    "刷新成功但写回账号库失败（{e}）：旧令牌已被消费且新令牌无法保存，\
+                     已暂停该账号刷新，请重新登录该账号"
+                )),
+            ));
+        }
         clear_revocation_backoff(&refreshed);
         sync_current_login_file(&mut refreshed);
     } else if why
@@ -1085,7 +1252,13 @@ pub async fn refresh_account_locked(account_id: &str) -> Result<(Value, Option<S
         .map(is_revoked_refresh_failure)
         .unwrap_or(false)
     {
-        mark_revocation_backoff(&latest, &rt_before, now_ms());
+        mark_refresh_backoff(&latest, &rt_before, now_ms(), "revoked", REVOCATION_BACKOFF_MS);
+    } else if why
+        .as_deref()
+        .map(is_transport_refresh_failure)
+        .unwrap_or(false)
+    {
+        mark_refresh_backoff(&latest, &rt_before, now_ms(), "transport", TRANSPORT_BACKOFF_MS);
     }
     Ok((refreshed, why))
 }
@@ -1178,8 +1351,10 @@ pub async fn refresh_account_token_info(account_id: &str, force: bool) -> Result
     }
 
     // ⚠️ 走串行入口：并发路径拿同一枚旧令牌会触发上游「整族吊销」。
-    // 写回也在锁内完成（见 `refresh_account_locked`），这里不再重复写。
-    let (refreshed, why) = refresh_account_locked(account_id).await?;
+    // 写回也在锁内完成（见 `refresh_account_locked_seen`），这里不再重复写。
+    let seen_at = str_at(&acc, "access_token");
+    let (refreshed, why) =
+        refresh_account_locked_seen(account_id, Some(&seen_at)).await?;
     if let Some(why) = why {
         return Err(format!("刷新失败：{why}"));
     }
@@ -1488,6 +1663,9 @@ async fn query_account(account: &CreditAccount) -> Value {
     );
 
     let mut refresh_attempted = false;
+    let mut refresh_note: Option<String> = None;
+    let mut refresh_skipped_by_client = false;
+    let mut self_healed = false;
     let mut summary = summary;
     let mut paid = paid;
     let mut free = free;
@@ -1496,13 +1674,26 @@ async fn query_account(account: &CreditAccount) -> Value {
         if !str_at(&working, "refresh_token").is_empty() {
             // ⚠️ 同账号串行 + 锁内重读：积分查询与手动续期可能同时触发刷新，
             // 拿同一枚旧令牌并发去刷会被上游判成「令牌复用」并吊销整族。
-            let (refreshed, why) = match workbuddy_vault::account_id(&working) {
-                id if !id.is_empty() => match refresh_account_locked(&id).await {
+            // 失败时**不再**退回快照直刷：刷新成功但写回失败时旧 RT 已被消费，
+            // 再刷一次必判复用。
+            let working_id = workbuddy_vault::account_id(&working);
+            let (refreshed, why) = if working_id.is_empty() {
+                (
+                    working.clone(),
+                    Some("账号档没有 id，无法在账号库里定位刷新（不会拿快照直刷）".to_string()),
+                )
+            } else {
+                let seen_at = str_at(&working, "access_token");
+                match refresh_account_locked_seen(&working_id, Some(&seen_at)).await {
                     Ok(v) => v,
-                    // 账号档读不出来（已被删 / 损坏）时才退回快照刷新。
-                    Err(_) => refresh_account_token(working.clone()).await,
-                },
-                _ => refresh_account_token(working.clone()).await,
+                    Err(e) => {
+                        crate::modules::diag_log::error(
+                            "wb_credits",
+                            format!("401 后刷新入口失败（不退回快照直刷）id={working_id}：{e}"),
+                        );
+                        (working.clone(), Some(e))
+                    }
+                }
             };
             if why.is_none() {
                 working = refreshed;
@@ -1518,15 +1709,27 @@ async fn query_account(account: &CreditAccount) -> Value {
                     free = fetch_free(&working).await;
                 }
             } else {
-                // ★ 自愈：刷新失败时，如果**本机客户端当前登录的就是这个 uid**，
-                // 直接用它登录态文件里的凭据 —— 「在别处重新登录过」唯一能自动救回来的路径。
-                // （refresh 报 `invalid_grant: issued before the user session` 就是这种情况。）
-                if let Some(fresh) = crate::modules::workbuddy_auth::import_from_auth_file() {
+                let why_text = why.unwrap_or_default();
+                refresh_skipped_by_client = why_text.contains("客户端正在运行");
+                refresh_note = Some(why_text);
+                // ★ 自愈：刷新失败 / 被跳过时，如果**本机客户端当前登录的就是这个 uid**，
+                // 且文件里的凭据确实更新一代，直接采用它 —— 「在别处重新登录过」唯一能
+                // 自动救回来的路径（refresh 报 `invalid_grant: issued before the user
+                // session` 就是这种情况）。旧代不采用，否则会把已消费 RT 写回账号库。
+                if let Some(mut fresh) = crate::modules::workbuddy_auth::import_from_auth_file() {
                     let want = working.get("uid").and_then(Value::as_str).map(str::to_string);
                     let got = fresh.get("uid").and_then(Value::as_str).map(str::to_string);
-                    if want.is_some() && want == got && !str_at(&fresh, "access_token").is_empty() {
+                    let newer =
+                        access_exp_ms(&fresh) > access_exp_ms(&working).saturating_add(1000);
+                    if want.is_some()
+                        && want == got
+                        && !str_at(&fresh, "access_token").is_empty()
+                        && newer
+                    {
+                        crate::modules::workbuddy_auth::normalize_cred_ts(&mut fresh);
                         working = fresh;
                         refresh_attempted = true;
+                        self_healed = true;
                         if is_unauthorized(&summary) {
                             summary = fetch_summary(&working).await;
                         }
@@ -1542,7 +1745,9 @@ async fn query_account(account: &CreditAccount) -> Value {
         }
     }
 
-    if refresh_attempted {
+    // 刷新成功的凭据已在锁内落盘；这里只为「自愈采用登录态文件凭据」补写一次
+    // （persist_if_owned 内部还会校验确实比账号库新才写）。
+    if self_healed {
         persist_if_owned(account, &working);
     }
 
@@ -1584,7 +1789,7 @@ async fn query_account(account: &CreditAccount) -> Value {
     //    它压根没有 refresh token，那句话只会把人引到「去点导入本机登录态」的死路上。
     let no_refresh = str_at(&working, "refresh_token").is_empty();
     let error = if still_unauthorized {
-        if no_refresh {
+        let base = if no_refresh {
             "这枚 access_token 已被服务端判为失效（401）。该账号是手动添加的、没有 refresh_token，\
              本工具无法自动续期 ⇒ 请重新复制一枚 access_token 填进来；\
              想让它长期有效，添加时请一并粘贴 refresh_token（本工具会在快到期时自动续期）"
@@ -1593,6 +1798,11 @@ async fn query_account(account: &CreditAccount) -> Value {
             "该账号的登录会话已在别处重新登录而失效（refresh token 被作废）\
              ⇒ 请用「扫码添加账号」重新授权（或等本工具启动时自动导入本机登录态）"
                 .to_string()
+        };
+        match &refresh_note {
+            Some(note) if refresh_skipped_by_client => note.clone(),
+            Some(note) => format!("{base}（本次续期：{note}）"),
+            None => base,
         }
     } else if is_route_missing(&legacy) || is_route_missing(&summary) {
         "积分接口不可用（404）：该域名下没有当前的计费接口，可能账号档位不符".to_string()
@@ -1600,7 +1810,8 @@ async fn query_account(account: &CreditAccount) -> Value {
         response_error(&legacy)
     };
     // 401 落盘：账号池/账号页据此显示「不可用」，别让用户切到一个必然失败的号。
-    if still_unauthorized {
+    // 客户端运行中跳过刷新导致的 401 不落盘（凭据本身未必失效，只是本轮没续期）。
+    if still_unauthorized && !refresh_skipped_by_client {
         crate::modules::workbuddy_vault::mark_auth_error(
             &account.id,
             Some(if no_refresh {
@@ -1943,6 +2154,34 @@ mod tests {
         assert!(is_route_missing(&json!({"data": {"code": "404"}})));
         // 只凭文案也要认出未授权
         assert!(is_unauthorized(&json!({"message": "登录状态已失效"})));
+        // 业务报错不能误判成 401（否则每次查询都会白烧一代 refresh_token）
+        assert!(!is_unauthorized(&json!({"message": "积分包已过期"})));
+        assert!(!is_unauthorized(&json!({"message": "该活动登录已关闭"})));
+    }
+
+    #[test]
+    fn client_holds_uid_skips_only_related_accounts() {
+        assert!(!client_holds_uid("u1", false, Some("u1")));
+        assert!(client_holds_uid("u1", true, Some("u1")));
+        assert!(!client_holds_uid("u2", true, Some("u1")));
+        assert!(client_holds_uid("", true, None), "缺 uid 时保守跳过");
+    }
+
+    #[test]
+    fn normalize_cred_ts_upgrades_seconds_only() {
+        // 函数本体收编到 `workbuddy_auth::normalize_cred_ts`，这里保留回归护栏
+        let mut rec = json!({"expiresAt": 1800000000i64, "refreshExpiresAt": 1800090000000i64});
+        crate::modules::workbuddy_auth::normalize_cred_ts(&mut rec);
+        assert_eq!(rec["expiresAt"], json!(1800000000000i64));
+        assert_eq!(rec["refreshExpiresAt"], json!(1800090000000i64));
+    }
+
+    #[test]
+    fn backoff_messages_distinguish_kinds() {
+        let until = 1_792_000_000_000i64;
+        assert!(refresh_backoff_message(until, "transport").contains("响应丢失"));
+        assert!(refresh_backoff_message(until, "revoked").contains("吊销"));
+        assert!(refresh_backoff_message(until, "persist_lost").contains("写回账号库"));
     }
 
     #[test]
