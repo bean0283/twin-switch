@@ -57,7 +57,7 @@ pub struct SourceReport {
 /// ⚠️ 服务端会校验 UA（不带会回 `12403 check ua, get coding copilot version error`）。
 /// 这个值取自 WorkBuddy 自己的日志 `~/.workbuddy/logs/*.log`。
 /// 客户端升级后若这里失效，表现就是 12403 —— 去日志里抄一条新的即可。
-pub const WORKBUDDY_UA: &str = "WorkBuddy/5.8.3 WorkBuddy/5.8.3 CLI/2.161.0";
+pub const WORKBUDDY_UA: &str = "WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0";
 
 /// 扫描本机与在线清单，返回 (识别到的模型, 每个来源的报告)。
 pub async fn discover() -> (Vec<DiscoveredModel>, Vec<SourceReport>) {

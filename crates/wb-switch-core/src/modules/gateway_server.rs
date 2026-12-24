@@ -1902,7 +1902,8 @@ impl UpstreamSpec {
 fn builtin_spec(scope: &str) -> Option<UpstreamSpec> {
     match scope {
         "wb-cn" => Some(UpstreamSpec {
-            base_url: "https://www.codebuddy.cn".into(),
+            // WorkBuddy 5.13.2 官方客户端聊天端点；旧 codebuddy.cn 形状会先 200 后 401。
+            base_url: "https://www.workbuddy.cn".into(),
             chat_path: "/v2/chat/completions".into(),
             force_stream: true,
             model_override: None,
@@ -2286,6 +2287,8 @@ async fn wb_forward(
 
     let mut tried: Vec<&'static str> = Vec::new();
     let mut last: Option<(StatusCode, String)> = None;
+    // 官方会话头每轮生成一次（X-Conversation-ID=UUIDv4），轮内换档重试复用同一个会话 id。
+    let official_headers = gateway_wb::headers(Variant::OfficialScrub, token, uid);
 
     for v in order {
         let mut body = req.clone();
@@ -2301,12 +2304,11 @@ async fn wb_forward(
         // 但 `legacy` 档完全靠它；两者叠加没有副作用）。
         let _ = crate::modules::gateway_prompt::neutralize_system(&mut body);
 
-        let mut rb = client.post(&url).header(
-            "accept",
-            if spec.force_stream { "text/event-stream" } else { "application/json" },
-        );
-        for (k, val) in gateway_wb::headers(v, token, uid) {
-            rb = rb.header(k, val);
+        // accept / content-type 等全部由 gateway_wb::headers 统一给出（官方 24 头形状），
+        // 不再在这里额外 append，避免重复头与旧形状混入。
+        let mut rb = client.post(&url);
+        for (k, val) in &official_headers {
+            rb = rb.header(k.as_str(), val.as_str());
         }
 
         let resp = match rb.json(&body).send().await {
@@ -2917,37 +2919,35 @@ fn trae_agent_encrypt(plain: &str) -> Result<(String, String, String), String> {
     Ok((body, hex::encode(salt), ts))
 }
 
-/// 当前轮（末尾连续的 user 消息）里有没有图片。带图请求回退旧通道，避免静默丢图。
-fn trae_agent_has_current_image(messages: &[Value]) -> bool {
-    let is_user = |m: &Value| {
-        m.get("role")
-            .and_then(Value::as_str)
-            .map(|r| r.trim().eq_ignore_ascii_case("user"))
-            .unwrap_or(false)
-    };
-    let mut start = messages.len();
-    if let Some(last) = messages.last() {
-        if is_user(last) {
-            start = messages.len() - 1;
-            while start > 0 && is_user(&messages[start - 1]) {
-                start -= 1;
-            }
-        }
-    }
-    for m in messages.iter().skip(start) {
-        if let Some(parts) = m.get("content").and_then(Value::as_array) {
-            for p in parts {
-                let ty = p.get("type").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
-                if matches!(ty.as_str(), "image_url" | "image" | "input_image") {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+/// 当前轮图片上传限制（对齐 Trae 官方 agent-v3 协议与同类实现）。
+const TRAE_IMAGE_MAX_SINGLE_BYTES: usize = 8 * 1024 * 1024;
+const TRAE_IMAGE_MAX_TOTAL_BYTES: usize = 20 * 1024 * 1024;
+const TRAE_IMAGE_CACHE_MAX: usize = 2048;
+
+fn trae_image_is_part(part: &Value) -> bool {
+    let ty = part.get("type").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+    matches!(ty.as_str(), "image_url" | "image" | "input_image") || part.get("image_url").is_some()
 }
 
-fn trae_render_content(content: &Value, current: bool) -> String {
+fn trae_image_url_of(part: &Value) -> Option<String> {
+    let raw = part.get("image_url").or_else(|| part.get("url"))?;
+    if let Some(s) = raw.as_str() {
+        let s = s.trim();
+        if !s.is_empty() {
+            return Some(s.to_string());
+        }
+        return None;
+    }
+    raw.get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// 把 content 拍平成文本；当前活动轮里的图片收集进 `images` 并写成 `[Image #N]`，
+/// 历史轮图片保持占位文字（不上传）。
+fn trae_render_content_into(content: &Value, current: bool, images: &mut Vec<String>) -> String {
     match content {
         Value::String(t) => t.clone(),
         Value::Array(parts) => {
@@ -2957,15 +2957,22 @@ fn trae_render_content(content: &Value, current: bool) -> String {
                     out.push(t.to_string());
                     continue;
                 }
+                if trae_image_is_part(p) {
+                    let url = trae_image_url_of(p).unwrap_or_default();
+                    if current && !url.is_empty() {
+                        images.push(url);
+                        out.push(format!("[Image #{}]", images.len()));
+                    } else {
+                        out.push(TRAE_HISTORY_IMAGE_PLACEHOLDER.to_string());
+                    }
+                    continue;
+                }
                 let ty = p.get("type").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
                 match ty.as_str() {
                     "text" | "input_text" | "output_text" => {
                         if let Some(t) = p.get("text").and_then(Value::as_str) {
                             out.push(t.to_string());
                         }
-                    }
-                    "image_url" | "image" | "input_image" => {
-                        out.push(trae_history_image_placeholder(current));
                     }
                     _ => {
                         if let Some(t) = p.get("text").and_then(Value::as_str) {
@@ -2986,28 +2993,47 @@ fn trae_render_content(content: &Value, current: bool) -> String {
     }
 }
 
-fn trae_history_image_placeholder(current: bool) -> String {
-    let _ = current; // 当前轮带图已在入口回退旧通道，走到这里都是历史图
-    TRAE_HISTORY_IMAGE_PLACEHOLDER.to_string()
-}
-
-/// 把 OpenAI messages 扁平成 agent-v3 的「整段对话 prompt」（User/Assistant/Tool 分段）。
-fn trae_flatten_for_agent(messages: &[Value]) -> Result<(String, String), String> {
+/// 把 OpenAI messages 扁平成 agent-v3 的「整段对话 prompt」。
+///
+/// 同时按「当前活动轮」收集图片 URL：
+/// - 普通用户轮 = 末尾连续 user 消息；
+/// - 同轮工具回灌 = 从末尾 tool/function 向上回溯，穿过 assistant(tool_calls) 直到触发本轮的 user；
+/// - 遇无 tool_calls 的已完成 assistant 回复即止（历史轮图片只留占位、不重传）。
+fn trae_flatten_for_agent(messages: &[Value]) -> Result<(String, String, Vec<String>), String> {
     if messages.is_empty() {
         return Err("messages 不能为空".into());
     }
-    let is_user = |m: &Value| {
-        m.get("role").and_then(Value::as_str).map(|r| r.eq_ignore_ascii_case("user")).unwrap_or(false)
+    let role_of = |m: &Value| -> String {
+        m.get("role")
+            .and_then(Value::as_str)
+            .unwrap_or("user")
+            .trim()
+            .to_ascii_lowercase()
     };
+    // 当前活动轮起点
     let mut turn_start = messages.len();
-    if let Some(last) = messages.last() {
-        if is_user(last) {
-            turn_start = messages.len() - 1;
-            while turn_start > 0 && is_user(&messages[turn_start - 1]) {
-                turn_start -= 1;
-            }
+    for i in (0..messages.len()).rev() {
+        let m = &messages[i];
+        let role = role_of(m);
+        if role == "system" || role == "developer" {
+            continue;
         }
+        if matches!(role.as_str(), "user" | "tool" | "function") {
+            turn_start = i;
+            continue;
+        }
+        let has_calls = m
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .map(|a| !a.is_empty())
+            .unwrap_or(false);
+        if role == "assistant" && has_calls && turn_start < messages.len() {
+            turn_start = i;
+            continue;
+        }
+        break;
     }
+
     // 工具调用 id → 名字（工具结果里补 name 用）
     let mut call_names: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     for m in messages {
@@ -3028,17 +3054,13 @@ fn trae_flatten_for_agent(messages: &[Value]) -> Result<(String, String), String
     }
     let mut blocks: Vec<String> = Vec::new();
     let mut systems: Vec<String> = Vec::new();
+    let mut images: Vec<String> = Vec::new();
     let mut seen_non_system = false;
     for (idx, m) in messages.iter().enumerate() {
-        let role = m
-            .get("role")
-            .and_then(Value::as_str)
-            .unwrap_or("user")
-            .trim()
-            .to_ascii_lowercase();
+        let role = role_of(m);
         let content = m.get("content").cloned().unwrap_or(Value::Null);
         if role == "system" || role == "developer" {
-            let t = trae_render_content(&content, false);
+            let t = trae_render_content_into(&content, false, &mut images);
             if !t.is_empty() {
                 systems.push(t);
             }
@@ -3047,9 +3069,12 @@ fn trae_flatten_for_agent(messages: &[Value]) -> Result<(String, String), String
         seen_non_system = true;
         let current = idx >= turn_start;
         if role == "user" {
-            blocks.push(format!("User: {}", trae_render_content(&content, current)));
+            blocks.push(format!(
+                "User: {}",
+                trae_render_content_into(&content, current, &mut images)
+            ));
         } else if role == "assistant" {
-            let text = trae_render_content(&content, false);
+            let text = trae_render_content_into(&content, false, &mut images);
             let mut out = if text.is_empty() {
                 "Assistant:".to_string()
             } else {
@@ -3079,7 +3104,7 @@ fn trae_flatten_for_agent(messages: &[Value]) -> Result<(String, String), String
             }
             blocks.push(out);
         } else if role == "tool" || role == "function" {
-            let text = trae_render_content(&content, false);
+            let text = trae_render_content_into(&content, current, &mut images);
             let id = m.get("tool_call_id").and_then(Value::as_str).unwrap_or("");
             let name = m
                 .get("name")
@@ -3094,13 +3119,399 @@ fn trae_flatten_for_agent(messages: &[Value]) -> Result<(String, String), String
             };
             blocks.push(format!("{label}:\n{text}"));
         } else {
-            blocks.push(format!("{}: {}", role, trae_render_content(&content, false)));
+            blocks.push(format!(
+                "{}: {}",
+                role,
+                trae_render_content_into(&content, false, &mut images)
+            ));
         }
     }
     if !seen_non_system || blocks.is_empty() {
         return Err("messages 里没有非 system 消息".into());
     }
-    Ok((blocks.join("\n\n"), systems.join("\n\n")))
+    Ok((blocks.join("\n\n"), systems.join("\n\n"), images))
+}
+
+// ---------------------------------------------------------------------------
+// agent-v3 图片上传（get_resource_upload_url → PUT(Content-CRC32) → commit）
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct TraeImageData {
+    bytes: Vec<u8>,
+    mime: String,
+    ext: &'static str,
+}
+
+fn trae_parse_image_data_url(url: &str) -> Result<TraeImageData, String> {
+    let rest = url
+        .trim()
+        .strip_prefix("data:")
+        .ok_or_else(|| "仅支持内联 data:image/(png|jpeg|webp|gif);base64 图片（不接受远程 URL）".to_string())?;
+    let (meta, b64) = rest
+        .split_once(',')
+        .ok_or_else(|| "图片 data URL 缺少逗号分隔".to_string())?;
+    let mut meta_parts = meta.split(';');
+    let mime = meta_parts.next().unwrap_or("").trim().to_ascii_lowercase();
+    if !meta_parts.any(|p| p.trim().eq_ignore_ascii_case("base64")) {
+        return Err("图片 data URL 必须是 base64 编码".to_string());
+    }
+    let ext = match mime.as_str() {
+        "image/png" => "png",
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        other => return Err(format!("不支持的图片格式：{other}")),
+    };
+    let cleaned: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(cleaned.as_bytes())
+        .map_err(|e| format!("图片 base64 解码失败：{e}"))?;
+    if bytes.is_empty() {
+        return Err("图片数据为空".to_string());
+    }
+    if bytes.len() > TRAE_IMAGE_MAX_SINGLE_BYTES {
+        return Err(format!(
+            "单张图片超过上限（{} > {} 字节）",
+            bytes.len(),
+            TRAE_IMAGE_MAX_SINGLE_BYTES
+        ));
+    }
+    Ok(TraeImageData {
+        bytes,
+        mime: if mime == "image/jpg" { "image/jpeg".to_string() } else { mime },
+        ext,
+    })
+}
+
+fn trae_crc32_hex(bytes: &[u8]) -> String {
+    let mut crc: u32 = 0xffff_ffff;
+    for &b in bytes {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    format!("{:08x}", !crc)
+}
+
+fn trae_image_cache() -> &'static std::sync::Mutex<Vec<(String, String)>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<(String, String)>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+fn trae_image_cache_key(uid: &str, bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(bytes);
+    format!("{uid}:{}", hex::encode(h.finalize()))
+}
+
+fn trae_image_cache_get(key: &str) -> Option<String> {
+    let mut guard = trae_image_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let pos = guard.iter().position(|(k, _)| k == key)?;
+    let item = guard.remove(pos);
+    let value = item.1.clone();
+    guard.push(item);
+    Some(value)
+}
+
+fn trae_image_cache_put(key: String, image_id: String) {
+    let mut guard = trae_image_cache().lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|(k, _)| k != &key);
+    guard.push((key, image_id));
+    while guard.len() > TRAE_IMAGE_CACHE_MAX {
+        guard.remove(0);
+    }
+}
+
+fn trae_json_str<'a>(v: &'a Value, keys: &[&str]) -> &'a str {
+    for k in keys {
+        if let Some(s) = v.get(*k).and_then(Value::as_str) {
+            let s = s.trim();
+            if !s.is_empty() {
+                return s;
+            }
+        }
+    }
+    ""
+}
+
+fn trae_unwrap_envelope(v: &Value) -> &Value {
+    for k in ["Result", "result", "data", "Data"] {
+        if let Some(inner) = v.get(k) {
+            if inner.is_object()
+                && (inner.get("store_infos").is_some()
+                    || inner.get("upload_hosts").is_some()
+                    || inner.get("uploadHosts").is_some()
+                    || inner.get("override_resource_id").is_some()
+                    || inner.get("overrideResourceId").is_some())
+            {
+                return inner;
+            }
+        }
+    }
+    v
+}
+
+fn trae_find_override_id(v: &Value, depth: u8) -> String {
+    if depth > 6 {
+        return String::new();
+    }
+    let Value::Object(map) = v else {
+        return String::new();
+    };
+    for k in ["override_resource_id", "overrideResourceId"] {
+        if let Some(s) = map.get(k).and_then(Value::as_str) {
+            let s = s.trim();
+            if !s.is_empty() {
+                return s.to_string();
+            }
+        }
+    }
+    for val in map.values() {
+        let found = trae_find_override_id(val, depth + 1);
+        if !found.is_empty() {
+            return found;
+        }
+    }
+    String::new()
+}
+
+fn trae_first_upload_host(v: Option<&Value>) -> String {
+    match v {
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(Value::Array(items)) => {
+            for item in items {
+                if let Some(s) = item.as_str() {
+                    if !s.trim().is_empty() {
+                        return s.trim().to_string();
+                    }
+                }
+                if item.is_object() {
+                    for k in ["host", "url", "upload_host", "domain"] {
+                        if let Some(s) = item.get(k).and_then(Value::as_str) {
+                            if !s.trim().is_empty() {
+                                return s.trim().to_string();
+                            }
+                        }
+                    }
+                }
+            }
+            String::new()
+        }
+        _ => String::new(),
+    }
+}
+
+/// 官方 agent-v3 请求头（不含一次性加密头）；`accept` 与 `sealed` 由调用方指定。
+fn trae_agent_header_pairs(
+    cred: &TraeCred,
+    accept: &str,
+    sealed: Option<(&str, &str, &str)>,
+) -> Vec<(String, String)> {
+    let request_id = format!("req_{}", uuid::Uuid::new_v4());
+    let trae_request_id = uuid::Uuid::new_v4().to_string();
+    let trace = uuid::Uuid::new_v4().simple().to_string();
+    let span = trace[..16].to_string();
+    let mut h: Vec<(String, String)> = vec![
+        ("content-type".into(), "application/json".into()),
+        ("accept".into(), accept.to_string()),
+        ("user-agent".into(), TRAE_USER_AGENT.into()),
+        ("authorization".into(), format!("Cloud-IDE-JWT {}", cred.jwt)),
+        ("x-cloudide-token".into(), cred.jwt.clone()),
+        ("x-ide-token".into(), cred.jwt.clone()),
+        ("x-uid".into(), cred.uid.clone()),
+        ("x-app-id".into(), TRAE_APP_ID.into()),
+        ("app-version".into(), TRAE_IDE_VERSION.into()),
+        ("x-app-version".into(), TRAE_IDE_VERSION.into()),
+        ("x-ide-version".into(), TRAE_IDE_VERSION.into()),
+        ("x-ide-version-code".into(), TRAE_IDE_VERSION_CODE.into()),
+        ("x-app-version-code".into(), TRAE_IDE_VERSION_CODE.into()),
+        ("x-ide-version-type".into(), "stable".into()),
+        ("x-plugin-channel".into(), "stable_cn".into()),
+        ("package-type".into(), "stable_cn".into()),
+        ("x-device-id".into(), cred.device_id.clone()),
+        ("x-machine-id".into(), cred.machine_id.clone()),
+        ("x-device-type".into(), "windows".into()),
+        ("x-device-cpu".into(), "Intel".into()),
+        ("x-os-version".into(), "Windows 11 Home China".into()),
+        ("x-device-brand".into(), "CREFG-XX".into()),
+        ("request-traffic-type".into(), "prod".into()),
+        ("x-user-region".into(), "CN".into()),
+        ("x-harness".into(), "1".into()),
+        ("x-bridge-transport".into(), "aha".into()),
+        ("x-agent-host-type".into(), "0".into()),
+        ("x-lgw-req-sdk-type".into(), "3".into()),
+        ("x-custom-trace-id".into(), trace.clone()),
+        ("traceparent".into(), format!("00-{trace}-{span}-01")),
+        ("x-flow-traceparent".into(), format!("04-{trace}-{span}-01")),
+        ("x-request-id".into(), request_id),
+        ("x-trae-request-id".into(), trae_request_id),
+    ];
+    if let Some((pin, at, at_ms)) = sealed {
+        h.push(("x-request-pin".into(), pin.to_string()));
+        h.push(("x-requested-at".into(), at.to_string()));
+        h.push(("x-requested-at-ms".into(), at_ms.to_string()));
+    }
+    h
+}
+
+/// 上传一张图片到 Trae 对象存储并返回 `image_id`（缓存按 uid+sha256 隔离）。
+async fn trae_upload_image(cred: &TraeCred, data: &TraeImageData, cache_key: &str) -> Result<String, (StatusCode, String)> {
+    if let Some(hit) = trae_image_cache_get(cache_key) {
+        return Ok(hit);
+    }
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(20))
+        .timeout(std::time::Duration::from_secs(60))
+        .build()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("构造图片上传客户端失败：{e}")))?;
+    // IDE 资源上传接口挂在 trae-api-cn 主机（与 dsh / 官方 IDE 扩展一致；
+    // 对话 create_agent_task 主通道仍走 TRAE_AGENT_V3_HOST）。
+    let base = TRAE_AGENT_HOST.trim_end_matches('/');
+    let plain = || trae_agent_header_pairs(cred, "application/json", None);
+
+    // 1) 申请上传地址
+    let filename = format!("{}.{}", uuid::Uuid::new_v4(), data.ext);
+    let mut req1 = client
+        .post(format!("{base}/api/ide/v1/get_resource_upload_url"))
+        .json(&json!({ "targets": [filename], "biz_type": "image" }));
+    for (k, v) in plain() {
+        req1 = req1.header(k, v);
+    }
+    let resp1 = req1.send().await.map_err(|e| {
+        (
+            StatusCode::BAD_GATEWAY,
+            format!("Trae 图片上传失败（申请上传地址）：{e}"),
+        )
+    })?;
+    let st1 = resp1.status();
+    let text1 = resp1.text().await.unwrap_or_default();
+    if !st1.is_success() {
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            format!(
+                "Trae 图片上传失败（get_resource_upload_url HTTP {}）：{}",
+                st1.as_u16(),
+                text1.chars().take(300).collect::<String>()
+            ),
+        ));
+    }
+    let parsed1: Value = serde_json::from_str(&text1).map_err(|e| {
+        (
+            StatusCode::BAD_GATEWAY,
+            format!("Trae 图片上传失败（get_resource_upload_url 返回非 JSON）：{e}"),
+        )
+    })?;
+    let info = trae_unwrap_envelope(&parsed1);
+    let store = info
+        .get("store_infos")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let store_uri = trae_json_str(&store, &["store_uri", "storeUri"]).to_string();
+    if store_uri.is_empty() {
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            "Trae 图片上传失败：get_resource_upload_url 未返回 store_uri".to_string(),
+        ));
+    }
+    let auth = trae_json_str(&store, &["auth"]).to_string();
+    let session_key = trae_json_str(info, &["session_key", "sessionKey"]).to_string();
+    let mut override_id = {
+        let direct = trae_json_str(&store, &["override_resource_id", "overrideResourceId"]).to_string();
+        if direct.is_empty() {
+            trae_find_override_id(info, 0)
+        } else {
+            direct
+        }
+    };
+    let host = trae_first_upload_host(info.get("upload_hosts").or_else(|| info.get("uploadHosts")));
+    let put_url = if store_uri.to_ascii_lowercase().starts_with("http://")
+        || store_uri.to_ascii_lowercase().starts_with("https://")
+    {
+        store_uri.clone()
+    } else {
+        if host.is_empty() {
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                "Trae 图片上传失败：get_resource_upload_url 未返回 upload_hosts".to_string(),
+            ));
+        }
+        let host = if host.contains("://") {
+            host.trim_end_matches('/').to_string()
+        } else {
+            format!("https://{}", host.trim_end_matches('/'))
+        };
+        format!("{host}/{}", store_uri.trim_start_matches('/'))
+    };
+
+    // 2) PUT 原始字节 + Content-CRC32
+    let put = client
+        .put(&put_url)
+        .header("Authorization", auth)
+        .header("Content-CRC32", trae_crc32_hex(&data.bytes))
+        .header("Content-Type", &data.mime)
+        .body(data.bytes.clone())
+        .send()
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::BAD_GATEWAY,
+                format!("Trae 图片上传失败（对象存储 PUT）：{e}"),
+            )
+        })?;
+    if !put.status().is_success() {
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            format!(
+                "Trae 图片上传失败（对象存储 PUT HTTP {}）：{}",
+                put.status().as_u16(),
+                put.text().await.unwrap_or_default().chars().take(200).collect::<String>()
+            ),
+        ));
+    }
+
+    // 3) commit（best-effort；失败不影响已上传对象）
+    let mut req3 = client
+        .post(format!("{base}/api/ide/v1/commit_resource_upload_result"))
+        .json(&json!({
+            "oids": [store_uri],
+            "success_oids": [store_uri],
+            "session_key": session_key,
+            "biz_type": "image",
+        }));
+    for (k, v) in plain() {
+        req3 = req3.header(k, v);
+    }
+    if let Ok(r3) = req3.send().await {
+        if r3.status().is_success() {
+            if let Ok(text3) = r3.text().await {
+                if let Ok(v3) = serde_json::from_str::<Value>(&text3) {
+                    let got = trae_find_override_id(&v3, 0);
+                    if !got.is_empty() {
+                        override_id = got;
+                    }
+                }
+            }
+        }
+    }
+
+    let image_id = if override_id.is_empty() {
+        store_uri
+    } else {
+        override_id
+    };
+    trae_image_cache_put(cache_key.to_string(), image_id.clone());
+    Ok(image_id)
 }
 
 /// OpenAI tools → agent-v3 的 MCP 工具声明（单 server `client`）。
@@ -3176,24 +3587,65 @@ fn trae_agent_tool_specs(req: &Value) -> (Vec<Value>, Value, Vec<Value>) {
     (servers, mcp_names, available)
 }
 
-fn trae_agent_request(
+async fn trae_agent_request(
     model: &str,
     req: &Value,
     cred: &TraeCred,
-) -> Result<(Value, String), String> {
+) -> Result<(Value, String), (StatusCode, String)> {
     let messages = req
         .get("messages")
         .and_then(Value::as_array)
-        .ok_or_else(|| "messages 必须是数组".to_string())?;
+        .ok_or_else(|| (StatusCode::BAD_REQUEST, "messages 必须是数组".to_string()))?;
     if messages.is_empty() {
-        return Err("messages 不能为空".into());
+        return Err((StatusCode::BAD_REQUEST, "messages 不能为空".into()));
     }
     let msgs_val = Value::Array(messages.clone());
     let seed = crate::modules::gateway_stream::session_seed(model, &cred.uid, &msgs_val);
     let conv_id = trae_agent_conv_id(&seed);
-    let (prompt, system_prompt) = trae_flatten_for_agent(messages)?;
+    let (prompt, system_prompt, image_urls) = trae_flatten_for_agent(messages)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("Trae 请求构造失败：{e}")))?;
+
+    // 当前活动轮图片：先做格式/大小预检（原子上限），再按账号上传（缓存命中不重传）。
+    let mut prepared: Vec<(TraeImageData, String, Option<String>)> = Vec::new();
+    let mut planned_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut planned_bytes = 0usize;
+    for url in &image_urls {
+        let data = trae_parse_image_data_url(url)
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("Trae 图片参数不合法：{e}")))?;
+        let key = trae_image_cache_key(&cred.uid, &data.bytes);
+        let cached = trae_image_cache_get(&key);
+        if cached.is_none() && !planned_keys.contains(&key) {
+            planned_bytes = planned_bytes.saturating_add(data.bytes.len());
+            if planned_bytes > TRAE_IMAGE_MAX_TOTAL_BYTES {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "Trae 当前轮新上传图片总大小超过上限（{} > {} 字节）",
+                        planned_bytes, TRAE_IMAGE_MAX_TOTAL_BYTES
+                    ),
+                ));
+            }
+            planned_keys.insert(key.clone());
+        }
+        prepared.push((data, key, cached));
+    }
+    let mut image_ids: Vec<String> = Vec::new();
+    for (data, key, cached) in prepared {
+        if let Some(id) = cached {
+            image_ids.push(id);
+        } else {
+            image_ids.push(trae_upload_image(cred, &data, &key).await?);
+        }
+    }
+
     let (servers, mcp_names, available) = trae_agent_tool_specs(req);
-    let query = json!([{ "type": "text", "data": { "content": prompt } }]).to_string();
+    let mut query_items = vec![json!({ "type": "text", "data": { "content": prompt } })];
+    let mut msg_items = vec![json!({ "type": "text", "text_content": prompt })];
+    for id in &image_ids {
+        query_items.push(json!({ "type": "image", "data": { "image_id": id } }));
+        msg_items.push(json!({ "type": "image", "image_id": id }));
+    }
+    let query = Value::Array(query_items).to_string();
     let now = crate::modules::qoder_accounts::now_ms();
     let now_secs = now / 1000;
     // 日期/时间（Asia/Shanghai ≈ UTC+8；只用于 render_context 变量，取整日即可）
@@ -3328,7 +3780,7 @@ fn trae_agent_request(
         "user_input".into(),
         json!({
             "id": session_id,
-            "messages": [{"type": "text", "text_content": prompt}],
+            "messages": msg_items,
             "query": query,
         }),
     );
@@ -3378,7 +3830,8 @@ async fn trae_agent_send(
     body: &Value,
     timeout_s: u64,
 ) -> Result<reqwest::Response, (StatusCode, String)> {
-    let plain = serde_json::to_string(body).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("序列化失败：{e}")))?;
+    let plain = serde_json::to_string(body)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("序列化失败：{e}")))?;
     let (enc, pin, ts) = trae_agent_encrypt(&plain)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let client = reqwest::Client::builder()
@@ -3387,50 +3840,12 @@ async fn trae_agent_send(
         .build()
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("构造客户端失败：{e}")))?;
     let url = format!("{TRAE_AGENT_V3_HOST}{TRAE_AGENT_V3_PATH}");
-    let request_id = format!("req_{}", uuid::Uuid::new_v4());
-    let trae_request_id = uuid::Uuid::new_v4().to_string();
-    let trace = uuid::Uuid::new_v4().simple().to_string();
-    let span = &trace[..16];
     let now_ms = crate::modules::qoder_accounts::now_ms().to_string();
-
-    let resp = client
-        .post(&url)
-        .header("content-type", "application/json")
-        .header("accept", "text/event-stream")
-        .header("user-agent", TRAE_USER_AGENT)
-        .header("authorization", format!("Cloud-IDE-JWT {}", cred.jwt))
-        .header("x-cloudide-token", &cred.jwt)
-        .header("x-ide-token", &cred.jwt)
-        .header("x-uid", &cred.uid)
-        .header("x-app-id", TRAE_APP_ID)
-        .header("app-version", TRAE_IDE_VERSION)
-        .header("x-app-version", TRAE_IDE_VERSION)
-        .header("x-ide-version", TRAE_IDE_VERSION)
-        .header("x-ide-version-code", TRAE_IDE_VERSION_CODE)
-        .header("x-app-version-code", TRAE_IDE_VERSION_CODE)
-        .header("x-ide-version-type", "stable")
-        .header("x-plugin-channel", "stable_cn")
-        .header("package-type", "stable_cn")
-        .header("x-device-id", &cred.device_id)
-        .header("x-machine-id", &cred.machine_id)
-        .header("x-device-type", "windows")
-        .header("x-device-cpu", "Intel")
-        .header("x-os-version", "Windows 11 Home China")
-        .header("x-device-brand", "CREFG-XX")
-        .header("request-traffic-type", "prod")
-        .header("x-user-region", "CN")
-        .header("x-harness", "1")
-        .header("x-bridge-transport", "aha")
-        .header("x-agent-host-type", "0")
-        .header("x-lgw-req-sdk-type", "3")
-        .header("x-custom-trace-id", &trace)
-        .header("traceparent", format!("00-{trace}-{span}-01"))
-        .header("x-flow-traceparent", format!("04-{trace}-{span}-01"))
-        .header("x-request-id", request_id)
-        .header("x-trae-request-id", trae_request_id)
-        .header("x-request-pin", pin)
-        .header("x-requested-at", ts)
-        .header("x-requested-at-ms", now_ms)
+    let mut rb = client.post(&url);
+    for (k, v) in trae_agent_header_pairs(cred, "text/event-stream", Some((&pin, &ts, &now_ms))) {
+        rb = rb.header(k, v);
+    }
+    let resp = rb
         .body(enc)
         .send()
         .await
@@ -3449,6 +3864,7 @@ async fn trae_agent_send(
     }
     Ok(resp)
 }
+
 
 /// 把 agent-v3 的 `run_mcp` 调用还原成客户端声明的工具名与参数。
 pub(crate) fn trae_agent_unwrap_tool(name: &str, args: &str) -> (String, String) {
@@ -4550,8 +4966,7 @@ async fn trae_agent_forward(
     })?;
     let mut last: Option<(StatusCode, String)> = None;
     for attempt in 0..2u8 {
-        let (body, seed) = trae_agent_request(model, req, &cred)
-            .map_err(|e| (StatusCode::BAD_REQUEST, format!("Trae 请求构造失败：{e}")))?;
+        let (body, seed) = trae_agent_request(model, req, &cred).await?;
         let resp = match trae_agent_send(&cred, &body, 180).await {
             Ok(r) => r,
             Err((st, msg)) if attempt == 0 && msg.contains("4011") => {
@@ -4582,13 +4997,9 @@ async fn trae_forward(
     scope: &str,
 ) -> Result<Value, (StatusCode, String)> {
     // 新版 Trae CN 主通道：`llm_utils_chat` 对 SOLO 账号已不再放行（4011），
-    // 走 agent-v3 `create_agent_task`。带当前轮图片时回退旧通道，避免静默丢图。
-    let has_current_image = req
-        .get("messages")
-        .and_then(Value::as_array)
-        .map(|m| trae_agent_has_current_image(m))
-        .unwrap_or(false);
-    if scope == "trae-cn" && !has_current_image {
+    // 且旧通道带图请求会被 403 access_rejected [U002]（issue #38）。
+    // 文本与图片统一走 agent-v3 `create_agent_task`（图片先走资源上传三步）。
+    if scope == "trae-cn" {
         return trae_agent_forward(model, req, uid).await;
     }
     let resp = match trae_post(model, req, 180, uid.as_deref()).await? {
@@ -4629,11 +5040,9 @@ async fn trae_agent_stream(
     })?;
     let mut last: Option<(StatusCode, String)> = None;
     for attempt in 0..2u8 {
-        let (body, seed) = match trae_agent_request(model, req, &cred) {
+        let (body, seed) = match trae_agent_request(model, req, &cred).await {
             Ok(v) => v,
-            Err(e) => {
-                return Err((StatusCode::BAD_REQUEST, format!("Trae 请求构造失败：{e}")))
-            }
+            Err(e) => return Err(e),
         };
         let resp = match trae_agent_send(&cred, &body, 900).await {
             Ok(r) => r,
@@ -4702,12 +5111,7 @@ async fn trae_stream(
     uid: Option<String>,
     scope: &str,
 ) -> Result<Upstream, (StatusCode, String)> {
-    let has_current_image = req
-        .get("messages")
-        .and_then(Value::as_array)
-        .map(|m| trae_agent_has_current_image(m))
-        .unwrap_or(false);
-    if scope == "trae-cn" && !has_current_image {
+    if scope == "trae-cn" {
         return trae_agent_stream(model, req, trace, uid).await;
     }
     let resp = match trae_post(model, req, 900, uid.as_deref()).await? {
@@ -5961,11 +6365,50 @@ mod trae_agent_tests {
             json!({"role":"assistant","content":"你好呀"}),
             json!({"role":"user","content":[{"type":"text","text":"再见"}]}),
         ];
-        let (prompt, system) = trae_flatten_for_agent(&msgs).unwrap();
+        let (prompt, system, images) = trae_flatten_for_agent(&msgs).unwrap();
         assert!(system.contains("你是助手"));
         assert!(prompt.contains("User: 你好"));
         assert!(prompt.contains("Assistant: 你好呀"));
         assert!(prompt.contains("User: 再见"));
+        assert!(images.is_empty());
+    }
+
+    #[test]
+    fn flatten_collects_current_turn_images_and_marks_history() {
+        let img = "data:image/png;base64,iVBORw0KGgo=";
+        let msgs = vec![
+            json!({"role":"user","content":[{"type":"text","text":"旧图"},{"type":"image_url","image_url":{"url":img}}]}),
+            json!({"role":"assistant","content":"看到了"}),
+            json!({"role":"user","content":[{"type":"text","text":"看这张"},{"type":"image_url","image_url":{"url":img}}]}),
+        ];
+        let (prompt, _sys, images) = trae_flatten_for_agent(&msgs).unwrap();
+        assert_eq!(images, vec![img.to_string()], "只收集当前活动轮图片");
+        assert!(prompt.contains("历史图片"), "历史轮图片只保留占位: {prompt}");
+        assert!(prompt.contains("[Image #1]"), "当前轮图片要带编号标记: {prompt}");
+
+        // 同轮工具回灌：穿过后端 assistant(tool_calls) / tool 回到触发本轮的 user 图片
+        let msgs2 = vec![
+            json!({"role":"user","content":[{"type":"text","text":"找图"},{"type":"image_url","image_url":{"url":img}}]}),
+            json!({"role":"assistant","content":"","tool_calls":[{"id":"c1","function":{"name":"read","arguments":"{}"}}]}),
+            json!({"role":"tool","tool_call_id":"c1","content":"ok"}),
+        ];
+        let (_, _, images2) = trae_flatten_for_agent(&msgs2).unwrap();
+        assert_eq!(images2, vec![img.to_string()]);
+    }
+
+    #[test]
+    fn image_upload_helpers_validate_and_checksum() {
+        let data = trae_parse_image_data_url("data:image/png;base64,iVBORw0KGgo=").unwrap();
+        assert_eq!(data.mime, "image/png");
+        assert_eq!(data.ext, "png");
+        assert!(!data.bytes.is_empty());
+        assert!(trae_parse_image_data_url("https://example.com/a.png")
+            .err()
+            .unwrap_or_default()
+            .contains("内联"));
+        assert!(trae_parse_image_data_url("data:image/svg+xml;base64,PHN2Zz4=").is_err());
+        // CRC-32("123456789") = 0xcbf43926
+        assert_eq!(trae_crc32_hex(b"123456789"), "cbf43926");
     }
 
     #[test]

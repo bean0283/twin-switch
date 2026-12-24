@@ -50,7 +50,11 @@ use crate::modules::config::{now_ms, store_dir};
 /// 官方客户端版本。**客户端升级后必须跟着改**（上游按版本校验，旧版会被判 12403 / 11128）。
 ///
 /// 取证方式：`C:\Program Files\WorkBuddy\resources\install-manifest.json` 的 `appVersion`。
-pub const CLIENT_VERSION: &str = "5.9.3";
+pub const CLIENT_VERSION: &str = "5.13.2";
+/// 官方客户端内置 CLI 版本（UA 第三段）。
+pub const CLIENT_CLI_VERSION: &str = "2.185.0";
+/// 官方 WorkBuddy 5.13.2 桌面客户端 UA（双写 + CLI 三段）。
+pub const CLIENT_UA: &str = "WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0";
 
 /// 一个伪装档位。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,58 +129,50 @@ pub fn is_channel_block(status: u16, text: &str) -> bool {
 /// 构造发往上游的请求头（`(name, value)` 有序表；后写覆盖先写）。
 ///
 /// `OfficialScrub` / `SystemAsUser*` 用官方全套头；`Legacy` 保持旧行为不变。
-pub fn headers(variant: Variant, token: &str, uid: &str) -> Vec<(String, String)> {
+pub fn headers(_variant: Variant, token: &str, uid: &str) -> Vec<(String, String)> {
+    // ⚠️ 2026-12-24（参考 issue #345 / WorkBuddy 5.13.2 客户端抓包）：
+    // 旧的 web 风格头（Origin/Referer/Accept-Language/X-CodeBuddy-Request/X-Requested-With/
+    // X-Private-Data/企业头）与 `WorkBuddy/5.9.3` UA 已不是客户端目前发送的形状，
+    // 上游会「先 200 后立即 401」并吊销会话。所有档位统一发官方 5.13.2 桌面头；
+    // 档位只保留请求体适配差异（system 清洗/搬运），不再靠换头兜底（换回旧头 = 触发 401）。
     let mut h: Vec<(String, String)> = vec![
         ("content-type".into(), "application/json".into()),
-        ("accept".into(), "text/event-stream".into()),
+        ("accept".into(), "application/json, text/event-stream".into()),
         ("authorization".into(), format!("Bearer {token}")),
+        ("user-agent".into(), CLIENT_UA.to_string()),
+        ("x-agent-core".into(), "agent-cli".into()),
+        ("x-agent-intent".into(), "craft".into()),
+        ("x-agent-purpose".into(), "conversation".into()),
+        ("x-agent-runtime".into(), "local-agent".into()),
+        ("x-agent-type".into(), "main".into()),
+        ("x-ide-name".into(), "WorkBuddy".into()),
+        ("x-ide-type".into(), "WorkBuddy".into()),
+        ("x-ide-version".into(), CLIENT_VERSION.into()),
+        ("x-domain".into(), "www.workbuddy.cn".into()),
+        ("x-product".into(), "SaaS".into()),
     ];
-    if variant == Variant::Legacy {
-        h.push((
-            "user-agent".into(),
-            crate::modules::gateway_models::WORKBUDDY_UA.to_string(),
-        ));
-        h.push(("x-product".into(), "SaaS".into()));
-        return h;
-    }
-
-    // ---- 以下逐项对照 asar 里的 buildVlmGatewayHeaders / applyGatewayHeaders ----
-    let trace = uuid::Uuid::new_v4().simple().to_string(); // 32 hex
-    let span = trace[..16].to_string();
-    let parent_full = uuid::Uuid::new_v4().simple().to_string();
-    let parent = parent_full[..16].to_string();
-    let conv = uuid::Uuid::new_v4().to_string();
-
-    h.extend([
-        // UA 官方是**双写**：`WorkBuddy/5.9.3 WorkBuddy/5.9.3`
-        ("user-agent".to_string(), format!("WorkBuddy/{CLIENT_VERSION} WorkBuddy/{CLIENT_VERSION}")),
-        ("accept-encoding".to_string(), "identity".to_string()),
-        ("x-requested-with".to_string(), "XMLHttpRequest".to_string()),
-        ("x-product".to_string(), "SaaS".to_string()),
-        ("x-ide-type".to_string(), "WorkBuddy".to_string()),
-        ("x-ide-name".to_string(), "WorkBuddy".to_string()),
-        ("x-ide-version".to_string(), CLIENT_VERSION.to_string()),
-        ("x-private-data".to_string(), "true".to_string()),
-        ("x-codebuddy-request".to_string(), "1".to_string()),
-        ("x-agent-intent".to_string(), "craft".to_string()),
-        ("x-agent-purpose".to_string(), "conversation".to_string()),
-        ("x-conversation-id".to_string(), conv),
-        ("x-conversation-request-id".to_string(), uuid::Uuid::new_v4().to_string()),
-        ("x-conversation-message-id".to_string(), uuid::Uuid::new_v4().to_string()),
-        ("acp-connection-id".to_string(), uuid::Uuid::new_v4().to_string()),
-        ("x-request-id".to_string(), uuid::Uuid::new_v4().to_string()),
-        ("traceparent".to_string(), format!("00-{trace}-{span}-01")),
-        ("b3".to_string(), format!("{trace}-{span}-1-{parent}")),
-        ("x-b3-traceid".to_string(), trace.clone()),
-        ("x-b3-spanid".to_string(), span.clone()),
-        ("x-b3-parentspanid".to_string(), parent.clone()),
-        ("x-b3-sampled".to_string(), "1".to_string()),
-        ("x-trace-id".to_string(), trace),
-    ]);
-    // 账号身份头：官方只在本机登录态里带，值就是账号 uid（不是 token，不涉密）。
     if !uid.trim().is_empty() {
-        h.push(("x-user-id".to_string(), uid.trim().to_string()));
+        h.push(("x-user-id".into(), uid.trim().to_string()));
     }
+    // 会话头：X-Conversation-ID 用 UUIDv4（每轮重新生成），消息/请求/追踪 id 保持官方
+    // 关系：X-Request-ID = X-Conversation-Message-ID（32 hex），
+    // X-Root-Request-ID = X-Conversation-Request-ID，X-B3-SpanId = 消息 id 前 16 位。
+    let conv = uuid::Uuid::new_v4().to_string();
+    let msg_id = uuid::Uuid::new_v4().simple().to_string();
+    let req_id = uuid::Uuid::new_v4().simple().to_string();
+    let trace = uuid::Uuid::new_v4().simple().to_string();
+    let span = msg_id[..16].to_string();
+    h.extend([
+        ("x-conversation-id".into(), conv),
+        ("x-conversation-message-id".into(), msg_id.clone()),
+        ("x-conversation-request-id".into(), req_id.clone()),
+        ("x-request-id".into(), msg_id),
+        ("x-root-request-id".into(), req_id),
+        ("x-trace-id".into(), trace.clone()),
+        ("x-b3-traceid".into(), trace),
+        ("x-b3-spanid".into(), span),
+        ("x-b3-sampled".into(), "1".into()),
+    ]);
     h
 }
 
@@ -751,23 +747,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 官方头必须齐：缺 `x-ide-*` / `x-codebuddy-request` 会被判非官方渠道。
+    /// 2026-12-24（参考 #345）：对齐 WorkBuddy 5.13.2 官方客户端 chat 请求头。
+    /// 旧头族会被上游「先 200 后 401」并吊销账号会话，所以所有档位统一发官方头。
     #[test]
-    fn official_headers_are_complete() {
+    fn official_headers_match_workbuddy_5132_shape() {
         let h = headers(Variant::SystemAsUser, "tok", "uid-1");
         let get = |k: &str| h.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
         for k in [
-            "x-product", "x-ide-type", "x-ide-name", "x-ide-version", "x-private-data",
-            "x-codebuddy-request", "x-agent-intent", "x-agent-purpose", "x-conversation-id",
-            "traceparent", "b3", "x-b3-traceid", "x-trace-id", "x-user-id", "user-agent",
+            "accept", "content-type", "authorization", "user-agent", "x-agent-core",
+            "x-agent-intent", "x-agent-purpose", "x-agent-runtime", "x-agent-type",
+            "x-ide-name", "x-ide-type", "x-ide-version", "x-domain", "x-product",
+            "x-user-id", "x-conversation-id", "x-conversation-message-id",
+            "x-conversation-request-id", "x-request-id", "x-root-request-id",
+            "x-trace-id", "x-b3-traceid", "x-b3-spanid", "x-b3-sampled",
         ] {
             assert!(get(k).is_some_and(|v| !v.is_empty()), "缺头 {k}");
         }
+        assert_eq!(h.len(), 24, "官方 5.13.2 聊天请求头共 24 个（含 uid）: {:?}", h.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>());
+        assert_eq!(get("user-agent").unwrap(), CLIENT_UA);
+        assert_eq!(get("x-domain").unwrap(), "www.workbuddy.cn");
         assert_eq!(get("x-ide-version").unwrap(), CLIENT_VERSION);
-        assert_eq!(get("user-agent").unwrap(), format!("WorkBuddy/{CLIENT_VERSION} WorkBuddy/{CLIENT_VERSION}"),
-                   "官方客户端 UA 是双写的，单写会被 12403/11128");
-        // Legacy 保持旧形状（不因这次改动影响 A/B 对照能力）
-        let legacy = headers(Variant::Legacy, "tok", "uid-1");
-        assert!(legacy.iter().all(|(n, _)| n != "x-ide-type"));
+        assert_eq!(get("x-request-id"), get("x-conversation-message-id"));
+        assert_eq!(get("x-root-request-id"), get("x-conversation-request-id"));
+        assert_eq!(get("x-b3-spanid").unwrap(), get("x-conversation-message-id").unwrap()[..16].to_string());
+        for k in [
+            "origin", "referer", "accept-language", "x-codebuddy-request",
+            "x-requested-with", "x-private-data", "x-enterprise-id",
+            "x-no-enterprise-id", "x-no-department-info", "acp-connection-id",
+            "traceparent", "b3", "x-b3-parentspanid",
+        ] {
+            assert!(get(k).is_none(), "不应发送旧头 {k}");
+        }
+        let no_uid = headers(Variant::Legacy, "tok", "");
+        assert!(no_uid.iter().all(|(n, _)| n != "x-user-id" && n != "x-no-user-id"));
+        assert!(no_uid.iter().any(|(n, _)| n == "x-ide-type"), "Legacy 档也发官方头，避免回落旧头触发 401");
     }
 }

@@ -576,8 +576,10 @@ fn resource_auth_headers(account: &Value, base: &str) -> HashMap<String, String>
 /// ⚠️⚠️ 前缀是 `/v2/plugin`（OAuth 续期），**不是** `/v2/billing/meter`（账单/报表）。
 ///    两者一字之差，打错时服务端不会说「路径错了」，只会回一个业务错误码 ⇒
 ///    表现成「刷新永远失败」。见 [`PLUGIN_API_PREFIX`] 的注释。
-fn refresh_url(account: &Value) -> String {
-    format!("{}{PLUGIN_API_PREFIX}/auth/token/refresh", api_base_for(account))
+fn refresh_url(_account: &Value) -> String {
+    // WorkBuddy 5.13.2 客户端续期走 www.workbuddy.cn（参考 issue #345）；
+    // 旧 codebuddy.cn 域名在部分账号上会被端侧会话风控拒绝。
+    format!("{}{PLUGIN_API_PREFIX}/auth/token/refresh", WORKBUDDY_WEB_ENDPOINT)
 }
 
 /// 刷新请求头。
@@ -588,6 +590,10 @@ fn refresh_headers(account: &Value, refresh_token: &str) -> HashMap<String, Stri
     let mut headers = build_auth_headers(account);
     headers.insert("X-Refresh-Token".to_string(), refresh_token.to_string());
     headers.insert("X-Auth-Refresh-Source".to_string(), "plugin".to_string());
+    headers.insert(
+        "User-Agent".to_string(),
+        crate::modules::gateway_models::WORKBUDDY_UA.to_string(),
+    );
     headers
 }
 
@@ -2387,11 +2393,11 @@ mod tests {
     #[test]
     fn refresh_url_uses_the_plugin_prefix_not_the_billing_one() {
         let acc = json!({"uid": "u-1", "domain": "www.codebuddy.cn"});
+        // WorkBuddy 5.13.2：续期统一走 www.workbuddy.cn（参考 #345）。
         assert_eq!(
             refresh_url(&acc),
-            "https://www.codebuddy.cn/v2/plugin/auth/token/refresh"
+            "https://www.workbuddy.cn/v2/plugin/auth/token/refresh"
         );
-        // 国内版另一个合法 origin 同样要落在 plugin 前缀上。
         assert_eq!(
             refresh_url(&json!({"uid": "u-2", "domain": "www.workbuddy.cn"})),
             "https://www.workbuddy.cn/v2/plugin/auth/token/refresh"
