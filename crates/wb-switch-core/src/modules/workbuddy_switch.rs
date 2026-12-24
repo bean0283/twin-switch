@@ -302,13 +302,16 @@ pub fn switch_to(
     //    ⚠️ 必须在写登录态**之前**取，写完读到的就是目标账号了。
     let previous_uid = workbuddy_auth::current_uid();
 
-    // 0.5) 目标账号就是当前登录账号时，先用登录态文件里的凭据修正账号档（只动凭据字段）。
-    //
-    // 为什么：登录态文件才是客户端实际在用的那份，账号库可能落后于客户端自己的
-    // 令牌轮换 —— 不修正的话，写回的可能是**已消费的旧 refresh_token**，
-    // 客户端随后自刷会被上游判成「令牌复用」而吊销整族（2026-12-21 排查）。
-    let acc = if !target_uid.is_empty() && previous_uid.as_deref() == Some(target_uid.as_str()) {
+    // 0.5) 目标账号是当前登录账号：用登录态文件凭据修正账号档；否则从该账号最新一份
+    //      登录态备份里取（仅当比账号库更新时）。两种都只动凭据字段。
+    //      不修正的话，写回的可能是**已消费的旧 refresh_token**，
+    //      客户端随后自刷会被上游判成「令牌复用」而吊销整族（2026-12-21 排查）。
+    let acc = if target_uid.is_empty() {
+        acc
+    } else if previous_uid.as_deref() == Some(target_uid.as_str()) {
         merge_local_credentials(acc, workbuddy_auth::import_from_auth_file().as_ref(), &target_uid)
+    } else if let Some(backup_rec) = workbuddy_auth::latest_backup_for_uid(&target_uid) {
+        merge_backup_credentials_if_newer(acc, &backup_rec, &target_uid)
     } else {
         acc
     };
@@ -698,6 +701,8 @@ fn restore_backup(backup: &Path) -> Result<(), String> {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     std::fs::copy(backup, &dest).map_err(|e| e.to_string())?;
+    // 备份里的令牌可能已被消费（切走后该账号又被刷新过）：账号库若更新一代则以它为准。
+    adopt_vault_credentials_if_newer(&dest);
     // 备份里没有退出标记语义：还原后清理，避免 WorkBuddy 仍显示未登录
     let mut marker = dest.as_os_str().to_os_string();
     marker.push(".logged-out");
@@ -734,6 +739,63 @@ fn merge_local_credentials(acc: Value, local: Option<&Value>, target_uid: &str) 
         }
     }
     acc
+}
+
+/// 账号记录里 access token 的到期时间（毫秒）；没有或信封解不出明文返回 `0`。
+fn token_exp_ms(acc: &Value) -> i64 {
+    if let Some(ms) = acc.get("expiresAt").and_then(|v| v.as_i64()) {
+        if ms > 0 {
+            return crate::modules::jwt::normalize_ms(ms);
+        }
+    }
+    let token = workbuddy_auth::secret_value(acc, "access_token")
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default();
+    crate::modules::jwt::exp_ms(&token)
+}
+
+/// 只有当备份里的凭据确实比账号库更新时才合并（防止旧备份把当前新代降级）。
+fn merge_backup_credentials_if_newer(acc: Value, backup: &Value, target_uid: &str) -> Value {
+    if workbuddy_auth::get_str(backup, "uid").as_deref() != Some(target_uid) {
+        return acc;
+    }
+    if token_exp_ms(backup) <= token_exp_ms(&acc).saturating_add(1000) {
+        return acc;
+    }
+    let mut merged = merge_local_credentials(acc, Some(backup), target_uid);
+    // 备份记录里的到期时间可能是秒：合并前统一成毫秒（与 refresh 落盘口径一致）。
+    workbuddy_auth::normalize_cred_ts(&mut merged);
+    merged
+}
+
+/// 还原备份后，若账号库里同一 uid 有更新一代的凭据（备份之后账号被刷新过），
+/// 用它补写登录态文件的 token 字段 —— 否则写回的是已消费旧令牌，客户端自刷被判复用。
+fn adopt_vault_credentials_if_newer(dest: &Path) {
+    let Some(root) = workbuddy_auth::read_auth_file_at(dest) else {
+        return;
+    };
+    let Some(uid) = workbuddy_auth::current_uid_of(&root) else {
+        return;
+    };
+    let Some(backup_rec) = workbuddy_auth::imported_account_from_root(root) else {
+        return;
+    };
+    let Some(vault_rec) = workbuddy_vault::load_accounts()
+        .into_iter()
+        .find(|a| workbuddy_auth::get_str(a, "uid").as_deref() == Some(uid.as_str()))
+    else {
+        return;
+    };
+    if token_exp_ms(&vault_rec) <= token_exp_ms(&backup_rec).saturating_add(1000) {
+        return;
+    }
+    // best-effort：失败不影响回滚本身，但必须留痕——否则「回滚后仍被注销」无从排查。
+    if let Err(e) = workbuddy_auth::patch_auth_tokens_in_auth_file(&vault_rec, &uid) {
+        crate::modules::diag_log::warn(
+            "workbuddy-switch",
+            format!("回滚后用账号库更新凭据补写登录态失败 uid={uid}：{e}"),
+        );
+    }
 }
 
 /// 切换前的门禁检查（只读）：进程状态、登录态可用性、目标账号是否已在登录。
@@ -817,6 +879,30 @@ mod tests {
         assert_eq!(untouched["access_token"], "at-old");
         let none = merge_local_credentials(acc, None, "u-1");
         assert_eq!(none["access_token"], "at-old");
+    }
+
+    #[test]
+    fn merge_backup_credentials_only_when_newer() {
+        let acc = json!({
+            "id": "a1", "uid": "u-1", "access_token": "at-old", "refresh_token": "rt-old",
+            "expiresAt": 1_000_000_000_000i64
+        });
+        let newer = json!({
+            "uid": "u-1", "access_token": "at-new", "refresh_token": "rt-new",
+            "expiresAt": 1_000_000_100_000i64
+        });
+        let merged = merge_backup_credentials_if_newer(acc.clone(), &newer, "u-1");
+        assert_eq!(merged["access_token"], "at-new");
+        assert_eq!(merged["refresh_token"], "rt-new");
+
+        let older = json!({
+            "uid": "u-1", "access_token": "at-ancient", "expiresAt": 1_000_000_000_000i64
+        });
+        let kept = merge_backup_credentials_if_newer(acc.clone(), &older, "u-1");
+        assert_eq!(kept["access_token"], "at-old", "旧备份不能把当前代降级");
+
+        let other_uid = merge_backup_credentials_if_newer(acc.clone(), &newer, "u-2");
+        assert_eq!(other_uid["access_token"], "at-old", "uid 不符不合并");
     }
 
     #[test]

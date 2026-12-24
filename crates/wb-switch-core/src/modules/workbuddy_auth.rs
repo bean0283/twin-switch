@@ -206,6 +206,42 @@ pub fn backup_auth_file() -> Option<PathBuf> {
     Some(dest)
 }
 
+/// 备份目录里找该 uid 最新一份登录态备份，按账号库记录形状返回（没有则 `None`）。
+///
+/// 切回某账号时账号库凭据可能落后于它上次被切走时的登录态（客户端在那一轮里自己刷新过），
+/// 从备份里捞最新一代来对齐，避免把已消费的旧 refresh_token 写回登录态文件。
+pub fn latest_backup_for_uid(uid: &str) -> Option<Value> {
+    if uid.is_empty() {
+        return None;
+    }
+    let dir = backup_dir();
+    let mut best: Option<(std::time::SystemTime, Value)> = None;
+    for ent in std::fs::read_dir(&dir).ok()?.flatten() {
+        let path = ent.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("info") {
+            continue;
+        }
+        let Some(root) = read_auth_file_at(&path) else {
+            continue;
+        };
+        if current_uid_of(&root).as_deref() != Some(uid) {
+            continue;
+        }
+        let Some(rec) = imported_account_from_root(root) else {
+            continue;
+        };
+        let ts = ent
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        if best.as_ref().map(|(b, _)| ts > *b).unwrap_or(true) {
+            best = Some((ts, rec));
+        }
+    }
+    best.map(|(_, v)| v)
+}
+
 /// 从账号库记录构造官方 `account` 字段。
 pub fn build_account_obj(acc: &Value) -> Value {
     let mut obj: Map<String, Value> = match acc.get("profile_raw") {
@@ -251,6 +287,7 @@ pub fn build_account_obj(acc: &Value) -> Value {
 ///
 /// token 用 `secret_value` 读取：明文字符串与 5.6 加密信封都原样写回，
 /// 由 WorkBuddy 自行解密（同一 keyblob）。
+/// `expiresAt` 缺失/非正时用明文 token 的 JWT exp 兜底；信封解不出才落 `expiresIn: 0`。
 pub fn build_auth_obj(acc: &Value) -> Value {
     let mut obj: Map<String, Value> = Map::new();
     let raw = acc.get("auth_raw");
@@ -266,7 +303,24 @@ pub fn build_auth_obj(acc: &Value) -> Value {
         .and_then(|v| v.as_str())
         .unwrap_or("Bearer")
         .to_string();
-    let expires_at = acc.get("expiresAt").and_then(|v| v.as_i64());
+    // expiresAt 缺失或 <=0 时，用**明文** access_token 的 JWT exp 兜底（加密信封解不出，
+    // 走原 expiresIn=0 分支）。否则写出 expiresIn=0，客户端一启动就判过期、立即自刷 ——
+    // 若 refresh_token 恰是旧代，会被上游判「令牌复用」而吊销整族（2026-12-24 排查）。
+    // ⚠️ 账档值先过 normalize_ms：导入路径（parse_ts）不做秒→毫秒换算，秒值原样写进
+    //    登录态的话 expiresIn 一样被算成 0，JWT 兜底挡不住「有值但单位是秒」的情况。
+    let expires_at = acc
+        .get("expiresAt")
+        .and_then(|v| v.as_i64())
+        .filter(|m| *m > 0)
+        .map(crate::modules::jwt::normalize_ms)
+        .filter(|m| *m > 0)
+        .or_else(|| {
+            let token = secret_value(acc, "access_token")
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_default();
+            let ms = crate::modules::jwt::exp_ms(&token);
+            (ms > 0).then_some(ms)
+        });
     let now = now_ms();
 
     obj.insert(
@@ -555,6 +609,21 @@ fn parse_ts(v: Option<&Value>) -> Option<i64> {
     }
 }
 
+/// 把账号记录里的到期时间统一成**毫秒**（`expiresAt` / `refreshExpiresAt`，>0 才动）。
+///
+/// 为什么要有它：导入路径 [`parse_ts`] 不做秒→毫秒换算，备份/登录态里带出来的可能是
+/// 秒值。秒值进账号库后，与毫秒当前时间比较会被判成「永远过期」，写进登录态则
+/// `expiresIn` 被算成 0 —— 客户端一启动就刷新。写回/合并前统一归一。
+pub fn normalize_cred_ts(rec: &mut Value) {
+    for key in ["expiresAt", "refreshExpiresAt"] {
+        if let Some(v) = rec.get(key).and_then(Value::as_i64) {
+            if v > 0 {
+                rec[key] = json!(crate::modules::jwt::normalize_ms(v));
+            }
+        }
+    }
+}
+
 fn setdefault(map: &mut Map<String, Value>, key: &str, value: Value) {
     if !map.contains_key(key) {
         map.insert(key.to_string(), value);
@@ -765,5 +834,53 @@ mod tests {
         assert_eq!(current_uid_of(&json!({"account": {"uid": "u-1"}})), Some("u-1".to_string()));
         assert_eq!(current_uid_of(&json!({"uid": "u-root"})), Some("u-root".to_string()));
         assert_eq!(current_uid_of(&json!({})), None);
+    }
+
+    #[test]
+    fn build_auth_obj_falls_back_to_jwt_exp_when_expires_at_missing() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine;
+
+        // 造一个 exp 为毫秒的明文 JWT（不签名，解析用不到）；exp 必须在未来，
+        // 否则 expiresIn 被 `.max(0)` 归零，测不出兜底是否生效
+        let head = URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256","typ":"JWT"}"#);
+        let body = URL_SAFE_NO_PAD.encode(br#"{"exp":1798920888000}"#);
+        let token = format!("{head}.{body}.sig");
+
+        // 账号档没有 expiresAt：用 JWT exp 兜底，expiresIn 必须为正
+        let auth = build_auth_obj(&json!({"uid": "u-1", "access_token": token, "refresh_token": "rt"}));
+        assert_eq!(auth["expiresAt"], 1798920888000i64);
+        assert!(auth["expiresIn"].as_i64().unwrap() > 0, "expiresIn 不得再是 0");
+        assert_eq!(auth["refreshExpiresAt"], 1798920888000i64);
+
+        // 账号档有 expiresAt（毫秒）：原样优先，不被 JWT 覆盖
+        let auth2 = build_auth_obj(&json!({
+            "uid": "u-1", "access_token": token, "expiresAt": 1_792_000_000_000i64
+        }));
+        assert_eq!(auth2["expiresAt"], 1_792_000_000_000i64);
+
+        // expiresAt=0 视同缺失：同样走 JWT 兜底
+        let auth3 = build_auth_obj(&json!({"uid": "u-1", "access_token": token, "expiresAt": 0i64}));
+        assert_eq!(auth3["expiresAt"], 1798920888000i64);
+
+        // 加密信封解不出 exp：维持原 expiresIn=0 分支
+        let auth4 = build_auth_obj(&json!({
+            "uid": "u-1",
+            "access_token": {"$wbEncrypted": 1, "envelope": "e"}
+        }));
+        assert_eq!(auth4["expiresIn"], 0);
+        assert_eq!(auth4["refreshExpiresIn"], 0);
+
+        // 明文但不是 JWT（解不出 exp）：同样维持 expiresIn=0
+        let auth5 = build_auth_obj(&json!({"uid": "u-1", "access_token": "not-a-jwt"}));
+        assert_eq!(auth5["expiresIn"], 0);
+
+        // 账档 expiresAt 是**秒值**（导入路径 parse_ts 不归一）：写回前必须升毫秒，
+        // 否则 expiresIn 被算成 0，客户端启动即刷新
+        let auth6 = build_auth_obj(&json!({
+            "uid": "u-1", "access_token": "not-a-jwt", "expiresAt": 1798920888i64
+        }));
+        assert_eq!(auth6["expiresAt"], 1798920888000i64);
+        assert!(auth6["expiresIn"].as_i64().unwrap() > 0);
     }
 }
