@@ -12,10 +12,20 @@
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use crate::modules::config::{atomic_write, now_ms, store_dir};
 use crate::modules::workbuddy_accounts;
 use crate::modules::workbuddy_auth::{self, get_str, secret_value};
+
+/// 账号库写锁：把每个「读账号库 → 改 → 写回」整段串行化。
+///
+/// 没有它，并发的 `update_tokens`（不同账号刷新 / 401 标记 / 改名等）会整库互相覆盖，
+/// 把刚落盘的新 refresh_token 覆盖回旧代 → 下一次刷新被判复用而吊销。
+fn accounts_write_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
 
 /// 账号库文件。
 pub fn accounts_file() -> PathBuf {
@@ -218,6 +228,7 @@ fn identity_key(acc: &Value) -> String {
 /// 合并入库：命中已有身份则**保留原 id**（调用方持有的引用不失效），
 /// 并把新采集到的字段补进去；凭据缺失时不覆盖已有的凭据。
 pub fn upsert(collected: Value) -> Result<Value, String> {
+    let _guard = accounts_write_lock().lock().unwrap_or_else(|e| e.into_inner());
     // ⚠️ 用户**主动**把账号加回来（扫码 / 导入本机登录态）⇒ 撤掉墓碑。
     // 只在这里撤：`upsert_into` 被自动导入复用，在那一层撤 = 自动导入自己拆自己的护栏。
     unblock_identity(&identity_key(&collected));
@@ -296,6 +307,7 @@ fn fmt_ms(ms: i64) -> String {
 ///
 /// ⚠️ 状态没变就不写盘：`save_accounts` 会顺带清积分缓存，频繁写会让界面反复重查。
 pub fn mark_auth_error(id: &str, reason: Option<&str>) {
+    let _guard = accounts_write_lock().lock().unwrap_or_else(|e| e.into_inner());
     let mut accounts = load_accounts();
     let Some(pos) = accounts.iter().position(|a| account_id(a) == id) else {
         return;
@@ -511,6 +523,7 @@ pub fn add_manual_token(
 /// 原样搬回来 —— 2026-10-09 用户就撞上了「删掉的账号重启后又自己回来了」，删除等于没删。
 /// 立碑放在落盘**之后**：账号库都没改成功，就先别急着把人拉黑。
 pub fn delete_account(id: &str) -> Result<(), String> {
+    let _guard = accounts_write_lock().lock().unwrap_or_else(|e| e.into_inner());
     let mut accounts = load_accounts();
     let Some(victim) = accounts.iter().find(|a| account_id(a) == id).cloned() else {
         return Err(format!("账号不存在：{id}"));
@@ -523,6 +536,7 @@ pub fn delete_account(id: &str) -> Result<(), String> {
 
 /// 改名（写入 `display_name`，不动账号原始昵称）。
 pub fn rename(id: &str, name: &str) -> Result<Value, String> {
+    let _guard = accounts_write_lock().lock().unwrap_or_else(|e| e.into_inner());
     let mut accounts = load_accounts();
     let Some(pos) = accounts.iter().position(|a| account_id(a) == id) else {
         return Err(format!("账号不存在：{id}"));
@@ -540,6 +554,7 @@ pub fn rename(id: &str, name: &str) -> Result<Value, String> {
 
 /// 记录一次使用（用于排序与「最近使用」标记）。
 pub fn mark_used(id: &str) {
+    let _guard = accounts_write_lock().lock().unwrap_or_else(|e| e.into_inner());
     let mut accounts = load_accounts();
     if let Some(pos) = accounts.iter().position(|a| account_id(a) == id) {
         accounts[pos]["lastUsedAt"] = json!(now_ms());
@@ -552,11 +567,9 @@ pub fn mark_used(id: &str) {
 /// 只由积分 / 官方用量这类需要明文 token 的链路调用；切换与导入不经过这里。
 /// 凭据原样写入：本工具账号库里的 `access_token` 也可能是加密信封，此时不该被
 /// 明文覆盖成空串（会静默毁掉登录态）。
-pub fn update_tokens(id: &str, refreshed: &Value) -> Result<(), String> {
-    let mut accounts = load_accounts();
-    let Some(pos) = accounts.iter().position(|a| account_id(a) == id) else {
-        return Err(format!("账号不存在: {id}"));
-    };
+/// `update_tokens` 的凭据合并核心：只动凭据与到期时间，不动展示字段。
+/// 调用方必须已持有账号库写锁。
+fn merge_token_fields(account: &mut Value, refreshed: &Value) {
     for key in [
         "access_token",
         "refresh_token",
@@ -569,18 +582,59 @@ pub fn update_tokens(id: &str, refreshed: &Value) -> Result<(), String> {
                 continue;
             }
             // 凭据字段必须非空：空串写进去等于把账号废掉。
-            if matches!(key, "access_token" | "refresh_token") && v.as_str().map(str::trim).unwrap_or("x").is_empty() {
+            if matches!(key, "access_token" | "refresh_token")
+                && v.as_str().map(str::trim).unwrap_or("x").is_empty()
+            {
                 continue;
             }
-            accounts[pos][key] = v.clone();
+            account[key] = v.clone();
         }
     }
-    // 新凭据写回后，旧的 401 失效标记就不再成立（若新凭据仍 401，调用方会重新 mark）。
-    if let Some(obj) = accounts[pos].as_object_mut() {
+}
+
+/// 刷新成功后清掉旧的 401 失效标记（若新凭据仍 401，调用方会重新 mark）。
+fn clear_auth_error_flag(account: &mut Value) {
+    if let Some(obj) = account.as_object_mut() {
         obj.remove("authError");
         obj.remove("authErrorAt");
     }
+}
+
+pub fn update_tokens(id: &str, refreshed: &Value) -> Result<(), String> {
+    let _guard = accounts_write_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let mut accounts = load_accounts();
+    let Some(pos) = accounts.iter().position(|a| account_id(a) == id) else {
+        return Err(format!("账号不存在: {id}"));
+    };
+    merge_token_fields(&mut accounts[pos], refreshed);
+    clear_auth_error_flag(&mut accounts[pos]);
     save_accounts(&accounts).map_err(|e| e.to_string())
+}
+
+/// 带条件的凭据写入：**在写锁内**重读现值交给 `keep_if` 判定，判定通过才落盘。
+///
+/// 为什么不让调用方先 `find_account` 比较再 `update_tokens`：两次调用之间写锁已释放，
+/// 并发路径可能刚好把更新一代写进去，后到的旧代比较时看不到它、落盘却把它覆盖回去。
+/// 把「读现值 → 判定 → 写回」收进同一把锁，竞态窗口即消失。
+///
+/// 返回 `Ok(false)` = 判定未通过、本次未写（不是错误）；`Err` = 账号不存在或落盘失败。
+pub fn update_tokens_if(
+    id: &str,
+    refreshed: &Value,
+    keep_if: impl Fn(&Value) -> bool,
+) -> Result<bool, String> {
+    let _guard = accounts_write_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let mut accounts = load_accounts();
+    let Some(pos) = accounts.iter().position(|a| account_id(a) == id) else {
+        return Err(format!("账号不存在: {id}"));
+    };
+    if !keep_if(&accounts[pos]) {
+        return Ok(false);
+    }
+    merge_token_fields(&mut accounts[pos], refreshed);
+    clear_auth_error_flag(&mut accounts[pos]);
+    save_accounts(&accounts).map_err(|e| e.to_string())?;
+    Ok(true)
 }
 
 // ---------------------------------------------------------------------------
@@ -631,6 +685,7 @@ fn reference_store_path() -> PathBuf {
 /// 返回 `{ok, available, created, updated, skipped, kept, blocked, imported, total, note}`
 /// —— `available=false` 表示对方账号库没读到/读不懂（`note` 里给原因），此时一个字节都没动。
 pub fn import_reference_accounts() -> Result<Value, String> {
+    let _guard = accounts_write_lock().lock().unwrap_or_else(|e| e.into_inner());
     let mut accounts = load_accounts();
     let before = accounts.len();
     let blocked = load_import_blocklist();
@@ -917,6 +972,7 @@ pub fn preview_import(payload: &Value) -> Result<Value, String> {
 
 /// 执行导入：`mode = "merge"`（默认，按身份合并）或 `"replace"`（整库替换）。
 pub fn import_accounts(payload: &Value, mode: Option<&str>) -> Result<Value, String> {
+    let _guard = accounts_write_lock().lock().unwrap_or_else(|e| e.into_inner());
     let incoming = extract_incoming(payload)?;
     let mut accounts = load_accounts();
     let mut created = 0usize;
@@ -1072,6 +1128,24 @@ mod tests {
         upsert_into(&mut accs, json!({"uid": "u-1", "access_token": "TOKEN-A"})).unwrap();
         let merged = upsert_into(&mut accs, json!({"uid": "u-1", "nickname": "只有资料"})).unwrap();
         assert_eq!(merged["access_token"], "TOKEN-A", "无凭据的采集不得覆盖已有 token");
+    }
+
+    /// `update_tokens` 提取出的合并核心：空串凭据不写、展示字段不动、时间字段照写。
+    #[test]
+    fn merge_token_fields_rejects_blank_token_and_keeps_display() {
+        let mut acc = json!({"id": "a1", "uid": "u-1", "nickname": "旧名", "access_token": "old"});
+        merge_token_fields(
+            &mut acc,
+            &json!({
+                "access_token": "", "refresh_token": "rt",
+                "nickname": "新名", "expiresAt": 5i64, "refreshedAt": 6i64
+            }),
+        );
+        assert_eq!(acc["access_token"], "old", "空串凭据不得写入");
+        assert_eq!(acc["refresh_token"], "rt");
+        assert_eq!(acc["expiresAt"], 5);
+        assert_eq!(acc["refreshedAt"], 6);
+        assert_eq!(acc["nickname"], "旧名", "展示字段不许被改");
     }
 
     #[test]
