@@ -85,6 +85,8 @@ export const ISSUED_VALIDITY_DAYS: Record<TokenProvider, number> = {
 interface TokenRefreshOutcome {
   refreshed: boolean;
   reason?: string;
+  /** `client_auth_file` = 读本机客户端登录态同步（没有走网络刷新）。 */
+  source?: string;
   remainingDays: number;
   thresholdDays?: number;
   message: string;
@@ -268,13 +270,25 @@ export function AccountTokenDialog({
             ? await api.qoderAccountTokenRefresh(targetKey!, accountId)
             : await api.workbuddyAccountTokenRefresh(accountId, force);
       if (!res.refreshed) {
+        // 客户端运行中、本机登录态与账号库同一代：不是「剩余太久」的确认场景，
+        // 也不该弹强制刷新确认窗（强制会与客户端争用一次性 refresh_token）。
+        if (res.reason === "client_same_generation") {
+          toast.success("已读取本机登录态", { description: res.message });
+          setForceAsk(null);
+          await load();
+          onRefreshed?.();
+          return;
+        }
         setForceAsk({
           remainingDays: res.remainingDays,
           thresholdDays: res.thresholdDays ?? info?.thresholdDays ?? 7,
         });
         return;
       }
-      toast.success("token 已刷新", { description: res.message });
+      toast.success(
+        res.source === "client_auth_file" ? "已从客户端登录态同步 token" : "token 已刷新",
+        { description: res.message },
+      );
       setForceAsk(null);
       // ⚠️ 刷新拿到的有效期**由服务端决定**，不保证比原来长 —— 官方在 2026-10 把这个
       //    值一路收紧（WorkBuddy 55 → 28 天、Trae 现在是 14 天）。不说清楚，用户只会看到

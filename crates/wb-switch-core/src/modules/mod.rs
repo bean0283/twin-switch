@@ -72,6 +72,7 @@ pub mod update;
 /// 会话「工作空间」判定（Trae / WorkBuddy / Qoder 共用一套规则）。
 pub mod workspace;
 pub mod workbuddy_accounts;
+pub mod workbuddy_at_rest;
 pub mod workbuddy_auth;
 pub mod workbuddy_automations;
 pub mod workbuddy_usage;

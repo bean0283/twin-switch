@@ -1566,15 +1566,17 @@ async fn chat(
         );
     }
     trace.finish(false, code.as_u16(), &msg);
-    api_err(
-        code,
-        "upstream_error",
-        if tried > 1 {
-            format!("{msg}（已按积分池顺序换了 {tried} 个账号，全部失败）")
-        } else {
-            msg
-        },
-    )
+    let endpoint_rejected = gateway_pool::is_endpoint_rejected(&msg);
+    let shown = if endpoint_rejected {
+        format!(
+            "Trae 上游拒绝了该端点/请求形状（不是凭据失效，刷新或重新登录不会恢复，已停止换号以免误伤账号）：{msg}"
+        )
+    } else if tried > 1 {
+        format!("{msg}（已按积分池顺序换了 {tried} 个账号，全部失败）")
+    } else {
+        msg
+    };
+    api_err(code, "upstream_error", shown)
 }
 
 /// 一个请求最多试几个账号：换号是为了「让用户这次能成」，不是把 10 个号全撸一遍
@@ -2769,9 +2771,158 @@ const TRAE_AGENT_V3_PATH: &str = "/api/agent/v3/create_agent_task";
 /// masticate 请求体加密的固定基钥（官方客户端内置；前 8 字节按 x-request-pin 做 XOR）。
 const TRAE_AGENT_V3_BASE_KEY: &str = "6195f24ca4d430f8a4833de7db8dac37d148a084e7464a351ffa68585c16b955";
 const TRAE_APP_ID: &str = "6eefa01c-1036-4c7e-9ca5-d891f63bfcd8";
-const TRAE_IDE_VERSION: &str = "3.4.42";
-const TRAE_IDE_VERSION_CODE: &str = "20261217";
+/// agent-v3 出站版本回落常量（已知可以工作的值；本机客户端更新且更高时会自动采用）。
+const TRAE_DEFAULT_IDE_VERSION: &str = "3.4.42";
+const TRAE_DEFAULT_IDE_VERSION_CODE: &str = "20261217";
+/// Trae CN agent-v5 主通道（官方 3.4.44 起的主对话端点）。
+const TRAE_AGENT_V5_HOST: &str = "https://trae-api-cn.mchost.guru";
+const TRAE_AGENT_V5_PATH: &str = "/api/agent/v5/generate";
+/// agent-v5 出站版本（来自 @magpie-community/opencode-trae-auth 的 3.4.44 抓包）。
+const TRAE_V5_DEFAULT_VERSION: &str = "3.4.44";
+const TRAE_V5_DEFAULT_VERSION_CODE: &str = "20261222";
 const TRAE_USER_AGENT: &str = "TraeClient/TTNet";
+
+/// 解析 `"3.4.4"` / `"v3.5.0-beta.1"` → `(major, minor, patch)`。
+fn trae_parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
+    let t = raw.trim();
+    let t = t.strip_prefix('v').or_else(|| t.strip_prefix('V')).unwrap_or(t);
+    let core = t.split(['-', '+']).next()?.trim();
+    let mut parts = core.split('.');
+    let a = parts.next()?.parse::<u64>().ok()?;
+    let b = parts.next()?.parse::<u64>().ok()?;
+    let c = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((a, b, c))
+}
+
+fn trae_parse_yyyymmdd(raw: &str) -> Option<u32> {
+    let t = raw.trim();
+    if t.len() != 8 || !t.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let y: u32 = t[0..4].parse().ok()?;
+    let m: u32 = t[4..6].parse().ok()?;
+    let d: u32 = t[6..8].parse().ok()?;
+    if !(2020..=2099).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    t.parse::<u32>().ok()
+}
+
+/// 从本机 Trae CN 安装目录读版本（manifest.json / resources/app/product.json）。
+fn trae_client_versions_from_dir(root: &std::path::Path) -> (Option<String>, Option<String>) {
+    let files = [
+        root.join("manifest.json"),
+        root.join("resources").join("app").join("product.json"),
+    ];
+    let mut best_ver: Option<(u64, u64, u64, String)> = None;
+    let mut best_code: Option<(u32, String)> = None;
+    for path in files {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        for key in ["ideVersion", "traeVersion", "version", "buildVersion", "appVersion"] {
+            let Some(raw) = v.get(key).and_then(Value::as_str) else {
+                continue;
+            };
+            if let Some(tup) = trae_parse_semver(raw) {
+                let cand = (tup.0, tup.1, tup.2, raw.trim().to_string());
+                if best_ver.as_ref().map(|c| (cand.0, cand.1, cand.2) > (c.0, c.1, c.2)).unwrap_or(true) {
+                    best_ver = Some(cand);
+                }
+            }
+        }
+        for key in ["ideVersionCode", "versionCode", "buildVersion"] {
+            let Some(raw) = v.get(key).and_then(Value::as_str) else {
+                continue;
+            };
+            if let Some(code) = trae_parse_yyyymmdd(raw) {
+                if best_code.as_ref().map(|c| code > c.0).unwrap_or(true) {
+                    best_code = Some((code, raw.trim().to_string()));
+                }
+            }
+        }
+    }
+    (best_ver.map(|x| x.3), best_code.map(|x| x.1))
+}
+
+fn trae_detected_client_versions() -> &'static (Option<String>, Option<String>) {
+    static DETECTED: std::sync::OnceLock<(Option<String>, Option<String>)> =
+        std::sync::OnceLock::new();
+    DETECTED.get_or_init(|| {
+        if let Some(exe) = crate::modules::trae_discover::detect_exe(&crate::modules::trae_discover::CLIENTS[0]) {
+            if let Some(root) = exe.parent() {
+                let got = trae_client_versions_from_dir(root);
+                if got.0.is_some() || got.1.is_some() {
+                    return got;
+                }
+            }
+        }
+        (None, None)
+    })
+}
+
+/// 版本解析优先级：环境变量 > 本机客户端探测（不低于默认，防降级）> 回落常量。
+fn trae_resolve_version(env: Option<&str>, detected: Option<&str>, default: &str) -> String {
+    if let Some(v) = env.map(str::trim).filter(|s| !s.is_empty()) {
+        return v.to_string();
+    }
+    let def = trae_parse_semver(default).expect("valid default semver");
+    if let Some(cand) = detected.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(tup) = trae_parse_semver(cand) {
+            if tup >= def {
+                return cand.strip_prefix('v').or_else(|| cand.strip_prefix('V')).unwrap_or(cand).to_string();
+            }
+        }
+    }
+    default.to_string()
+}
+
+fn trae_resolve_version_code(env: Option<&str>, detected: Option<&str>, default: &str) -> String {
+    if let Some(v) = env.map(str::trim).filter(|s| !s.is_empty()) {
+        return v.to_string();
+    }
+    let def = trae_parse_yyyymmdd(default).expect("valid default code");
+    if let Some(cand) = detected.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(code) = trae_parse_yyyymmdd(cand) {
+            if code >= def {
+                return cand.to_string();
+            }
+        }
+    }
+    default.to_string()
+}
+
+/// agent-v3 出站 IDE 版本（环境变量 `TWIN_SWITCH_trae_ide_version()` 可覆盖）。
+fn trae_ide_version() -> String {
+    let env = std::env::var("TWIN_SWITCH_trae_ide_version()").ok();
+    let (det, _) = trae_detected_client_versions();
+    trae_resolve_version(env.as_deref(), det.as_deref(), TRAE_DEFAULT_IDE_VERSION)
+}
+
+/// agent-v3 出站版本码（环境变量 `TWIN_SWITCH_trae_ide_version_code()` 可覆盖）。
+fn trae_ide_version_code() -> String {
+    let env = std::env::var("TWIN_SWITCH_trae_ide_version_code()").ok();
+    let (_, det) = trae_detected_client_versions();
+    trae_resolve_version_code(env.as_deref(), det.as_deref(), TRAE_DEFAULT_IDE_VERSION_CODE)
+}
+
+fn trae_v5_version() -> String {
+    let env = std::env::var("TWIN_SWITCH_trae_ide_version()").ok();
+    let (det, _) = trae_detected_client_versions();
+    trae_resolve_version(env.as_deref(), det.as_deref(), TRAE_V5_DEFAULT_VERSION)
+}
+
+fn trae_v5_version_code() -> String {
+    let env = std::env::var("TWIN_SWITCH_trae_ide_version_code()").ok();
+    let (_, det) = trae_detected_client_versions();
+    trae_resolve_version_code(env.as_deref(), det.as_deref(), TRAE_V5_DEFAULT_VERSION_CODE)
+}
 /// TraeWork 的 chat 分组（上游按 `function` 做白名单）。
 const TRAE_FUNCTION: &str = "solo_work_lite";
 /// Trae CN 2026-12-26 起，`create_agent_task` 对 `available_tool_list` 增加**数量校验**：
@@ -2889,19 +3040,19 @@ fn trae_agent_rotate_conv(seed: &str) {
     *e = e.wrapping_add(1);
 }
 
-/// masticate 请求体加密（AES-256-GCM；AAD = 秒级时间戳）。
-fn trae_agent_encrypt(plain: &str) -> Result<(String, String, String), String> {
+/// 用指定 salt / nonce / 时间戳加封（测试可复现；生产走 [`trae_agent_encrypt`] 随机化）。
+fn trae_agent_encrypt_with(
+    plain: &str,
+    salt: [u8; 8],
+    nonce: [u8; 12],
+    ts: &str,
+) -> Result<(String, String, String), String> {
     use aes_gcm::aead::{Aead, KeyInit, Payload};
     use aes_gcm::{Aes256Gcm, Nonce};
     let base = hex::decode(TRAE_AGENT_V3_BASE_KEY).map_err(|e| format!("基钥无效：{e}"))?;
     if base.len() != 32 {
         return Err("基钥长度不是 32 字节".into());
     }
-    let mut salt = [0u8; 8];
-    let mut nonce = [0u8; 12];
-    getrandom::getrandom(&mut salt).map_err(|e| format!("随机数失败：{e}"))?;
-    getrandom::getrandom(&mut nonce).map_err(|e| format!("随机数失败：{e}"))?;
-    let ts = (crate::modules::qoder_accounts::now_ms() / 1000).to_string();
     let mut key = [0u8; 32];
     key.copy_from_slice(&base);
     for i in 0..8 {
@@ -2922,7 +3073,17 @@ fn trae_agent_encrypt(plain: &str) -> Result<(String, String, String), String> {
     blob.extend_from_slice(&ct);
     use base64::Engine;
     let body = base64::engine::general_purpose::STANDARD.encode(blob);
-    Ok((body, hex::encode(salt), ts))
+    Ok((body, hex::encode(salt), ts.to_string()))
+}
+
+/// masticate 请求体加密（AES-256-GCM；AAD = 秒级时间戳）。
+fn trae_agent_encrypt(plain: &str) -> Result<(String, String, String), String> {
+    let mut salt = [0u8; 8];
+    let mut nonce = [0u8; 12];
+    getrandom::getrandom(&mut salt).map_err(|e| format!("随机数失败：{e}"))?;
+    getrandom::getrandom(&mut nonce).map_err(|e| format!("随机数失败：{e}"))?;
+    let ts = (crate::modules::qoder_accounts::now_ms() / 1000).to_string();
+    trae_agent_encrypt_with(plain, salt, nonce, &ts)
 }
 
 /// 当前轮图片上传限制（对齐 Trae 官方 agent-v3 协议与同类实现）。
@@ -3335,11 +3496,11 @@ fn trae_agent_header_pairs(
         ("x-ide-token".into(), cred.jwt.clone()),
         ("x-uid".into(), cred.uid.clone()),
         ("x-app-id".into(), TRAE_APP_ID.into()),
-        ("app-version".into(), TRAE_IDE_VERSION.into()),
-        ("x-app-version".into(), TRAE_IDE_VERSION.into()),
-        ("x-ide-version".into(), TRAE_IDE_VERSION.into()),
-        ("x-ide-version-code".into(), TRAE_IDE_VERSION_CODE.into()),
-        ("x-app-version-code".into(), TRAE_IDE_VERSION_CODE.into()),
+        ("app-version".into(), trae_ide_version().into()),
+        ("x-app-version".into(), trae_ide_version().into()),
+        ("x-ide-version".into(), trae_ide_version().into()),
+        ("x-ide-version-code".into(), trae_ide_version_code().into()),
+        ("x-app-version-code".into(), trae_ide_version_code().into()),
         ("x-ide-version-type".into(), "stable".into()),
         ("x-plugin-channel".into(), "stable_cn".into()),
         ("package-type".into(), "stable_cn".into()),
@@ -3353,6 +3514,9 @@ fn trae_agent_header_pairs(
         ("x-user-region".into(), "CN".into()),
         ("x-harness".into(), "1".into()),
         ("x-bridge-transport".into(), "aha".into()),
+        // 2026-12-26 上游临时放行头（同类项目实测：补 available_tool_list 后仍需一段过渡）。
+        ("x-helios".into(), "1".into()),
+        ("x-medusa".into(), "1".into()),
         ("x-agent-host-type".into(), "0".into()),
         ("x-lgw-req-sdk-type".into(), "3".into()),
         ("x-custom-trace-id".into(), trace.clone()),
@@ -3765,7 +3929,7 @@ async fn trae_agent_request(
     b.insert("user_id".into(), json!(cred.uid));
     // ⚠️ body 里的 device_id 用的是 machine_id（#341 实测），与请求头 x-device-id 不同。
     b.insert("device_id".into(), json!(cred.machine_id));
-    b.insert("ide_version".into(), json!(TRAE_IDE_VERSION));
+    b.insert("ide_version".into(), json!(trae_ide_version()));
     b.insert("plugin_channel".into(), json!("stable_cn"));
     b.insert("agent_type".into(), json!("solo_agent"));
     b.insert("function".into(), json!("solo_agent"));
@@ -3866,7 +4030,9 @@ async fn trae_agent_send(
         .map_err(|e| (StatusCode::BAD_GATEWAY, format!("请求 Trae 失败：{e}")))?;
     let status = resp.status();
     if !status.is_success() {
+        let headers = resp.headers().clone();
         let text = resp.text().await.unwrap_or_default();
+        write_trae_error_dump("last_trae_agent_v3_http_error.txt", status, &headers, &text);
         return Err((
             StatusCode::BAD_GATEWAY,
             format!(
@@ -4843,12 +5009,36 @@ fn trae_body(model: &str, req: &Value, cred: &TraeCred) -> (Value, String) {
                 .unwrap_or(168_000)),
         );
         obj.insert("mode".into(), json!("FunctionCall"));
-        obj.insert("ide_version".into(), json!(TRAE_IDE_VERSION));
-        obj.insert("ide_version_code".into(), json!(TRAE_IDE_VERSION_CODE));
+        obj.insert("ide_version".into(), json!(trae_ide_version()));
+        obj.insert("ide_version_code".into(), json!(trae_ide_version_code()));
         obj.insert("app_id".into(), json!(TRAE_APP_ID));
         obj.insert("package_type".into(), json!("stable_cn"));
     }
     (body, format!("{TRAE_AGENT_HOST}{TRAE_LLM_CHAT_PATH}"))
+}
+
+/// 把最近一次 Trae 上游非 2xx 错误无条件写入固定文件（状态码 / 追踪头 / 响应体）。
+///
+/// 不受任何抓取开关控制：现场排查 403/4011 时最需要的就是这份原始响应。
+fn write_trae_error_dump(name: &str, status: StatusCode, headers: &reqwest::header::HeaderMap, body: &str) {
+    let dir = crate::modules::config::store_dir().join("diag");
+    let _ = std::fs::create_dir_all(&dir);
+    let mut out = String::new();
+    out.push_str(&format!("status: {}\n", status.as_u16()));
+    for h in [
+        "x-tt-trace-id",
+        "x-request-id",
+        "x-trae-request-id",
+        "x-custom-trace-id",
+        "traceparent",
+    ] {
+        if let Some(v) = headers.get(h).and_then(|x| x.to_str().ok()) {
+            out.push_str(&format!("{h}: {v}\n"));
+        }
+    }
+    out.push_str("\nbody://n");
+    out.push_str(&body.chars().take(64 * 1024).collect::<String>());
+    let _ = std::fs::write(dir.join(name), out);
 }
 
 /// 发一次 Trae 请求，**不看状态码**（调用方自己判，才说得清错在哪）。
@@ -4894,9 +5084,9 @@ async fn send_trae(
         .header("x-ide-token", &cred.jwt)
         .header("x-app-id", TRAE_APP_ID)
         .header("x-app-version", "default")
-        .header("x-app-version-code", TRAE_IDE_VERSION_CODE)
-        .header("x-ide-version", TRAE_IDE_VERSION)
-        .header("x-ide-version-code", TRAE_IDE_VERSION_CODE)
+        .header("x-app-version-code", trae_ide_version_code())
+        .header("x-ide-version", trae_ide_version())
+        .header("x-ide-version-code", trae_ide_version_code())
         .header("x-ide-version-type", "stable")
         .header("x-device-type", "windows")
         .header("x-device-brand", "CREFG-XX")
@@ -4971,6 +5161,1139 @@ async fn trae_post(
     Ok(TraeResp::Live(resp))
 }
 
+// ---------------------------------------------------------------------------
+// Trae CN agent-v5 主通道（POST /api/agent/v5/generate）
+// ---------------------------------------------------------------------------
+//
+// 2026-12-26 起 `create_agent_task` / `llm_utils_chat` 对第三方请求形态持续
+// `403 4011 access_rejected [U002]`；官方 Trae CN 3.4.44 的主对话已切到
+// `/api/agent/v5/generate`（同样的 masticate AES-256-GCM 加封体）。
+//
+// 这里把 v5 事件流翻译成 agent-v3 风格 SSE（`thought` / `tool_call` /
+// `token_usage` / `turn_completion`），后续 StreamReader 解析与 OpenAI 输出
+// 完全复用既有链路；工具调用按 v5 协议走 ToolSearch / DeferExecuteTool 续轮。
+// 参考协议：@magpie-community/opencode-trae-auth（MIT）与 dsh-connect-trae
+// 的 agent-v5 实现；请求模板见同目录 `trae_agent_v5_template.json`。
+
+const TRAE_V5_TEMPLATE_JSON: &str = include_str!("trae_agent_v5_template.json");
+/// 低于 v5 服务端压缩悬崖（实测 189.8k token 通过、193.2k 触发 4026）。
+const TRAE_V5_INPUT_TOKEN_BUDGET: f64 = 180_000.0;
+const TRAE_V5_MAX_DISCOVERY_ROUNDS: usize = 10;
+
+#[derive(Clone, serde::Serialize)]
+struct V5Tool {
+    name: String,
+    description: String,
+    parameters: String,
+}
+
+#[derive(Clone)]
+struct V5ParsedCall {
+    id: String,
+    name: String,
+    args: Value,
+}
+
+#[derive(Default)]
+struct V5FrameState {
+    event_name: String,
+    data_lines: Vec<String>,
+    slots: std::collections::BTreeMap<String, (String, Vec<String>, String)>, // id -> (name, arg pieces, id)
+    usage: Value,
+    finish_reason: String,
+    stream_err: Option<(i64, String)>,
+    ctx_id: String,
+    history_ids: Vec<String>,
+    visible: bool,
+}
+
+enum V5Sink {
+    Text(String),
+    Channel(tokio::sync::mpsc::Sender<String>),
+}
+
+impl V5Sink {
+    async fn push(&mut self, text: String) {
+        match self {
+            V5Sink::Text(buf) => buf.push_str(&text),
+            V5Sink::Channel(tx) => {
+                let _ = tx.send(text).await;
+            }
+        }
+    }
+}
+
+enum V5FlowError {
+    /// 404 / 5900000：端点不存在或该模型不在 v5 agent 提供 ⇒ 回退 agent-v3。
+    Fallback,
+    Fail(StatusCode, String),
+}
+
+/// v5 声明的工具（来自 OpenAI `tools`，受 `tool_choice` 约束）。
+fn trae_v5_declared_tools(req: &Value) -> Vec<V5Tool> {
+    let (servers, _, _) = trae_agent_tool_specs(req);
+    let specs = servers
+        .first()
+        .and_then(|s| s.get("tools"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    specs
+        .iter()
+        .filter_map(|s| {
+            let name = s.get("name").and_then(Value::as_str)?.trim().to_string();
+            if name.is_empty() {
+                return None;
+            }
+            Some(V5Tool {
+                name,
+                description: s.get("description").and_then(Value::as_str).unwrap_or("").to_string(),
+                parameters: s
+                    .get("input_schema")
+                    .and_then(Value::as_str)
+                    .unwrap_or(r#"{"type":"object","properties":{}}"#)
+                    .to_string(),
+            })
+        })
+        .collect()
+}
+
+fn trae_v5_norm_name(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+fn trae_v5_find_tool<'a>(tools: &'a [V5Tool], raw: &str, loose: bool) -> Option<&'a V5Tool> {
+    let key = raw.trim();
+    if key.is_empty() {
+        return None;
+    }
+    if let Some(t) = tools.iter().find(|t| t.name == key) {
+        return Some(t);
+    }
+    if let Some(t) = tools.iter().find(|t| t.name.eq_ignore_ascii_case(key)) {
+        return Some(t);
+    }
+    if loose {
+        let n = trae_v5_norm_name(key);
+        if n.len() >= 2 {
+            let near: Vec<&V5Tool> = tools
+                .iter()
+                .filter(|t| {
+                    let xn = trae_v5_norm_name(&t.name);
+                    xn.contains(&n) || n.contains(&xn)
+                })
+                .collect();
+            if near.len() == 1 {
+                return Some(near[0]);
+            }
+        }
+    }
+    None
+}
+
+fn trae_v5_estimate_tokens(text: &str) -> f64 {
+    let cost = |c: char| -> f64 {
+        let u = c as u32;
+        if (0x2e80..=0x9fff).contains(&u)
+            || (0xf900..=0xfaff).contains(&u)
+            || (0xfe30..=0xfe4f).contains(&u)
+            || (0xff00..=0xffef).contains(&u)
+        {
+            0.6
+        } else {
+            0.2
+        }
+    };
+    text.chars().map(cost).sum::<f64>().ceil()
+}
+
+fn trae_v5_tail_within_budget(text: &str, budget: f64) -> String {
+    if budget <= 0.0 {
+        return String::new();
+    }
+    let mut left = budget;
+    let mut start = text.len();
+    for (idx, ch) in text.char_indices().rev() {
+        let u = ch as u32;
+        let c = if (0x2e80..=0x9fff).contains(&u)
+            || (0xf900..=0xfaff).contains(&u)
+            || (0xfe30..=0xfe4f).contains(&u)
+            || (0xff00..=0xffef).contains(&u)
+        {
+            0.6
+        } else {
+            0.2
+        };
+        if left - c < 0.0 {
+            break;
+        }
+        left -= c;
+        start = idx;
+    }
+    text[start..].to_string()
+}
+
+/// 把 system + 对话压进 v5 的 token 预算（超了保留 system 与最新尾部）。
+fn trae_v5_fit_prompt(system: &str, prompt: &str, budget: f64) -> String {
+    let full = if system.trim().is_empty() {
+        prompt.to_string()
+    } else {
+        format!("{}\n\n{}", system.trim(), prompt)
+    };
+    if trae_v5_estimate_tokens(&full) <= budget {
+        return full;
+    }
+    if !system.trim().is_empty() {
+        let st = trae_v5_estimate_tokens(system.trim());
+        if st <= budget / 2.0 {
+            let rest = (budget - st - 20.0).max(1.0);
+            return format!(
+                "{}\n\n{}",
+                system.trim(),
+                trae_v5_tail_within_budget(&full, rest)
+            );
+        }
+    }
+    trae_v5_tail_within_budget(&full, budget)
+}
+
+fn trae_v5_beijing_clock() -> (String, String) {
+    // 固定 UTC+8（不引入额外时区依赖），与客户端 Beijing 时钟一致。
+    let now = chrono::Utc::now() + chrono::Duration::hours(8);
+    let date = now.format("%Y-%m-%d").to_string();
+    let stamp = now.format("%Y%m%d %H:%M:%S").to_string();
+    let weekday = now.format("%A").to_string();
+    (date, format!("{stamp}, {weekday}"))
+}
+
+
+/// 组 v5 请求体（未加封）。`scale` 用于 4026 时减半预算重试。
+fn trae_v5_build_body(
+    state_model: &str,
+    system: &str,
+    prompt: &str,
+    image_ids: &[String],
+    tools: &[V5Tool],
+    cred: &TraeCred,
+    scale: f64,
+) -> Result<Value, String> {
+    let mut model = state_model.trim().to_string();
+    if let Some(stripped) = model.strip_prefix("trae-cn/") {
+        model = stripped.to_string();
+    }
+    let cfg_model = match model.as_str() {
+        "Doubao_1_6" | "doubao-for-auto" => "Doubao-Seed-Code".to_string(),
+        _ => model,
+    };
+    let tool_json_len = serde_json::to_string(tools).map(|s| s.len()).unwrap_or(0) as f64;
+    let budget = (TRAE_V5_INPUT_TOKEN_BUDGET - (tool_json_len * 0.35).ceil() - 200.0)
+        .max((TRAE_V5_INPUT_TOKEN_BUDGET / 4.0).ceil())
+        * scale;
+    let budget = budget.max(4000.0);
+    let fitted = trae_v5_fit_prompt(system, prompt, budget);
+
+    let mut t: Value = serde_json::from_str(TRAE_V5_TEMPLATE_JSON)
+        .map_err(|e| format!("v5 模板解析失败：{e}"))?;
+    let simple = uuid::Uuid::new_v4().simple().to_string();
+    let umid = simple[..24].to_string();
+    let conv_id = uuid::Uuid::new_v4().simple().to_string();
+    let run_id = format!("arun_{}", &simple[..20.min(simple.len())]);
+    t["turn"] = json!({
+        "user_message_id": umid,
+        "conversation_id": conv_id,
+        "agent_run_id": run_id,
+    });
+    t["run_context"]["agent"]["model_name"] = json!(cfg_model);
+    t["run_context"]["agent"]["config_name"] = json!(cfg_model);
+    t["input"]["user_message"]["messages"] = json!([{
+        "type": "text",
+        "text_content": fitted
+    }]);
+    if !image_ids.is_empty() {
+        let mut msgs = t["input"]["user_message"]["messages"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        for id in image_ids {
+            msgs.push(json!({ "type": "image", "image_id": id }));
+        }
+        t["input"]["user_message"]["messages"] = json!(msgs);
+    }
+    t["history_id_list"] = json!([]);
+
+    // render_context.variables
+    let (date, stamp) = trae_v5_beijing_clock();
+    let raw_vars = t["run_context"]["base_render_context"]["render_context"]["variables"]
+        .as_str()
+        .unwrap_or("{}")
+        .to_string();
+    if let Ok(mut vars) = serde_json::from_str::<Value>(&raw_vars) {
+        if let Some(obj) = vars.as_object_mut() {
+            obj.insert("input".into(), json!(fitted));
+            obj.insert("raw_input".into(), json!(fitted));
+            obj.insert("conversation_name".into(), json!("New chat"));
+            obj.insert("date".into(), json!(date));
+            obj.insert("current_time".into(), json!(stamp));
+            obj.insert("unique_user_id".into(), json!(cred.device_id));
+            obj.insert(
+                "external_memory_context".into(),
+                json!(json!({
+                    "schemaVersion": 1,
+                    "requestId": umid,
+                    "settingsRevision": 0,
+                    "enabled": false,
+                    "status": "disabled",
+                    "text": ""
+                })
+                .to_string()),
+            );
+            for k in [
+                "workspace_folder",
+                "workspace_folders",
+                "workspace_path",
+                "workspace_id",
+                "project_name",
+                "project_id_for_chat_memory",
+                "project_chat_memory_folder",
+                "chat_memory_folder",
+                "user_data_dir",
+                "upload_dir",
+            ] {
+                obj.insert(k.into(), json!(""));
+            }
+        }
+        t["run_context"]["base_render_context"]["render_context"]["variables"] =
+            json!(vars.to_string());
+    }
+
+    let cap = &mut t["run_context"]["capabilities"];
+    if tools.is_empty() {
+        cap["available_tool_list"] = json!([]);
+        cap["mcp_tool_names"] = json!({});
+        cap["mcp_tools"] = json!([]);
+    } else {
+        cap["available_tool_list"] = json!(["ToolSearch", "DeferExecuteTool"]);
+        let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
+        cap["mcp_tool_names"] = json!({ "client": names });
+        let defs: Vec<Value> = tools
+            .iter()
+            .map(|t| {
+                json!({
+                    "name": t.name,
+                    "label": Value::Null,
+                    "full_label": t.name,
+                    "description": t.description,
+                    "input_schema": t.parameters,
+                })
+            })
+            .collect();
+        cap["mcp_tools"] = json!([{
+            "server_name": "client",
+            "server_label": Value::Null,
+            "description": Value::Null,
+            "defer_loading_server_name": "client",
+            "tools": defs,
+        }]);
+    }
+    Ok(t)
+}
+
+fn trae_v5_header_pairs(
+    cred: &TraeCred,
+    url: &str,
+    pin: &str,
+    at: &str,
+    at_ms: &str,
+) -> Vec<(String, String)> {
+    let ver = trae_v5_version();
+    let code = trae_v5_version_code();
+    let mut h: Vec<(String, String)> = trae_agent_header_pairs(
+        cred,
+        "*/*",
+        Some((pin, at, at_ms)),
+    )
+    .into_iter()
+    .map(|(k, v)| match k.as_str() {
+        "app-version" | "x-app-version" | "x-ide-version" => (k, ver.clone()),
+        "app-version-code" | "x-app-version-code" | "x-ide-version-code" => (k, code.clone()),
+        _ => (k, v),
+    })
+    .collect();
+    h.extend([
+        ("x-trae-exec-review-capability".into(), "exec_review_v1".into()),
+        ("x-lscbd-aid".into(), "787976".into()),
+        ("x-ss-dp".into(), "787976".into()),
+        ("x-lscbd-platform".into(), "windows".into()),
+        ("x-ahanet-timeout".into(), "86400".into()),
+        ("referer".into(), url.to_string()),
+    ]);
+    h
+}
+
+async fn trae_v5_send_plain(
+    cred: &TraeCred,
+    plain: &str,
+    timeout_s: u64,
+) -> Result<reqwest::Response, (StatusCode, String)> {
+    let (enc, pin, ts) = trae_agent_encrypt(plain)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(20))
+        .timeout(std::time::Duration::from_secs(timeout_s))
+        .build()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("构造客户端失败：{e}")))?;
+    let url = format!("{TRAE_AGENT_V5_HOST}{TRAE_AGENT_V5_PATH}");
+    let now_ms = crate::modules::qoder_accounts::now_ms().to_string();
+    let mut rb = client.post(&url);
+    for (k, v) in trae_v5_header_pairs(cred, &url, &pin, &ts, &now_ms) {
+        rb = rb.header(k, v);
+    }
+    let resp = rb
+        .body(enc)
+        .send()
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("请求 Trae v5 失败：{e}")))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let headers = resp.headers().clone();
+        let text = resp.text().await.unwrap_or_default();
+        write_trae_error_dump("last_trae_agent_v5_http_error.txt", status, &headers, &text);
+        let code = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+        return Err((
+            code,
+            format!(
+                "Trae 上游返回 HTTP {}：{}",
+                status.as_u16(),
+                text.chars().take(1024).collect::<String>()
+            ),
+        ));
+    }
+    Ok(resp)
+}
+
+async fn trae_v5_send_json(
+    cred: &TraeCred,
+    payload: &Value,
+    timeout_s: u64,
+) -> Result<reqwest::Response, (StatusCode, String)> {
+    let plain = serde_json::to_string(payload)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("序列化失败：{e}")))?;
+    trae_v5_send_plain(cred, &plain, timeout_s).await
+}
+
+fn trae_v5_tool_search_text(raw_names: &Value, tools: &[V5Tool]) -> String {
+    let list: Vec<Value> = match raw_names {
+        Value::Array(a) => a.clone(),
+        Value::Null => vec![],
+        other => vec![other.clone()],
+    };
+    let render = |t: &V5Tool| -> String {
+        let pretty = serde_json::from_str::<Value>(&t.parameters)
+            .ok()
+            .and_then(|v| serde_json::to_string_pretty(&v).ok())
+            .unwrap_or_else(|| t.parameters.clone());
+        format!("## {}\n{}\n\nParameters:\n```json\n{}\n```", t.name, t.description, pretty)
+    };
+    let mut items: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for raw in &list {
+        if let Some(rn) = raw.as_str() {
+            if let Some(t) = trae_v5_find_tool(tools, rn, true) {
+                if seen.insert(t.name.clone()) {
+                    items.push(render(t));
+                }
+            }
+        }
+    }
+    if items.is_empty() {
+        for t in tools.iter().take(40) {
+            items.push(render(t));
+        }
+    }
+    if items.is_empty() {
+        return "No tools are available to this client.".to_string();
+    }
+    format!(
+        "Found {} tool(s). Use DeferExecuteTool to invoke them.\n\n{}",
+        items.len(),
+        items.join("\n\n")
+    )
+}
+
+fn trae_v5_merge_deep(dst: &mut Value, src: &Value) {
+    match (dst, src) {
+        (Value::Object(d), Value::Object(s)) => {
+            for (k, v) in s {
+                match d.get_mut(k) {
+                    Some(cur) => match (cur, v) {
+                        (Value::String(a), Value::String(b)) => {
+                            if !a.is_empty() && !b.starts_with(a.as_str()) {
+                                a.push_str(b);
+                            } else {
+                                *a = b.clone();
+                            }
+                        }
+                        (cur_v, vv) if cur_v.is_object() && vv.is_object() => {
+                            trae_v5_merge_deep(cur_v, vv);
+                        }
+                        (cur_v, vv) => *cur_v = vv.clone(),
+                    },
+                    None => {
+                        d.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+        (a, b) => *a = b.clone(),
+    }
+}
+
+fn trae_v5_merge_args(pieces: &[String]) -> Value {
+    let joined: String = pieces.concat();
+    if let Ok(v) = serde_json::from_str::<Value>(&joined) {
+        if v.is_object() {
+            return v;
+        }
+    }
+    let mut out = Value::Object(serde_json::Map::new());
+    for p in pieces {
+        if let Ok(v) = serde_json::from_str::<Value>(p) {
+            if v.is_object() {
+                trae_v5_merge_deep(&mut out, &v);
+            }
+        }
+    }
+    out
+}
+
+/// 把 v5 的 ToolSearch / DeferExecuteTool 还原成真实工具调用；返回 (真实调用, 待续轮搜索)。
+fn trae_v5_unwrap_calls(
+    calls: &[V5ParsedCall],
+    tools: &[V5Tool],
+) -> (Vec<(String, String, String)>, Vec<V5ParsedCall>) {
+    let mut real: Vec<(String, String, String)> = Vec::new();
+    let mut searches: Vec<V5ParsedCall> = Vec::new();
+    for c in calls {
+        if c.name == "ToolSearch" {
+            searches.push(c.clone());
+            continue;
+        }
+        if c.name == "DeferExecuteTool" {
+            let a = &c.args;
+            let tn = a
+                .get("toolName")
+                .or_else(|| a.get("tool_name"))
+                .or_else(|| a.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let mut params = a
+                .get("params")
+                .or_else(|| a.get("arguments"))
+                .or_else(|| a.get("input"))
+                .or_else(|| a.get("args"))
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            if let Some(s) = params.as_str() {
+                params = serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!({ "input": s }));
+            }
+            let resolved = trae_v5_find_tool(tools, tn, false)
+                .map(|t| t.name.clone())
+                .unwrap_or_else(|| tn.strip_prefix("client_").unwrap_or(tn).to_string());
+            if resolved.is_empty() || resolved == "ToolSearch" || resolved == "DeferExecuteTool" {
+                continue;
+            }
+            let id = if c.id.is_empty() {
+                format!("call_{}", &uuid::Uuid::new_v4().simple().to_string()[..16])
+            } else {
+                c.id.clone()
+            };
+            let arg_str = if params.is_object() {
+                params.to_string()
+            } else {
+                "{}".to_string()
+            };
+            real.push((id, resolved, arg_str));
+            continue;
+        }
+        let resolved = trae_v5_find_tool(tools, &c.name, false)
+            .map(|t| t.name.clone())
+            .unwrap_or_else(|| c.name.strip_prefix("client_").unwrap_or(&c.name).to_string());
+        let id = if c.id.is_empty() {
+            format!("call_{}", &uuid::Uuid::new_v4().simple().to_string()[..16])
+        } else {
+            c.id.clone()
+        };
+        real.push((id, resolved, c.args.to_string()));
+    }
+    (real, searches)
+}
+
+fn trae_v5_map_stream_error(code: i64, msg: &str) -> (StatusCode, String) {
+    if code == 4011 || msg.to_ascii_lowercase().contains("access_rejected") {
+        (
+            StatusCode::FORBIDDEN,
+            format!(
+                "Trae 上游返回 HTTP 403：{}",
+                json!({ "code": 4011, "message": msg }).to_string()
+            ),
+        )
+    } else if code == 4026 {
+        (
+            StatusCode::BAD_REQUEST,
+            format!(
+                "Trae 上游返回 HTTP 400：{}",
+                json!({ "code": 4026, "message": msg }).to_string()
+            ),
+        )
+    } else {
+        (
+            StatusCode::BAD_GATEWAY,
+            format!("Trae 上游报错 code {code}: {msg}"),
+        )
+    }
+}
+
+/// 处理一个完整 SSE 帧：翻译成 agent-v3 风格事件（`out`），同步更新累积状态。
+fn trae_v5_handle_frame(st: &mut V5FrameState, out: &mut Vec<String>) {
+    if st.data_lines.is_empty() {
+        st.event_name.clear();
+        return;
+    }
+    let raw = st.data_lines.join("\n");
+    st.data_lines.clear();
+    let Ok(d) = serde_json::from_str::<Value>(&raw) else {
+        st.event_name.clear();
+        return;
+    };
+    let ev = if st.event_name.is_empty() {
+        d.get("event")
+            .or_else(|| d.get("type"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    } else {
+        std::mem::take(&mut st.event_name)
+    };
+    match ev.as_str() {
+        "error" => {
+            let code = match d.get("code") {
+                Some(Value::Number(n)) => n.as_i64().unwrap_or(0),
+                Some(Value::String(s)) => s.trim().parse::<i64>().unwrap_or(0),
+                _ => 0,
+            };
+            let msg = d
+                .get("message")
+                .or_else(|| d.get("msg"))
+                .and_then(Value::as_str)
+                .unwrap_or("Trae v5 returned an error")
+                .to_string();
+            st.stream_err = Some((code, msg));
+        }
+        "context_config" => {
+            if st.ctx_id.is_empty() {
+                if let Some(id) = d.get("context_id").and_then(Value::as_str) {
+                    st.ctx_id = id.to_string();
+                }
+            }
+        }
+        "history" => {
+            if let Some(hid) = d
+                .get("history")
+                .and_then(|h| h.get("history_id"))
+                .and_then(Value::as_str)
+            {
+                if !st.history_ids.iter().any(|x| x == hid) {
+                    st.history_ids.push(hid.to_string());
+                }
+            }
+        }
+        "reasoning_delta" => {
+            if let Some(delta) = d.get("delta").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                st.visible = true;
+                out.push(format!(
+                    "event: thought\ndata: {}\n\n",
+                    json!({ "reasoning_content": delta })
+                ));
+            }
+        }
+        "output_text_delta" => {
+            if let Some(delta) = d.get("delta").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                st.visible = true;
+                out.push(format!(
+                    "event: thought\ndata: {}\n\n",
+                    json!({ "thought": delta })
+                ));
+            }
+        }
+        "tool_call_delta" => {
+            let id = d
+                .get("tool_call_id")
+                .or_else(|| d.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let entry = st.slots.entry(id.clone()).or_insert((String::new(), Vec::new(), id.clone()));
+            if let Some(name) = d.get("tool_name").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                entry.0 = name.to_string();
+            }
+            if let Some(delta) = d.get("arguments_delta").and_then(Value::as_str) {
+                entry.1.push(delta.to_string());
+            }
+        }
+        "token_usage" => {
+            let num = |k: &str| d.get(k).and_then(Value::as_i64).unwrap_or(0);
+            let prompt = num("prompt_tokens");
+            let completion = num("completion_tokens");
+            let reasoning = num("reasoning_tokens");
+            let prev_prompt = st.usage.get("prompt_tokens").and_then(Value::as_i64).unwrap_or(0);
+            let prev_completion = st.usage.get("completion_tokens").and_then(Value::as_i64).unwrap_or(0);
+            let prev_reasoning = st.usage.get("reasoning_tokens").and_then(Value::as_i64).unwrap_or(0);
+            let p = prev_prompt.max(prompt);
+            let c = prev_completion + completion;
+            st.usage = json!({
+                "prompt_tokens": p,
+                "completion_tokens": c,
+                "reasoning_tokens": prev_reasoning + reasoning,
+                "total_tokens": p + c,
+            });
+        }
+        "request_completion" => {
+            let status = d.get("status").and_then(Value::as_str).unwrap_or("completed");
+            let reason = d
+                .get("finish_reason")
+                .or_else(|| d.get("stop_reason"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    if status == "completed" {
+                        "stop".to_string()
+                    } else {
+                        String::new()
+                    }
+                });
+            st.finish_reason = reason;
+        }
+        _ => {}
+    }
+}
+
+/// 跑完 v5 的一次对话（含 ToolSearch 续轮与 4026 流内减半重试），把结果翻译成
+/// agent-v3 风格 SSE 帧推给 `sink`。
+async fn trae_v5_drive(
+    state: &TraeV5State,
+    initial: reqwest::Response,
+    sink: &mut V5Sink,
+) -> Result<(), (StatusCode, String)> {
+    use futures_util::StreamExt;
+    let mut current: Option<reqwest::Response> = Some(initial);
+    let mut retried_smaller = false;
+    let mut round = 0usize;
+    while round < TRAE_V5_MAX_DISCOVERY_ROUNDS {
+        round += 1;
+        let resp = current
+            .take()
+            .ok_or_else(|| (StatusCode::BAD_GATEWAY, "Trae v5 没有可读响应".to_string()))?;
+        let mut stream = Box::pin(resp.bytes_stream());
+        let mut st = V5FrameState::default();
+        let mut buf = String::new();
+        let mut out: Vec<String> = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk.map_err(|e| {
+                (StatusCode::BAD_GATEWAY, format!("Trae v5 流读取错误：{e}"))
+            })?;
+            buf.push_str(&String::from_utf8_lossy(&bytes));
+            let mut drain_to = 0usize;
+            while let Some(pos) = buf[drain_to..].find('\n') {
+                let nl = drain_to + pos;
+                let line = buf[drain_to..nl].trim_end_matches('\r').to_string();
+                drain_to = nl + 1;
+                if line.is_empty() {
+                    trae_v5_handle_frame(&mut st, &mut out);
+                } else if !line.starts_with(':') {
+                    if let Some(rest) = line.strip_prefix("event:") {
+                        st.event_name = rest.trim().to_string();
+                    } else if let Some(rest) = line.strip_prefix("data:") {
+                        st.data_lines.push(rest.trim_start_matches(' ').to_string());
+                    }
+                }
+            }
+            if drain_to > 0 {
+                buf.drain(..drain_to);
+            }
+            if !out.is_empty() {
+                let frames = std::mem::take(&mut out);
+                for f in frames {
+                    sink.push(f).await;
+                }
+            }
+            if st.stream_err.is_some() {
+                break;
+            }
+        }
+        if !buf.trim().is_empty() {
+            let rest = std::mem::take(&mut buf);
+            if let Some(rest) = rest.trim().strip_prefix("data:") {
+                st.data_lines.push(rest.trim().to_string());
+            }
+            trae_v5_handle_frame(&mut st, &mut out);
+            for f in std::mem::take(&mut out) {
+                sink.push(f).await;
+            }
+        }
+
+        if let Some((code, msg)) = st.stream_err.clone() {
+            if code == 4026 && !st.visible && !retried_smaller {
+                retried_smaller = true;
+                let body = trae_v5_build_body(
+                    &state.model,
+                    &state.system,
+                    &state.prompt,
+                    &state.image_ids,
+                    &state.tools,
+                    &state.cred,
+                    0.5,
+                )
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+                let retry_resp = trae_v5_send_json(&state.cred, &body, state.timeout_s).await?;
+                current = Some(retry_resp);
+                round = round.saturating_sub(1);
+                continue;
+            }
+            return Err(trae_v5_map_stream_error(code, &msg));
+        }
+        if st.finish_reason.is_empty() {
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                format!("Trae v5 模型未在限定时间内给出有效回复（{}）", state.model),
+            ));
+        }
+
+        let parsed: Vec<V5ParsedCall> = st
+            .slots
+            .values()
+            .filter(|(name, _, _)| !name.trim().is_empty())
+            .map(|(name, pieces, id)| V5ParsedCall {
+                id: id.clone(),
+                name: name.clone(),
+                args: trae_v5_merge_args(pieces),
+            })
+            .collect();
+        let (real, searches) = trae_v5_unwrap_calls(&parsed, &state.tools);
+
+        if st.finish_reason == "tool_calls" && !searches.is_empty() && real.is_empty() {
+            if st.ctx_id.is_empty() {
+                return Err((
+                    StatusCode::BAD_GATEWAY,
+                    "Trae v5 未返回用于续轮的 context_id".to_string(),
+                ));
+            }
+            let results: Vec<Value> = searches
+                .iter()
+                .map(|c| {
+                    let args = &c.args;
+                    let names = args
+                        .get("tool_names")
+                        .or_else(|| args.get("names"))
+                        .or_else(|| args.get("queries"))
+                        .cloned()
+                        .or_else(|| args.get("tool_name").cloned())
+                        .or_else(|| args.get("query").cloned())
+                        .unwrap_or_else(|| json!([]));
+                    json!({
+                        "tool_call_id": if c.id.is_empty() {
+                            format!("call_{}", &uuid::Uuid::new_v4().simple().to_string()[..16])
+                        } else {
+                            c.id.clone()
+                        },
+                        "tool_name": "ToolSearch",
+                        "status": "success",
+                        "content": trae_v5_tool_search_text(&names, &state.tools),
+                        "is_truncated": false,
+                    })
+                })
+                .collect();
+            let base = &state.base_body;
+            let payload = json!({
+                "context_id": st.ctx_id,
+                "history_id_list": st.history_ids,
+                "input": {
+                    "tool_results": {
+                        "results": results,
+                        "materials": { "goal": { "reason": 4 }, "session_initial_items": Value::Null }
+                    }
+                },
+                "turn_context": base.get("turn_context").cloned().unwrap_or(Value::Null),
+                "options": base.get("options").cloned().unwrap_or(Value::Null),
+                "render_state": base.get("render_state").cloned().unwrap_or(Value::Null),
+                "turn": base.get("turn").cloned().unwrap_or(Value::Null),
+                "biz_context": base.get("biz_context").cloned().unwrap_or(Value::Null),
+                "compaction_capabilities": base.get("compaction_capabilities").cloned().unwrap_or(Value::Null),
+                "output_length_recovery_supported": true,
+                "trustlayer_context": {},
+            });
+            let next = trae_v5_send_json(&state.cred, &payload, state.timeout_s).await?;
+            current = Some(next);
+            continue;
+        }
+
+        if let Some(usage) = st.usage.as_object() {
+            if !usage.is_empty() {
+                sink.push(format!("event: token_usage\ndata: {}\n\n", st.usage)).await;
+            }
+        }
+        if !real.is_empty() {
+            let mut frames = Vec::new();
+            for (id, name, args) in &real {
+                frames.push(format!(
+                    "event: tool_call\ndata: {}\n\n",
+                    json!({
+                        "toolcall_id": id,
+                        "tool_name": name,
+                        "arguments": args,
+                    })
+                ));
+            }
+            frames.push(format!(
+                "event: turn_completion\ndata: {}\n\n",
+                json!({ "finish_reason": "tool_calls" })
+            ));
+            for f in frames {
+                sink.push(f).await;
+            }
+        } else {
+            let reason = match st.finish_reason.as_str() {
+                "length" => "length",
+                "content_filter" => "content_filter",
+                _ => "stop",
+            };
+            sink.push(format!(
+                "event: turn_completion\ndata: {}\n\n",
+                json!({ "finish_reason": reason })
+            ))
+            .await;
+        }
+        return Ok(());
+    }
+    Err((
+        StatusCode::BAD_GATEWAY,
+        "Trae v5 工具发现轮次超出上限".to_string(),
+    ))
+}
+
+struct TraeV5State {
+    cred: TraeCred,
+    model: String,
+    system: String,
+    prompt: String,
+    image_ids: Vec<String>,
+    tools: Vec<V5Tool>,
+    base_body: Value,
+    timeout_s: u64,
+}
+
+/// 提取当前轮图片并上传（与 agent-v3 同一套校验与缓存）。
+async fn trae_v5_prepare_images(
+    cred: &TraeCred,
+    image_urls: &[String],
+) -> Result<Vec<String>, (StatusCode, String)> {
+    let mut prepared: Vec<(TraeImageData, String, Option<String>)> = Vec::new();
+    let mut planned_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut planned_bytes = 0usize;
+    for url in image_urls {
+        let data = trae_parse_image_data_url(url)
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("Trae 图片参数不合法：{e}")))?;
+        let key = trae_image_cache_key(&cred.uid, &data.bytes);
+        let cached = trae_image_cache_get(&key);
+        if cached.is_none() && !planned_keys.contains(&key) {
+            planned_bytes = planned_bytes.saturating_add(data.bytes.len());
+            if planned_bytes > TRAE_IMAGE_MAX_TOTAL_BYTES {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "Trae 当前轮新上传图片总大小超过上限（{} > {} 字节）",
+                        planned_bytes, TRAE_IMAGE_MAX_TOTAL_BYTES
+                    ),
+                ));
+            }
+            planned_keys.insert(key.clone());
+        }
+        prepared.push((data, key, cached));
+    }
+    let mut ids = Vec::new();
+    for (data, key, cached) in prepared {
+        if let Some(id) = cached {
+            ids.push(id);
+        } else {
+            ids.push(trae_upload_image(cred, &data, &key).await?);
+        }
+    }
+    Ok(ids)
+}
+
+async fn trae_v5_prepare_state(
+    model: &str,
+    req: &Value,
+    cred: &TraeCred,
+    timeout_s: u64,
+) -> Result<TraeV5State, (StatusCode, String)> {
+    let messages = req
+        .get("messages")
+        .and_then(Value::as_array)
+        .ok_or_else(|| (StatusCode::BAD_REQUEST, "messages 必须是数组".to_string()))?;
+    if messages.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "messages 不能为空".into()));
+    }
+    let (prompt, system, image_urls) = trae_flatten_for_agent(messages)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("Trae 请求构造失败：{e}")))?;
+    let image_ids = trae_v5_prepare_images(cred, &image_urls).await?;
+    let tools = trae_v5_declared_tools(req);
+    let base_body = trae_v5_build_body(model, &system, &prompt, &image_ids, &tools, cred, 1.0)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(TraeV5State {
+        cred: cred.clone_cred(),
+        model: model.to_string(),
+        system,
+        prompt,
+        image_ids,
+        tools,
+        base_body,
+        timeout_s,
+    })
+}
+
+impl TraeCred {
+    fn clone_cred(&self) -> TraeCred {
+        TraeCred {
+            uid: self.uid.clone(),
+            jwt: self.jwt.clone(),
+            device_id: self.device_id.clone(),
+            machine_id: self.machine_id.clone(),
+        }
+    }
+}
+
+/// 第一次 v5 请求（非 2xx 时：404/5900000 回退回退 v3，4026 减半预算重试，其余报错）。
+async fn trae_v5_first_response(
+    state: &TraeV5State,
+) -> Result<reqwest::Response, V5FlowError> {
+    match trae_v5_send_json(&state.cred, &state.base_body, state.timeout_s).await {
+        Ok(r) => Ok(r),
+        Err((code, msg)) => {
+            if code == StatusCode::NOT_FOUND || msg.contains("5900000") {
+                return Err(V5FlowError::Fallback);
+            }
+            if msg.contains("4026") {
+                let scaled = trae_v5_build_body(
+                    &state.model,
+                    &state.system,
+                    &state.prompt,
+                    &state.image_ids,
+                    &state.tools,
+                    &state.cred,
+                    0.5,
+                )
+                .map_err(|e| V5FlowError::Fail(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+                return match trae_v5_send_json(&state.cred, &scaled, state.timeout_s).await {
+                    Ok(r) => Ok(r),
+                    Err((c2, m2)) => Err(V5FlowError::Fail(c2, m2)),
+                };
+            }
+            Err(V5FlowError::Fail(code, msg))
+        }
+    }
+}
+
+async fn trae_v5_forward(
+    model: &str,
+    req: &Value,
+    cred: &TraeCred,
+) -> Result<Value, V5FlowError> {
+    let state = trae_v5_prepare_state(model, req, cred, 180)
+        .await
+        .map_err(|(c, m)| V5FlowError::Fail(c, m))?;
+    let resp = trae_v5_first_response(&state).await?;
+    let mut sink = V5Sink::Text(String::new());
+    trae_v5_drive(&state, resp, &mut sink)
+        .await
+        .map_err(|(c, m)| V5FlowError::Fail(c, m))?;
+    let text = match sink {
+        V5Sink::Text(t) => t,
+        _ => String::new(),
+    };
+    aggregate_trae_agent_sse(&text, model)
+        .map_err(|(c, m)| V5FlowError::Fail(c, m))
+}
+
+async fn trae_v5_stream(
+    model: &str,
+    req: &Value,
+    trace: Trace,
+    cred: &TraeCred,
+) -> Result<Upstream, V5FlowError> {
+    let state = trae_v5_prepare_state(model, req, cred, 900)
+        .await
+        .map_err(|(c, m)| V5FlowError::Fail(c, m))?;
+    let resp = trae_v5_first_response(&state).await?;
+    let (tx, rx) = tokio::sync::mpsc::channel::<String>(256);
+    let error_tx = tx.clone();
+    let state_owned = TraeV5State {
+        cred: state.cred.clone_cred(),
+        model: state.model.clone(),
+        system: state.system.clone(),
+        prompt: state.prompt.clone(),
+        image_ids: state.image_ids.clone(),
+        tools: state.tools.clone(),
+        base_body: state.base_body.clone(),
+        timeout_s: state.timeout_s,
+    };
+    tokio::spawn(async move {
+        let mut sink = V5Sink::Channel(tx);
+        if let Err((_, msg)) = trae_v5_drive(&state_owned, resp, &mut sink).await {
+            let _ = error_tx
+                .send(format!(
+                    "event: error\ndata: {}\n\n",
+                    json!({ "code": 0, "message": msg })
+                ))
+                .await;
+        }
+    });
+    let mut reader = StreamReader::from_channel(rx, Kind::TraeAgent)
+        .with_tools(req.get("tools").unwrap_or(&Value::Null));
+    reader.set_live(trace.live_id);
+    let first = match reader.next_batch().await {
+        Ok(Some(v)) => v,
+        Ok(None) => {
+            return Err(V5FlowError::Fail(
+                StatusCode::BAD_GATEWAY,
+                "Trae v5 返回了空事件流".to_string(),
+            ))
+        }
+        Err(e) => {
+            return Err(V5FlowError::Fail(StatusCode::BAD_GATEWAY, e));
+        }
+    };
+    let useful = first
+        .iter()
+        .any(|d| has_payload(d) || matches!(d, Delta::Reasoning(_)));
+    if !useful {
+        return Err(V5FlowError::Fail(
+            StatusCode::BAD_GATEWAY,
+            "Trae v5 只回了结束事件，没有正文也没有工具调用".to_string(),
+        ));
+    }
+    Ok(Upstream::Sse(crate::modules::gateway_stream::respond(
+        Emitter::new(model),
+        reader,
+        first,
+        trace,
+    )))
+}
+
+
 /// Trae CN 新版主通道（agent-v3 `create_agent_task`）非流式。
 ///
 /// 4011（软限流 / 会话 id 中毒）时**同账号换 conversation_id 重试一次**；
@@ -4986,6 +6309,13 @@ async fn trae_agent_forward(
             "找不到可用的 Trae 登录态（账号可能在 vault 里但解不开）".to_string(),
         )
     })?;
+    // 2026-12-26 起 v3 持续 403/4011：优先走官方已迁移的 agent-v5 主通道；
+    // 只有端点不存在（404）或模型不在 v5 agent 提供（5900000）才回退 v3。
+    match trae_v5_forward(model, req, &cred).await {
+        Ok(v) => return Ok(v),
+        Err(V5FlowError::Fail(st, msg)) => return Err((st, msg)),
+        Err(V5FlowError::Fallback) => {}
+    }
     let mut last: Option<(StatusCode, String)> = None;
     for attempt in 0..2u8 {
         let (body, seed) = trae_agent_request(model, req, &cred).await?;
@@ -5060,6 +6390,12 @@ async fn trae_agent_stream(
             "找不到可用的 Trae 登录态（账号可能在 vault 里但解不开）".to_string(),
         )
     })?;
+    // 与 `trae_agent_forward` 同口径：先 v5，仅 404/5900000 回退 v3。
+    match trae_v5_stream(model, req, trace.clone(), &cred).await {
+        Ok(up) => return Ok(up),
+        Err(V5FlowError::Fail(st, msg)) => return Err((st, msg)),
+        Err(V5FlowError::Fallback) => {}
+    }
     let mut last: Option<(StatusCode, String)> = None;
     for attempt in 0..2u8 {
         let (body, seed) = match trae_agent_request(model, req, &cred).await {
@@ -6483,17 +7819,17 @@ data: {"task_completion":true}
         assert_eq!(n, "get_time");
     }
 
-    #[test]
-    fn agent_request_pads_available_tool_list_to_16() {
+    #[tokio::test]
+    async fn agent_request_pads_available_tool_list_to_16() {
         // 2026-12-26 上游校验：清单 <10 项 → 403 4011 [U002]（回归 #1214 整池挂）。
         let req = json!({ "messages": [ { "role": "user", "content": "hi" } ] });
         let cred = TraeCred {
             uid: "u".into(),
             jwt: "j".into(),
             device_id: "123456789012345".into(),
-            machine_id: &"a".repeat(64),
+            machine_id: "a".repeat(64),
         };
-        let (body, _) = trae_agent_request("glm-5.3-flash", &req, &cred).unwrap();
+        let (body, _) = trae_agent_request("glm-5.3-flash", &req, &cred).await.unwrap();
         let list = body["available_tool_list"].as_array().unwrap();
         assert!(list.len() >= 16, "清单必须补足到 16 项：{}", list.len());
         // 前 0 项是真实工具（本次请求无工具），全部应为槽位名
@@ -6502,5 +7838,204 @@ data: {"task_completion":true}
         }
         // 工具声明不受影响：无工具请求仍然是空 server 列表
         assert_eq!(body["mcp_tool_list"].as_array().unwrap().len(), 0);
+    }
+    #[test]
+    fn agent_v3_base_key_and_seal_known_answer() {
+        // 根密钥必须与官方客户端/公开参考实现逐字节一致（写错会 crypto decrypt failed）
+        assert_eq!(
+            TRAE_AGENT_V3_BASE_KEY,
+            "6195f24ca4d430f8a4833de7db8dac37d148a084e7464a351ffa68585c16b955"
+        );
+        // 固定 salt / nonce / at 的已知答案：防止常量或线格式再次漂移
+        let (body, pin, ts) = trae_agent_encrypt_with(
+            r#"{"ping":"v3"}"#,
+            [1, 2, 3, 4, 5, 6, 7, 8],
+            [9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20],
+            "1700000000",
+        )
+        .unwrap();
+        assert_eq!(pin, "0102030405060708");
+        assert_eq!(ts, "1700000000");
+        assert_eq!(
+            body,
+            "CQoLDA0ODxAREhMUETsCq8uUY6ygfQAsjGHv1dwAfL7FNEDzdD1RnLc="
+        );
+    }
+
+    #[test]
+    fn ide_version_resolution_env_detected_default() {
+        assert_eq!(
+            trae_resolve_version(Some("3.5.0"), Some("9.9.9"), "3.4.42"),
+            "3.5.0",
+            "环境变量最高优先"
+        );
+        assert_eq!(
+            trae_resolve_version(None, Some("3.4.42"), "3.4.42"),
+            "3.4.42"
+        );
+        assert_eq!(
+            trae_resolve_version(None, Some("3.4.33"), "3.4.42"),
+            "3.4.42",
+            "本机更旧不许降级"
+        );
+        assert_eq!(trae_resolve_version(None, None, "3.4.42"), "3.4.42");
+        assert_eq!(
+            trae_resolve_version_code(None, Some("20261222"), "20261217"),
+            "20261222"
+        );
+        assert_eq!(
+            trae_resolve_version_code(None, Some("20260101"), "20261217"),
+            "20261217"
+        );
+    }
+
+    #[test]
+    fn v5_body_has_tools_images_and_template_shape() {
+        let cred = TraeCred {
+            uid: "u".into(),
+            jwt: "j".into(),
+            device_id: "123456789012345".into(),
+            machine_id: "a".repeat(64),
+        };
+        let tools = vec![V5Tool {
+            name: "get_weather".into(),
+            description: "查天气".into(),
+            parameters: r#"{"type":"object","properties":{"city":{"type":"string"}}}"#.into(),
+        }];
+        let body = trae_v5_build_body(
+            "deepseek-v4.1-flash-1214",
+            "你是助手",
+            "北京天气",
+            &["image_1".to_string()],
+            &tools,
+            &cred,
+            1.0,
+        )
+        .unwrap();
+        assert_eq!(body["run_context"]["agent"]["model_name"], "deepseek-v4.1-flash-1214");
+        assert_eq!(body["run_context"]["agent"]["function"], "solo_agent");
+        let msgs = body["input"]["user_message"]["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2, "文本 + 图片");
+        assert!(msgs[0]["text_content"].as_str().unwrap().contains("北京天气"));
+        assert!(msgs[0]["text_content"].as_str().unwrap().contains("你是助手"));
+        assert_eq!(msgs[1]["type"], "image");
+        assert_eq!(msgs[1]["image_id"], "image_1");
+        let cap = &body["run_context"]["capabilities"];
+        assert_eq!(cap["available_tool_list"], json!(["ToolSearch", "DeferExecuteTool"]));
+        assert_eq!(cap["mcp_tool_names"], json!({"client": ["get_weather"]}));
+        assert_eq!(cap["mcp_tools"][0]["tools"][0]["name"], "get_weather");
+        assert_eq!(body["history_id_list"], json!([]));
+        // 无工具请求：能力表为空（不补位）
+        let none = trae_v5_build_body("glm-5.3-flash", "", "hi", &[], &[], &cred, 1.0).unwrap();
+        assert_eq!(none["run_context"]["capabilities"]["available_tool_list"], json!([]));
+        assert_eq!(none["run_context"]["capabilities"]["mcp_tools"], json!([]));
+    }
+
+    #[test]
+    fn v5_body_trims_prompt_to_token_budget() {
+        let cred = TraeCred {
+            uid: "u".into(),
+            jwt: "j".into(),
+            device_id: "123456789012345".into(),
+            machine_id: "a".repeat(64),
+        };
+        let huge = "汉".repeat(400_000); // 约 24 万 token，超 18 万预算
+        let body = trae_v5_build_body("glm-5.3-flash", "", &huge, &[], &[], &cred, 1.0).unwrap();
+        let fitted = body["input"]["user_message"]["messages"][0]["text_content"]
+            .as_str()
+            .unwrap();
+        assert!(fitted.chars().count() < huge.chars().count(), "超预算必须裁剪");
+        assert!(trae_v5_estimate_tokens(fitted) <= TRAE_V5_INPUT_TOKEN_BUDGET + 5.0);
+    }
+
+    #[test]
+    fn v5_unwraps_defer_execute_and_merges_arg_fragments() {
+        let tools = vec![V5Tool {
+            name: "get_weather".into(),
+            description: "查天气".into(),
+            parameters: "{}".into(),
+        }];
+        // 模型先用 ToolSearch，再在续轮用 DeferExecuteTool 调真实工具，参数分片到达
+        let search = V5ParsedCall {
+            id: "s1".into(),
+            name: "ToolSearch".into(),
+            args: json!({"tool_names": ["get_weather"]}),
+        };
+        let (real, searches) = trae_v5_unwrap_calls(&[search], &tools);
+        assert!(real.is_empty());
+        assert_eq!(searches.len(), 1);
+
+        let args = trae_v5_merge_args(&[
+            r#"{"toolName":"get_weather"}"#.to_string(),
+            r#"{"params":{"city":"北京"}}"#.to_string(),
+        ]);
+        assert_eq!(args["toolName"], "get_weather");
+        assert_eq!(args["params"]["city"], "北京");
+        let defer = V5ParsedCall {
+            id: "d1".into(),
+            name: "DeferExecuteTool".into(),
+            args,
+        };
+        let (real, searches) = trae_v5_unwrap_calls(&[defer], &tools);
+        assert!(searches.is_empty());
+        assert_eq!(real.len(), 1);
+        assert_eq!(real[0].1, "get_weather");
+        let parsed_args: Value = serde_json::from_str(&real[0].2).unwrap();
+        assert_eq!(parsed_args["city"], "北京");
+
+        // 搜索文本要列出真实 schema
+        let text = trae_v5_tool_search_text(&json!(["get_weather"]), &tools);
+        assert!(text.contains("## get_weather"));
+        assert!(text.contains("Found 1 tool(s)"));
+    }
+
+    #[test]
+    fn v5_translates_frames_to_agent_v3_sse() {
+        let mut st = V5FrameState::default();
+        let mut out = Vec::new();
+        // reasoning_delta → thought.reasoning_content
+        st.event_name = "reasoning_delta".into();
+        st.data_lines = vec![r#"{"delta":"想"}"#.into()];
+        trae_v5_handle_frame(&mut st, &mut out);
+        assert!(out.iter().any(|f| f.contains("event: thought") && f.contains("reasoning_content")));
+        assert!(st.visible);
+        out.clear();
+        // output_text_delta → thought.thought
+        st.event_name = "output_text_delta".into();
+        st.data_lines = vec![r#"{"delta":"你好"}"#.into()];
+        trae_v5_handle_frame(&mut st, &mut out);
+        assert!(out.iter().any(|f| f.contains("event: thought") && f.contains(r#""thought":"你好""#)));
+        // tool_call_delta 分片
+        for piece in [
+            r#"{"tool_call_id":"c1","tool_name":"ToolSearch","arguments_delta":"{\"tool_names\":"}"#,
+            r#"{"tool_call_id":"c1","arguments_delta":"[\"get_weather\"]}"}"#,
+        ] {
+            st.event_name = "tool_call_delta".into();
+            st.data_lines = vec![piece.into()];
+            trae_v5_handle_frame(&mut st, &mut out);
+        }
+        let (name, pieces, id) = st.slots.get("c1").unwrap();
+        assert_eq!(id, "c1");
+        assert_eq!(name, "ToolSearch");
+        let args = trae_v5_merge_args(pieces);
+        assert_eq!(args["tool_names"][0], "get_weather");
+        // token_usage 跨事件聚合
+        st.event_name = "token_usage".into();
+        st.data_lines = vec![r#"{"prompt_tokens":100,"completion_tokens":10}"#.into()];
+        trae_v5_handle_frame(&mut st, &mut out);
+        st.event_name = "token_usage".into();
+        st.data_lines = vec![r#"{"prompt_tokens":100,"completion_tokens":5}"#.into()];
+        trae_v5_handle_frame(&mut st, &mut out);
+        assert_eq!(st.usage["completion_tokens"], 15);
+        assert_eq!(st.usage["total_tokens"], 115);
+        // request_completion & history/context_config/error
+        st.event_name = "history".into();
+        st.data_lines = vec![r#"{"history":{"history_id":"h1"}}"#.into()];
+        trae_v5_handle_frame(&mut st, &mut out);
+        assert_eq!(st.history_ids, vec!["h1".to_string()]);
+        st.event_name = "error".into();
+        st.data_lines = vec![r#"{"code":4026,"message":"compact"}"#.into()];
+        trae_v5_handle_frame(&mut st, &mut out);
+        assert_eq!(st.stream_err, Some((4026, "compact".to_string())));
     }
 }

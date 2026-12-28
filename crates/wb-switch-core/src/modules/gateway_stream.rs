@@ -517,6 +517,30 @@ impl StreamReader {
         self
     }
 
+    /// 从字符串通道构造（给「协议翻译层」用：上游协议解析/续轮后输出 agent-v3 风格 SSE）。
+    pub fn from_channel(
+        rx: tokio::sync::mpsc::Receiver<String>,
+        kind: Kind,
+    ) -> Self {
+        let stream: BoxStream = Box::pin(futures_util::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|s| (Ok(Bytes::from(s)), rx))
+        }));
+        Self {
+            stream,
+            kind,
+            buf: String::new(),
+            event: String::new(),
+            done: false,
+            started: false,
+            usage: Value::Null,
+            finish: None,
+            tools: Value::Null,
+            live_id: 0,
+            live_pending: 0,
+            agent_tools: Vec::new(),
+        }
+    }
+
     /// 离线构造：把一段**录下来的**流文本交给解析器（不连网）。
     ///
     /// 用途很实在：真机出问题时，抓一段原始流存成文件，用这个入口重放，

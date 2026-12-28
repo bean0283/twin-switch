@@ -477,6 +477,11 @@ pub fn is_request_fault(body_hint: &str) -> bool {
     if is_context_overflow(body_hint) {
         return true;
     }
+    // Trae 2026-12-26 起的端点/请求形状拒绝：换号、冷却、标凭据失效都不对
+    // （同一账号官方客户端正常；一次请求换 3 个号只会把健康号全都误标 auth_dead）。
+    if is_endpoint_rejected(body_hint) {
+        return true;
+    }
     let h = body_hint.to_ascii_lowercase();
     h.contains("11101")                      // non-stream chat request is not supported
         || h.contains("11115")               // prompt is too long / 超长
@@ -530,6 +535,20 @@ fn cooldown_scope<'a>(kind: &str, model: Option<&'a str>) -> Option<&'a str> {
 pub fn is_queued_hint(text: &str) -> bool {
     let m = text.to_ascii_lowercase();
     m.contains("10605") || m.contains("isqueued") || m.contains("queued") || text.contains("排队")
+}
+
+/// Trae 端点级 / 请求形状级拒绝（`4011 access_rejected [U002]`）。
+///
+/// 同类项目实测（NextAgentX #347/#367、dsh-connect-trae #153/#162）：
+/// 同一账号在官方客户端与签到接口均正常，换其它账号仍被同样拒绝；它不是凭据失效，
+/// 也不是账号限流。调用方必须据此**不换号、不冷却账号、不标凭据失效**。
+pub fn is_endpoint_rejected(text: &str) -> bool {
+    let m = text.to_ascii_lowercase();
+    m.contains("access_rejected")
+        || m.contains("u002")
+        || m.contains("\"code\":4011")
+        || m.contains("code 4011")
+        || (m.contains("4011") && m.contains("403"))
 }
 
 /// 上游说「上下文太长」——**与账号无关**，换号 / 重试都不会变好。
@@ -1483,6 +1502,9 @@ mod floor_tests {
             r#"{"code":11115,"msg":"prompt is too long: 1395254 tokens"}"#,
             r#"{"code":"11101","msg":"Non-stream chat request is currently not supported"}"#,
             "content_filter triggered",
+            // Trae 2026-12-26 端点级拒绝：不是凭据失效，也绝不能冷却账号/换号
+            r#"Trae 上游返回 HTTP 403：{"code":4011,"message":"access_rejected [U002]"}"#,
+            "HTTP 403 access_rejected [U002]",
         ] {
             assert!(is_request_fault(hint), "应判为请求问题：{hint}");
             assert_eq!(
@@ -1491,6 +1513,10 @@ mod floor_tests {
                 "请求问题不该产生冷却：{hint}"
             );
         }
+        // 真实 403 原文（没有 4011 / access_rejected 字样）仍是账号级失败
+        assert!(classify(403, "forbidden", now_ms()).is_some());
+        assert!(is_endpoint_rejected("access_rejected [U002]"));
+        assert!(!is_endpoint_rejected("invalid token"));
     }
 
     /// 真·账号问题仍要冷却（别把上面的放宽做成「什么都不罚」）。

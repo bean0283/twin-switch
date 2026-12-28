@@ -1191,22 +1191,34 @@ async fn refresh_account_locked_seen(
 
     // ⓪.6 客户端运行中且登录着该账号：绝不发起网络刷新（见 `client_holds_account`）。
     if client_holds_account(&latest) {
+        // 区分两种情况：客户端登录态与账号库已是同一代（没有可同步的新凭据），
+        // 还是文件里仍是更旧的一代（不能写回，只能等客户端下次续期）。
+        let same_generation = crate::modules::workbuddy_auth::import_from_auth_file()
+            .map(|local| {
+                str_at(&local, "uid") == str_at(&latest, "uid")
+                    && str_at(&local, "access_token") == str_at(&latest, "access_token")
+                    && str_at(&local, "refresh_token") == str_at(&latest, "refresh_token")
+            })
+            .unwrap_or(false);
         crate::modules::diag_log::info(
             "workbuddy-credits",
             format!(
-                "WorkBuddy 客户端运行中（当前账号 uid={}），跳过刷新 id={account_id}",
+                "WorkBuddy 客户端运行中（当前账号 uid={}），跳过网络刷新 id={account_id} sameGeneration={same_generation}",
                 str_at(&latest, "uid")
             ),
         );
-        return Ok((
-            latest,
-            Some(
-                "WorkBuddy 客户端正在运行并登录着这个账号，已跳过自动续期（双方争用一次性 \
-                 refresh_token 会被上游判复用而吊销会话）。请退出客户端后再刷新，\
-                 或用「切换账号」重写登录态后再试"
-                    .to_string(),
-            ),
-        ));
+        let why = if same_generation {
+            "WorkBuddy 客户端正在运行并登录着这个账号，已读取本机登录态：与账号库是同一代 \
+             token，暂无可同步的新凭据。客户端下次自动续期后（或重新登录后）再点「刷新 token \
+             有效期」即可从登录态同步，无需退出客户端"
+                .to_string()
+        } else {
+            "WorkBuddy 客户端正在运行并登录着这个账号，已跳过自动续期（双方争用一次性 \
+             refresh_token 会被上游判复用而吊销会话）。请退出客户端后再刷新，\
+             或用「切换账号」重写登录态后再试"
+                .to_string()
+        };
+        return Ok((latest, Some(why)));
     }
 
     // ① 同一枚已作废 / 结果未知的 rt 在退避窗口内不再发请求。
@@ -1428,13 +1440,67 @@ fn sync_current_login_file(refreshed: &mut Value) {
     };
 }
 
+/// 刷新/同步成功时给前端的统一返回形状（网络刷新与「读客户端登录态同步」共用）。
+fn refresh_ok_payload(refreshed: &Value, force: bool, exp_before: i64) -> Value {
+    let new_exp = access_exp_ms(refreshed);
+    let new_rt_exp = refresh_exp_ms(refreshed);
+    let val = |ms: i64| if ms > 0 { json!(ms) } else { Value::Null };
+    let adopted_from_client = refreshed
+        .get("authFileSync")
+        .and_then(|s| s.get("adoptedFromClient"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let synced_file = refreshed
+        .get("authFileSync")
+        .and_then(|s| s.get("synced"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    json!({
+        "ok": true,
+        "refreshed": true,
+        "force": force,
+        "source": if adopted_from_client { "client_auth_file" } else { "refresh_endpoint" },
+        "token": str_at(refreshed, "access_token"),
+        "tokenExp": val(new_exp),
+        "tokenExpBefore": val(exp_before),
+        "refreshExpiredAt": val(new_rt_exp),
+        "remainingDays": config::days_left_ms(new_exp),
+        "updatedFiles": if synced_file {
+            json!(["workbuddy-accounts.json", "workbuddy-desktop.info"])
+        } else {
+            json!(["workbuddy-accounts.json"])
+        },
+        "message": if adopted_from_client {
+            "已从本机客户端登录态同步最新 token 到本工具账号库。"
+        } else if synced_file {
+            "已刷新，新 token 已写回本工具账号库与登录态文件。"
+        } else {
+            "已刷新，新 token 已写回本工具账号库。"
+        },
+    })
+}
+
 pub async fn refresh_account_token_info(account_id: &str, force: bool) -> Result<Value, String> {
-    let acc = raw_account(account_id).ok_or_else(|| {
+    let mut acc = raw_account(account_id).ok_or_else(|| {
         format!("账号库里没有 id 为 {account_id} 的账号（可能已被删除，刷新列表看看）。")
     })?;
+    // 历史账号档里可能还存着加密信封：先尝试用本机 WorkBuddy 客户端解成明文并写回。
+    if token_state_of(&acc) == TokenState::Envelope {
+        if let Some(at) = crate::modules::workbuddy_at_rest::plaintext_field(&acc, "access_token") {
+            let rt = crate::modules::workbuddy_at_rest::plaintext_field(&acc, "refresh_token");
+            let mut unlocked = acc.clone();
+            unlocked["access_token"] = json!(at);
+            if let Some(rt) = rt {
+                unlocked["refresh_token"] = json!(rt);
+            }
+            workbuddy_vault::update_tokens(account_id, &unlocked)
+                .map_err(|e| format!("已解出账号库里的加密凭据，但写回失败：{e}"))?;
+            acc = unlocked;
+        }
+    }
     if token_state_of(&acc) != TokenState::Plain {
         return Err(match token_state_of(&acc) {
-            TokenState::Envelope => "该账号凭据是 WorkBuddy 加密信封，本地解不出明文，无法续期；\
+            TokenState::Envelope => "该账号凭据是 WorkBuddy 加密信封，本机解不出明文（未找到客户端或客户端已升级加密实现），无法续期；\
                  用「扫码添加账号」重新扫码即可"
                 .to_string(),
             _ => "该账号没有采集到 access_token，无法续期".to_string(),
@@ -1445,6 +1511,20 @@ pub async fn refresh_account_token_info(account_id: &str, force: bool) -> Result
     }
 
     let exp = access_exp_ms(&acc);
+    // 优先读本机客户端登录态：客户端自己续期出的更新一代直接同步——不走网络、
+    // 不消耗一次性 refresh_token，也不受 7 天阈值限制（客户端可能刚续期到更晚）。
+    if let Some(adopted) = adopt_newer_client_credentials(&acc) {
+        workbuddy_vault::update_tokens(account_id, &adopted)
+            .map_err(|e| format!("已读取本机登录态的新 token，但写回账号库失败：{e}"))?;
+        clear_revocation_backoff(&adopted);
+        let mut refreshed = adopted;
+        refreshed["authFileSync"] = json!({ "synced": true, "adoptedFromClient": true });
+        crate::modules::diag_log::info(
+            "workbuddy-credits",
+            format!("手动刷新：已从本机登录态同步更新一代 token id={account_id}"),
+        );
+        return Ok(refresh_ok_payload(&refreshed, force, exp));
+    }
     if let Some(left) = refresh_skip_days(exp, force) {
         return Ok(json!({
             "ok": true,
@@ -1464,37 +1544,23 @@ pub async fn refresh_account_token_info(account_id: &str, force: bool) -> Result
     let (refreshed, why) =
         refresh_account_locked_seen(account_id, Some(&seen_at)).await?;
     if let Some(why) = why {
+        // 客户端运行中且两边已是同一代：不是失败，是「没有新凭据可同步」。
+        if why.contains("同一代 token") {
+            return Ok(json!({
+                "ok": true,
+                "refreshed": false,
+                "reason": "client_same_generation",
+                "source": "client_auth_file",
+                "token": str_at(&refreshed, "access_token"),
+                "tokenExp": if exp > 0 { json!(exp) } else { Value::Null },
+                "remainingDays": config::days_left_ms(exp),
+                "message": "已读取本机客户端登录态：与账号库是同一代 token，无需刷新；客户端下次自动续期后再点即可同步。",
+            }));
+        }
         return Err(format!("刷新失败：{why}"));
     }
 
-    let new_exp = access_exp_ms(&refreshed);
-    let new_rt_exp = refresh_exp_ms(&refreshed);
-    let val = |ms: i64| if ms > 0 { json!(ms) } else { Value::Null };
-    let synced_file = refreshed
-        .get("authFileSync")
-        .and_then(|s| s.get("synced"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    Ok(json!({
-        "ok": true,
-        "refreshed": true,
-        "force": force,
-        "token": str_at(&refreshed, "access_token"),
-        "tokenExp": val(new_exp),
-        "tokenExpBefore": val(exp),
-        "refreshExpiredAt": val(new_rt_exp),
-        "remainingDays": config::days_left_ms(new_exp),
-        "updatedFiles": if synced_file {
-            json!(["workbuddy-accounts.json", "workbuddy-desktop.info"])
-        } else {
-            json!(["workbuddy-accounts.json"])
-        },
-        "message": if synced_file {
-            "已刷新，新 token 已写回本工具账号库与登录态文件。"
-        } else {
-            "已刷新，新 token 已写回本工具账号库。"
-        },
-    }))
+    Ok(refresh_ok_payload(&refreshed, force, exp))
 }
 
 // ---------------------------------------------------------------------------

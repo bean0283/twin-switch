@@ -441,6 +441,16 @@ pub fn import_from_auth_file() -> Option<Value> {
     imported_account_from_root(read_auth_file()?)
 }
 
+/// 读一个「明文或加密信封」字段，解出明文串（只有确实拿到非空明文才返回）。
+fn at_rest_text(v: &Value, key: &str) -> Option<String> {
+    crate::modules::workbuddy_at_rest::plaintext_field(v, key)
+}
+
+/// 明文 → String，加密信封 → 解出的明文 String；都失败才返回 None（回落原信封值）。
+fn at_rest_value(v: &Value, key: &str) -> Option<Value> {
+    at_rest_text(v, key).map(Value::String)
+}
+
 /// 从登录态 JSON 构造账号库记录（单测可注入）。
 pub fn imported_account_from_root(root: Value) -> Option<Value> {
     let account_obj = root
@@ -455,18 +465,32 @@ pub fn imported_account_from_root(root: Value) -> Option<Value> {
         .unwrap_or_else(|| json!({}));
 
     let uid = current_uid_of(&root);
-    let nickname = secret_value(&root, "nickname")
+    // 5.6+ 的 token / 昵称可能是 `$wbEncrypted` 信封：优先解成明文（解不开才按原信封保留，
+    // 与旧行为一致）。这样「读本机登录态对齐账号库」才能拿到客户端最新一代令牌。
+    let nickname = at_rest_value(&root, "nickname")
+        .or_else(|| at_rest_value(&root, "name"))
+        .or_else(|| at_rest_value(&account_obj, "nickname"))
+        .or_else(|| at_rest_value(&account_obj, "label"))
+        .or_else(|| secret_value(&root, "nickname"))
         .or_else(|| secret_value(&root, "name"))
         .or_else(|| secret_value(&account_obj, "nickname"))
         .or_else(|| secret_value(&account_obj, "label"));
     let email = get_str(&root, "email")
         .or_else(|| get_str(&account_obj, "email"))
         .or_else(|| get_str(&auth_obj, "email"));
-    let access_token = secret_value(&auth_obj, "accessToken")
+    let access_token = at_rest_value(&auth_obj, "accessToken")
+        .or_else(|| at_rest_value(&auth_obj, "access_token"))
+        .or_else(|| at_rest_value(&root, "accessToken"))
+        .or_else(|| at_rest_value(&root, "access_token"))
+        .or_else(|| secret_value(&auth_obj, "accessToken"))
         .or_else(|| secret_value(&auth_obj, "access_token"))
         .or_else(|| secret_value(&root, "accessToken"))
         .or_else(|| secret_value(&root, "access_token"));
-    let refresh_token = secret_value(&auth_obj, "refreshToken")
+    let refresh_token = at_rest_value(&auth_obj, "refreshToken")
+        .or_else(|| at_rest_value(&auth_obj, "refresh_token"))
+        .or_else(|| at_rest_value(&root, "refreshToken"))
+        .or_else(|| at_rest_value(&root, "refresh_token"))
+        .or_else(|| secret_value(&auth_obj, "refreshToken"))
         .or_else(|| secret_value(&auth_obj, "refresh_token"))
         .or_else(|| secret_value(&root, "refreshToken"))
         .or_else(|| secret_value(&root, "refresh_token"));
