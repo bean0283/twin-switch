@@ -827,6 +827,9 @@ impl StreamReader {
                     }
                     let (name, args) =
                         crate::modules::gateway_server::trae_agent_unwrap_tool(&slot.name, &slot.args);
+                    if name.is_empty() {
+                        continue; // 补位槽位被模型真调了 → 整个丢弃
+                    }
                     let args = if args.trim().is_empty() {
                         "{}".to_string()
                     } else {

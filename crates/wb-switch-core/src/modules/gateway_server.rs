@@ -2774,6 +2774,12 @@ const TRAE_IDE_VERSION_CODE: &str = "20261217";
 const TRAE_USER_AGENT: &str = "TraeClient/TTNet";
 /// TraeWork 的 chat 分组（上游按 `function` 做白名单）。
 const TRAE_FUNCTION: &str = "solo_work_lite";
+/// Trae CN 2026-12-26 起，`create_agent_task` 对 `available_tool_list` 增加**数量校验**：
+/// 少于 10 项直接 HTTP 403 + `4011 access_rejected [U002]`（DSH 4.20.2 实测：0/9 项全拒、
+/// 10/16 项全过）。这里按 DSH 口径把清单补足到 16 项 —— 槽位名唯一（`__trae_client_tool_slot_N`），
+/// 只进 `available_tool_list`、不进工具声明；响应侧（`trae_agent_unwrap_tool`）把模型对
+/// 槽位的调用整个丢弃，避免占位名被当成可执行工具下发。
+const TRAE_AGENT_TOOL_SLOTS: usize = 16;
 const TRAE_HISTORY_IMAGE_PLACEHOLDER: &str = "[历史图片（早前轮次已发过，本轮未重新附上）]";
 
 /// 一个 Trae 账号的对话凭据。
@@ -3786,6 +3792,14 @@ async fn trae_agent_request(
     );
     b.insert("history_id_list".into(), json!([]));
     b.insert("missing_history".into(), Value::Null);
+    // ⚠️ 2026-12-26 上游新校验：清单不足 10 项必被 403 + 4011 [U002] 拒（见
+    // `TRAE_AGENT_TOOL_SLOTS`）。真实工具照旧 `client_*`，不够的用唯一槽位名补足。
+    let mut available = available;
+    if available.len() < TRAE_AGENT_TOOL_SLOTS {
+        for i in available.len()..TRAE_AGENT_TOOL_SLOTS {
+            available.push(json!(format!("__trae_client_tool_slot_{i}")));
+        }
+    }
     b.insert("available_tool_list".into(), json!(available));
     b.insert("mcp_tool_list".into(), json!(servers));
     b.insert("mcp_tool_name".into(), mcp_names);
@@ -3868,6 +3882,11 @@ async fn trae_agent_send(
 
 /// 把 agent-v3 的 `run_mcp` 调用还原成客户端声明的工具名与参数。
 pub(crate) fn trae_agent_unwrap_tool(name: &str, args: &str) -> (String, String) {
+    // 补位槽位（见 `TRAE_AGENT_TOOL_SLOTS`）只是凑数的占位名，模型若真调了，
+    // 返回空名让调用方丢弃 —— 绝不能把占位名当可执行工具下发。
+    if name.starts_with("__trae_client_tool_slot_") {
+        return (String::new(), args.to_string());
+    }
     if name == "run_mcp" {
         if let Ok(Value::Object(o)) = serde_json::from_str::<Value>(args) {
             if let Some(inner) = o
@@ -4034,6 +4053,9 @@ fn aggregate_trae_agent_sse(text: &str, model: &str) -> Result<Value, (StatusCod
             continue;
         }
         let (name, args) = trae_agent_unwrap_tool(&name, &args);
+        if name.is_empty() {
+            continue; // 补位槽位被模型真调了 → 整个丢弃
+        }
         let args = if args.trim().is_empty() { "{}".to_string() } else { args };
         let key = (name.clone(), args.clone());
         if seen.contains(&key) {
@@ -6448,5 +6470,37 @@ data: {"task_completion":true}
         let v = aggregate_trae_agent_sse(sse_tool, "glm-5.3-flash").unwrap();
         assert_eq!(v["choices"][0]["finish_reason"], "tool_calls");
         assert_eq!(v["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "get_time");
+    }
+
+    #[test]
+    fn agent_tool_slot_calls_are_dropped() {
+        // 补位槽位被模型真调 → unwrap 返回空名，调用方丢弃（DSH 4.20.2 同款）。
+        let (n, a) = trae_agent_unwrap_tool("__trae_client_tool_slot_3", "{}");
+        assert!(n.is_empty(), "槽位名必须返回空（不当下发）：{n}");
+        assert_eq!(a, "{}");
+        // 真工具不受影响
+        let (n, _) = trae_agent_unwrap_tool("client_get_time", "{}");
+        assert_eq!(n, "get_time");
+    }
+
+    #[test]
+    fn agent_request_pads_available_tool_list_to_16() {
+        // 2026-12-26 上游校验：清单 <10 项 → 403 4011 [U002]（回归 #1214 整池挂）。
+        let req = json!({ "messages": [ { "role": "user", "content": "hi" } ] });
+        let cred = TraeCred {
+            uid: "u".into(),
+            jwt: "j".into(),
+            device_id: "123456789012345".into(),
+            machine_id: &"a".repeat(64),
+        };
+        let (body, _) = trae_agent_request("glm-5.3-flash", &req, &cred).unwrap();
+        let list = body["available_tool_list"].as_array().unwrap();
+        assert!(list.len() >= 16, "清单必须补足到 16 项：{}", list.len());
+        // 前 0 项是真实工具（本次请求无工具），全部应为槽位名
+        for item in list {
+            assert!(item.as_str().unwrap().starts_with("__trae_client_tool_slot_"));
+        }
+        // 工具声明不受影响：无工具请求仍然是空 server 列表
+        assert_eq!(body["mcp_tool_list"].as_array().unwrap().len(), 0);
     }
 }
