@@ -6248,63 +6248,87 @@ async fn trae_v5_stream(
     trace: Trace,
     cred: &TraeCred,
 ) -> Result<Upstream, V5FlowError> {
-    let state = trae_v5_prepare_state(model, req, cred, 900)
-        .await
-        .map_err(|(c, m)| V5FlowError::Fail(c, m))?;
-    let resp = trae_v5_first_response(&state).await?;
-    let (tx, rx) = tokio::sync::mpsc::channel::<String>(256);
-    let error_tx = tx.clone();
-    let state_owned = TraeV5State {
-        cred: state.cred.clone_cred(),
-        model: state.model.clone(),
-        system: state.system.clone(),
-        prompt: state.prompt.clone(),
-        image_ids: state.image_ids.clone(),
-        tools: state.tools.clone(),
-        base_body: state.base_body.clone(),
-        timeout_s: state.timeout_s,
-    };
-    tokio::spawn(async move {
-        let mut sink = V5Sink::Channel(tx);
-        if let Err((_, msg)) = trae_v5_drive(&state_owned, resp, &mut sink).await {
-            let _ = error_tx
-                .send(format!(
-                    "event: error\ndata: {}\n\n",
-                    json!({ "code": 0, "message": msg })
-                ))
-                .await;
+    // 首字探测加强：攒批读到出现正文/工具调用才提交；上游偶发「只回思考就结束」
+    // （空流），此时还没向客户端发过字节，换新会话重试一次。
+    let mut last_err: Option<(StatusCode, String)> = None;
+    for _attempt in 0..2u8 {
+        let state = trae_v5_prepare_state(model, req, cred, 900)
+            .await
+            .map_err(|(c, m)| V5FlowError::Fail(c, m))?;
+        let resp = trae_v5_first_response(&state).await?;
+        let (tx, rx) = tokio::sync::mpsc::channel::<String>(256);
+        let error_tx = tx.clone();
+        let state_owned = TraeV5State {
+            cred: state.cred.clone_cred(),
+            model: state.model.clone(),
+            system: state.system.clone(),
+            prompt: state.prompt.clone(),
+            image_ids: state.image_ids.clone(),
+            tools: state.tools.clone(),
+            base_body: state.base_body.clone(),
+            timeout_s: state.timeout_s,
+        };
+        tokio::spawn(async move {
+            let mut sink = V5Sink::Channel(tx);
+            if let Err((_, msg)) = trae_v5_drive(&state_owned, resp, &mut sink).await {
+                let _ = error_tx
+                    .send(format!(
+                        "event: error\ndata: {}\n\n",
+                        json!({ "code": 0, "message": msg })
+                    ))
+                    .await;
+            }
+        });
+        let mut reader = StreamReader::from_channel(rx, Kind::TraeAgent)
+            .with_tools(req.get("tools").unwrap_or(&Value::Null));
+        reader.set_live(trace.live_id);
+        let mut pending: Vec<Delta> = Vec::new();
+        let mut probe_err: Option<String> = None;
+        let mut fin: Option<String> = None;
+        let committed = loop {
+            match reader.next_batch().await {
+                Ok(Some(ds)) => {
+                    if let Some(Delta::Finish(r)) = ds.iter().find(|d| matches!(d, Delta::Finish(_))) {
+                        fin = Some(r.clone());
+                    }
+                    let hit = ds.iter().any(has_payload);
+                    pending.extend(ds);
+                    if hit {
+                        break true;
+                    }
+                }
+                Ok(None) => break false,
+                Err(e) => {
+                    probe_err = Some(e);
+                    break false;
+                }
+            }
+        };
+        if committed {
+            return Ok(Upstream::Sse(crate::modules::gateway_stream::respond(
+                Emitter::new(model),
+                reader,
+                pending,
+                trace,
+            )));
         }
-    });
-    let mut reader = StreamReader::from_channel(rx, Kind::TraeAgent)
-        .with_tools(req.get("tools").unwrap_or(&Value::Null));
-    reader.set_live(trace.live_id);
-    let first = match reader.next_batch().await {
-        Ok(Some(v)) => v,
-        Ok(None) => {
-            return Err(V5FlowError::Fail(
-                StatusCode::BAD_GATEWAY,
-                "Trae v5 返回了空事件流".to_string(),
-            ))
-        }
-        Err(e) => {
-            return Err(V5FlowError::Fail(StatusCode::BAD_GATEWAY, e));
-        }
-    };
-    let useful = first
-        .iter()
-        .any(|d| has_payload(d) || matches!(d, Delta::Reasoning(_)));
-    if !useful {
-        return Err(V5FlowError::Fail(
+        last_err = Some((
             StatusCode::BAD_GATEWAY,
-            "Trae v5 只回了结束事件，没有正文也没有工具调用".to_string(),
+            match (&probe_err, fin.as_deref()) {
+                (Some(e), _) => e.clone(),
+                (None, Some("content_filter")) => "Trae v5 回答被上游内容拦截（空流）".to_string(),
+                (None, Some(r)) => format!("Trae v5 空流（finish_reason={r}）"),
+                (None, None) => {
+                    "Trae v5 返回了事件流，但没有正文也没有工具调用（空流）".to_string()
+                }
+            },
         ));
     }
-    Ok(Upstream::Sse(crate::modules::gateway_stream::respond(
-        Emitter::new(model),
-        reader,
-        first,
-        trace,
-    )))
+    let (st, msg) = last_err.unwrap_or((
+        StatusCode::BAD_GATEWAY,
+        "Trae v5 空流重试后仍失败".to_string(),
+    ));
+    Err(V5FlowError::Fail(st, msg))
 }
 
 
@@ -6428,50 +6452,42 @@ async fn trae_agent_stream(
         let mut reader = StreamReader::new(resp, Kind::TraeAgent)
             .with_tools(req.get("tools").unwrap_or(&Value::Null));
         reader.set_live(trace.live_id);
-        let first = match reader.next_batch().await {
-            Ok(Some(v)) => v,
-            Ok(None) => {
-                if attempt == 0 {
-                    trae_agent_rotate_conv(&seed);
-                    last = Some((
-                        StatusCode::BAD_GATEWAY,
-                        "Trae agent-v3 返回了空事件流".to_string(),
-                    ));
-                    continue;
+        // 与 v5 同口径：攒批读到正文/工具调用才提交；空流/探测期报错时
+        // 还没向客户端发过字节，换会话 id 重试一次。
+        let mut pending: Vec<Delta> = Vec::new();
+        let mut probe_err: Option<String> = None;
+        let committed = loop {
+            match reader.next_batch().await {
+                Ok(Some(ds)) => {
+                    let hit = ds.iter().any(has_payload);
+                    pending.extend(ds);
+                    if hit {
+                        break true;
+                    }
                 }
-                return Err((
-                    StatusCode::BAD_GATEWAY,
-                    "Trae agent-v3 返回了事件流，但没有正文也没有工具调用".to_string(),
-                ));
-            }
-            Err(e) => {
-                if attempt == 0 && e.contains("4011") {
-                    trae_agent_rotate_conv(&seed);
-                    last = Some((StatusCode::BAD_GATEWAY, e));
-                    continue;
+                Ok(None) => break false,
+                Err(e) => {
+                    probe_err = Some(e);
+                    break false;
                 }
-                return Err((StatusCode::BAD_GATEWAY, e));
             }
         };
-        let useful = first
-            .iter()
-            .any(|d| has_payload(d) || matches!(d, Delta::Reasoning(_)));
-        if !useful {
-            if attempt == 0 {
-                trae_agent_rotate_conv(&seed);
-                continue;
-            }
-            return Err((
-                StatusCode::BAD_GATEWAY,
-                "Trae agent-v3 只回了结束事件，没有正文也没有工具调用".to_string(),
-            ));
+        if committed {
+            return Ok(Upstream::Sse(crate::modules::gateway_stream::respond(
+                Emitter::new(model),
+                reader,
+                pending,
+                trace,
+            )));
         }
-        return Ok(Upstream::Sse(crate::modules::gateway_stream::respond(
-            Emitter::new(model),
-            reader,
-            first,
-            trace,
-        )));
+        trae_agent_rotate_conv(&seed);
+        last = Some(match probe_err {
+            Some(e) => (StatusCode::BAD_GATEWAY, e),
+            None => (
+                StatusCode::BAD_GATEWAY,
+                "Trae agent-v3 返回了事件流，但没有正文也没有工具调用".to_string(),
+            ),
+        });
     }
     Err(last.unwrap_or_else(|| (StatusCode::BAD_GATEWAY, "Trae agent-v3 重试后仍失败".into())))
 }
