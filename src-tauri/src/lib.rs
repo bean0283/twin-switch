@@ -304,6 +304,54 @@ pub fn run() {
                     }
                 }
             });
+            // ⭐ WorkBuddy 令牌代次同步：客户端登录态里的令牌是加密信封，客户端每次
+            // 刷新只更新登录态文件；本工具账号库若停在旧一代 refresh_token，后续任何
+            // 一次刷新都会被上游判「令牌复用」并吊销整个令牌族（2026-12-29 事故）。
+            // 首次启动延迟 5 分钟（等客户端启动自刷落盘）；之后分钟级轮询登录态文件
+            // 变更签名（mtime+大小），一变就只读抄一次最新代，每小时再做一次兜底；
+            // 只读客户端文件、只升不降、不写客户端、不消耗 refresh_token。
+            // 排查时可 `TWIN_WB_TOKEN_SYNC_DELAY_SECS=5`、`TWIN_WB_TOKEN_SYNC_SECS=60`
+            //（兜底间隔）、`TWIN_WB_TOKEN_SYNC_POLL_SECS=5`（轮询间隔）加速。
+            tauri::async_runtime::spawn(async move {
+                let delay = std::env::var("TWIN_WB_TOKEN_SYNC_DELAY_SECS")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .filter(|v| *v >= 5)
+                    .unwrap_or(5 * 60);
+                let interval = std::env::var("TWIN_WB_TOKEN_SYNC_SECS")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .filter(|v| *v >= 5)
+                    .unwrap_or(60 * 60);
+                let poll = std::env::var("TWIN_WB_TOKEN_SYNC_POLL_SECS")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .filter(|v| *v >= 5)
+                    .unwrap_or(60);
+                tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+                let mut last_sig = wb_switch_core::modules::workbuddy_at_rest::login_file_signature();
+                let mut last_full = std::time::Instant::now();
+                let mut first = true;
+                loop {
+                    let sig = wb_switch_core::modules::workbuddy_at_rest::login_file_signature();
+                    let changed = sig != last_sig;
+                    let due_fallback =
+                        last_full.elapsed() >= std::time::Duration::from_secs(interval);
+                    if first || changed || due_fallback {
+                        first = false;
+                        last_sig = sig;
+                        last_full = std::time::Instant::now();
+                        let r = wb_switch_core::modules::workbuddy_at_rest::sync_current_login_to_vault().await;
+                        if r.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+                            eprintln!(
+                                "[wb-token-sync] 同步失败：{}",
+                                r.get("error").or_else(|| r.get("reason")).cloned().unwrap_or_default()
+                            );
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(poll)).await;
+                }
+            });
             Ok(())
         })
         // 点窗口关闭按钮：先记窗口几何（用户感知的「退出」时刻），再隐藏到托盘
