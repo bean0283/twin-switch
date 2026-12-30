@@ -3160,6 +3160,49 @@ fn trae_render_content_into(content: &Value, current: bool, images: &mut Vec<Str
     }
 }
 
+/// 把 user 消息渲染文本里的 `<system-reminder>…</system-reminder>` 整块摘出来。
+///
+/// WorkBuddy 会在当前轮用户消息里注入大段身份/上下文脚手架；实测 deepseek 系模型
+/// 会把整条 user 消息当成「纯系统上下文」，连 `<user_query>` 里的任务一起无视，
+/// 回「没有看到任务」（2026-12-30 探针复现）。摘到 system 侧后模型即可正常识别任务。
+/// 返回 `(提醒块汇总, 剩余正文)`；未闭合的标签按普通文本留在正文里。
+fn trae_split_system_reminders(text: &str) -> (String, String) {
+    const OPEN: &str = "<system-reminder";
+    const CLOSE: &str = "</system-reminder>";
+    let mut reminders = String::new();
+    let mut rest = String::new();
+    let mut cursor = 0usize;
+    while let Some(p) = text[cursor..].find(OPEN) {
+        let start = cursor + p;
+        rest.push_str(&text[cursor..start]);
+        // 开标签可能带属性（如 data-role="user-context"），先跳到它的 '>'
+        let body_start = match text[start..].find('>') {
+            Some(g) => start + g + 1,
+            None => {
+                rest.push_str(&text[start..]);
+                cursor = text.len();
+                continue;
+            }
+        };
+        match text[body_start..].find(CLOSE) {
+            Some(q) => {
+                let end = body_start + q + CLOSE.len();
+                if !reminders.is_empty() {
+                    reminders.push('\n');
+                }
+                reminders.push_str(&text[start..end]);
+                cursor = end;
+            }
+            None => {
+                rest.push_str(&text[start..]);
+                cursor = text.len();
+            }
+        }
+    }
+    rest.push_str(&text[cursor..]);
+    (reminders, rest)
+}
+
 /// 把 OpenAI messages 扁平成 agent-v3 的「整段对话 prompt」。
 ///
 /// 同时按「当前活动轮」收集图片 URL：
@@ -3236,10 +3279,15 @@ fn trae_flatten_for_agent(messages: &[Value]) -> Result<(String, String, Vec<Str
         seen_non_system = true;
         let current = idx >= turn_start;
         if role == "user" {
-            blocks.push(format!(
-                "User: {}",
-                trae_render_content_into(&content, current, &mut images)
-            ));
+            let t = trae_render_content_into(&content, current, &mut images);
+            let (reminders, rest) = trae_split_system_reminders(&t);
+            if !reminders.is_empty() {
+                systems.push(reminders);
+            }
+            let rest = rest.trim();
+            if !rest.is_empty() {
+                blocks.push(format!("User: {rest}"));
+            }
         } else if role == "assistant" {
             let text = trae_render_content_into(&content, false, &mut images);
             let mut out = if text.is_empty() {
@@ -7782,6 +7830,42 @@ mod trae_agent_tests {
         ];
         let (_, _, images2) = trae_flatten_for_agent(&msgs2).unwrap();
         assert_eq!(images2, vec![img.to_string()]);
+    }
+
+    #[test]
+    fn flatten_moves_system_reminders_out_of_user_messages() {
+        // 2026-12-30：WorkBuddy 在用户消息里注入大段 <system-reminder> 脚手架，
+        // deepseek 会把整条 user 消息当「纯系统上下文」而无视 <user_query> 任务。
+        let scaffold = "<system-reminder data-role=\"user-context\">\nWorkspace Folder: D:/x\n</system-reminder>";
+        let time_part = "<system-reminder>\n<current_time>17:27</current_time>\n</system-reminder>";
+        let msgs = vec![
+            json!({"role":"system","content":"你是助手"}),
+            json!({"role":"user","content":[
+                {"type":"text","text":format!("{scaffold}\n{time_part}")},
+                {"type":"text","text":"<user_query>在AI助手中加复制按钮</user_query>"},
+            ]}),
+        ];
+        let (prompt, system, _images) = trae_flatten_for_agent(&msgs).unwrap();
+        assert!(system.contains("你是助手"));
+        assert!(system.contains("system-reminder"), "脚手架要进 system: {system}");
+        assert!(system.contains("current_time"), "多个提醒块都要进 system");
+        assert!(!prompt.contains("system-reminder"), "user 块里不该再留脚手架: {prompt}");
+        assert!(prompt.contains("User: <user_query>在AI助手中加复制按钮</user_query>"));
+    }
+
+    #[test]
+    fn flatten_drops_pure_reminder_user_turns_and_keeps_unclosed_tags() {
+        // 纯 reminder 的用户轮不产生空 User 块；未闭合标签留在正文。
+        let msgs = vec![
+            json!({"role":"user","content":"<system-reminder>\n<context/>\n</system-reminder>"}),
+            json!({"role":"assistant","content":"好"}),
+            json!({"role":"user","content":"<system-reminder>\n<broken/>"}),
+        ];
+        let (prompt, system, _) = trae_flatten_for_agent(&msgs).unwrap();
+        assert!(system.contains("<system-reminder>"));
+        assert!(!prompt.contains("User: \n"), "不该有空 User 块: {prompt}");
+        assert!(prompt.contains("<system-reminder>\n<broken/>"), "未闭合标签留正文: {prompt}");
+        assert!(prompt.contains("Assistant: 好"));
     }
 
     #[test]
