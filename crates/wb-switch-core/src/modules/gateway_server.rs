@@ -5470,12 +5470,26 @@ fn trae_v5_build_body(
     }
 
     let cap = &mut t["run_context"]["capabilities"];
+    // 2026-12-30 上游把 v3 的工具清单数量校验扩到 v5：`available_tool_list` 不足
+    // `TRAE_AGENT_TOOL_SLOTS` 项 → 403 4011 access_rejected [U002]
+    // （12-29 晚同形状空清单仍 200，12-30 09:37 起整池 403）。补位槽位只进
+    // 清单、不进工具声明，模型没法对它发起真实调用（口径与 v3 一致）。
+    let mut listed: Vec<String> = if tools.is_empty() {
+        Vec::new()
+    } else {
+        vec!["ToolSearch".to_string(), "DeferExecuteTool".to_string()]
+    };
+    let base = listed.len();
+    if base < TRAE_AGENT_TOOL_SLOTS {
+        for i in base..TRAE_AGENT_TOOL_SLOTS {
+            listed.push(format!("__trae_client_tool_slot_{i}"));
+        }
+    }
+    cap["available_tool_list"] = json!(listed);
     if tools.is_empty() {
-        cap["available_tool_list"] = json!([]);
         cap["mcp_tool_names"] = json!({});
         cap["mcp_tools"] = json!([]);
     } else {
-        cap["available_tool_list"] = json!(["ToolSearch", "DeferExecuteTool"]);
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
         cap["mcp_tool_names"] = json!({ "client": names });
         let defs: Vec<Value> = tools
@@ -7921,13 +7935,21 @@ data: {"task_completion":true}
         assert_eq!(msgs[1]["type"], "image");
         assert_eq!(msgs[1]["image_id"], "image_1");
         let cap = &body["run_context"]["capabilities"];
-        assert_eq!(cap["available_tool_list"], json!(["ToolSearch", "DeferExecuteTool"]));
+        // 2026-12-30 起 v5 也要求清单足量，不足补位槽位（见 `trae_v5_build_body`）。
+        let listed = cap["available_tool_list"].as_array().unwrap();
+        assert_eq!(listed.len(), TRAE_AGENT_TOOL_SLOTS);
+        assert_eq!(&listed[0], "ToolSearch");
+        assert_eq!(&listed[1], "DeferExecuteTool");
         assert_eq!(cap["mcp_tool_names"], json!({"client": ["get_weather"]}));
         assert_eq!(cap["mcp_tools"][0]["tools"][0]["name"], "get_weather");
         assert_eq!(body["history_id_list"], json!([]));
-        // 无工具请求：能力表为空（不补位）
+        // 无工具请求：清单仍要补位到足量，但工具声明保持为空。
         let none = trae_v5_build_body("glm-5.3-flash", "", "hi", &[], &[], &cred, 1.0).unwrap();
-        assert_eq!(none["run_context"]["capabilities"]["available_tool_list"], json!([]));
+        let none_list = none["run_context"]["capabilities"]["available_tool_list"]
+            .as_array()
+            .unwrap();
+        assert_eq!(none_list.len(), TRAE_AGENT_TOOL_SLOTS);
+        assert!(none_list[0].as_str().unwrap().starts_with("__trae_client_tool_slot_"));
         assert_eq!(none["run_context"]["capabilities"]["mcp_tools"], json!([]));
     }
 
