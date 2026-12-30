@@ -12,6 +12,7 @@ import { PriorityOrderDialog } from "@/components/priority-order-dialog";
 import {
   gatewayKeyCreate,
   gatewayKeyDelete,
+  gatewayKeyImport,
   gatewayKeyResetUsage,
   gatewayKeyRestore,
   gatewayKeyRevoke,
@@ -520,6 +521,11 @@ export default function GatewayPage() {
 
   const [keyName, setKeyName] = useState("");
   const [plaintext, setPlaintext] = useState<string | null>(null);
+  const [importOpen, setImportOpen] = useState(false);
+  const [importKey, setImportKey] = useState("");
+  const [importName, setImportName] = useState("");
+  const [importBusy, setImportBusy] = useState(false);
+  const [importError, setImportError] = useState<string | null>(null);
 
   /** 选号策略（严格按过期 / 会话粘住 / 只用指定账号）。 */
   const [routing, setRouting] = useState<RoutingReport | null>(null);
@@ -801,6 +807,34 @@ export default function GatewayPage() {
       setError(String(e));
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function doImportKey() {
+    if (!importKey.trim()) {
+      setImportError("请粘贴要导入的 Key");
+      return;
+    }
+    setImportBusy(true);
+    setImportError(null);
+    try {
+      const r = await gatewayKeyImport(importKey.trim(), importName.trim() || undefined);
+      toast.success(
+        r.result === "exists"
+          ? "Key 已存在"
+          : r.result === "restored"
+            ? "已恢复 Key"
+            : "已导入 Key",
+        { description: r.message },
+      );
+      setImportKey("");
+      setImportName("");
+      setImportOpen(false);
+      await reload();
+    } catch (e) {
+      setImportError(asError(e));
+    } finally {
+      setImportBusy(false);
     }
   }
 
@@ -1300,7 +1334,53 @@ export default function GatewayPage() {
           >
             新建 Key
           </button>
+          <button
+            type="button"
+            onClick={() => {
+              setImportOpen((v) => !v);
+              setImportError(null);
+            }}
+            className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-background px-3 text-xs hover:bg-accent"
+          >
+            导入已有 Key
+          </button>
         </div>
+
+        {importOpen && (
+          <div className="mb-3 rounded-lg border border-border bg-muted/20 p-3">
+            <div className="mb-2 text-[11px] leading-relaxed text-muted-foreground">
+              粘贴之前由本客户端生成的完整 Key（<code className="font-mono">sk-ts-</code> 开头）：
+              库里已有同一把时直接复用或从吊销状态恢复；库里没有（例如重装/换机）则按它重建记录并启用。
+              历史用量与额度保存于本地，不随 Key 字符串恢复。
+            </div>
+            <div className="flex flex-col gap-2 sm:flex-row">
+              <input
+                value={importKey}
+                onChange={(e) => setImportKey(e.target.value)}
+                placeholder="sk-ts-…"
+                autoComplete="off"
+                spellCheck={false}
+                className="h-8 min-w-0 flex-1 rounded-lg border border-border bg-background px-2.5 font-mono text-xs outline-none focus:border-primary"
+              />
+              <input
+                value={importName}
+                onChange={(e) => setImportName(e.target.value)}
+                placeholder="用途（可选，例如 Cursor）"
+                className="h-8 w-44 rounded-lg border border-border bg-background px-2.5 text-xs outline-none focus:border-primary"
+              />
+              <button
+                type="button"
+                onClick={() => void doImportKey()}
+                disabled={importBusy || !importKey.trim()}
+                className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-border bg-background px-3 text-xs font-medium hover:bg-accent disabled:opacity-50"
+              >
+                {importBusy ? <Loader2 className="size-3.5 animate-spin" /> : null}
+                导入并启用
+              </button>
+            </div>
+            {importError && <div className="mt-1.5 text-[11px] text-destructive">{importError}</div>}
+          </div>
+        )}
 
         {plaintext && (
           <div className="mb-3 rounded-lg border border-dashed border-primary/40 bg-primary/5 px-3 py-2.5">

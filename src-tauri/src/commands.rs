@@ -3801,6 +3801,16 @@ pub async fn gateway_key_reset_usage(id: String) -> Result<Value, String> {
     gateway_keys::reset_usage(&id).map(|k| json!(k))
 }
 
+/// 导入/恢复已有 Key（由本客户端生成过的明文，issue #39）。
+#[tauri::command]
+pub async fn gateway_key_import(
+    plaintext: String,
+    name: Option<String>,
+    scopes: Option<Vec<String>>,
+) -> Result<Value, String> {
+    gateway_keys::import_existing(&plaintext, name.as_deref(), scopes)
+}
+
 /// 当前生效的 token 单价与峰谷档（界面用它把额度换算成金额）。
 #[tauri::command]
 pub async fn gateway_pricing() -> Result<Value, String> {

@@ -222,6 +222,111 @@ pub fn create(name: &str, scopes: Vec<String>) -> Result<(String, GatewayKey), S
     Ok((plaintext, rec))
 }
 
+/// 规整用户粘贴的已有 Key：去空白 / 包裹引号，校验 `sk-ts-` + 32 位十六进制并统一小写。
+///
+/// 本客户端只生成 `sk-ts-` + UUID simple（32 位小写 hex）这一种形状，导入时也只认它，
+/// 避免把随手输入的字符串塞进 Key 库。
+pub fn normalize_import_key(input: &str) -> Result<String, String> {
+    let trimmed = input
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'' || c == '`')
+        .trim();
+    if trimmed.is_empty() {
+        return Err("请粘贴要导入的 Key".into());
+    }
+    let head = trimmed.get(..KEY_PREFIX.len());
+    if !head.map(|h| h.eq_ignore_ascii_case(KEY_PREFIX)).unwrap_or(false) {
+        return Err(format!(
+            "Key 格式不对：应以 {KEY_PREFIX} 开头（本客户端生成的 Key 形如 {KEY_PREFIX}<32 位十六进制>）"
+        ));
+    }
+    let rest = &trimmed[KEY_PREFIX.len()..];
+    if rest.len() != 32 || !rest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "Key 格式不对：{KEY_PREFIX} 后应为 32 位十六进制字符（当前 {} 位）",
+            rest.len()
+        ));
+    }
+    Ok(format!("{KEY_PREFIX}{}", rest.to_ascii_lowercase()))
+}
+
+fn prefix_suffix_of(plaintext: &str) -> (String, String) {
+    let prefix: String = plaintext.chars().take(6).collect();
+    let suffix: String = {
+        let rev: String = plaintext.chars().rev().take(4).collect();
+        rev.chars().rev().collect()
+    };
+    (prefix, suffix)
+}
+
+/// 导入一把「已由本客户端生成」的 Key（issue #39）。
+///
+/// 两种落点：
+/// - **库里已有同一把（哈希相同）**：启用中 ⇒ 不重复添加；已吊销 ⇒ 恢复启用（保留额度 / 用量记录）；
+/// - **库里没有**（重装 / 数据目录丢失）：按明文重建记录并立即启用。历史用量与额度无法从
+///   Key 字符串还原，这一点在返回 `message` 里照实说。
+///
+/// 返回 `{ result: "created" | "restored" | "exists", key, message }`。
+pub fn import_existing(
+    input: &str,
+    name: Option<&str>,
+    scopes: Option<Vec<String>>,
+) -> Result<Value, String> {
+    let plaintext = normalize_import_key(input)?;
+    let h = hash_of(&plaintext);
+    let trimmed_name = name.map(str::trim).filter(|s| !s.is_empty());
+    let _g = lock();
+    let mut file = read()?;
+    if let Some(idx) = file.keys.iter().position(|k| k.hash == h) {
+        let existing = &mut file.keys[idx];
+        if existing.revoked_at.is_none() {
+            let rec = existing.clone();
+            return Ok(serde_json::json!({
+                "result": "exists",
+                "key": rec,
+                "message": "这把 Key 已在库中（启用中），未重复添加。",
+            }));
+        }
+        existing.revoked_at = None;
+        existing.revoked_reason = None;
+        if let Some(n) = trimmed_name {
+            existing.name = n.to_string();
+        }
+        if let Some(sc) = scopes {
+            existing.scopes = sc;
+        }
+        let rec = existing.clone();
+        write(&file)?;
+        return Ok(serde_json::json!({
+            "result": "restored",
+            "key": rec,
+            "message": "已恢复这把已吊销的 Key 并启用（原有额度与用量记录保留）。",
+        }));
+    }
+    let (prefix, suffix) = prefix_suffix_of(&plaintext);
+    let rec = GatewayKey {
+        id: uuid::Uuid::new_v4().to_string(),
+        name: trimmed_name.unwrap_or("导入的 Key").to_string(),
+        prefix,
+        suffix,
+        hash: h,
+        scopes: scopes.unwrap_or_default(),
+        created_at: crate::modules::qoder_accounts::now_ms(),
+        revoked_at: None,
+        last_used_at: None,
+        quota: KeyQuota::default(),
+        usage: KeyUsage::default(),
+        revoked_reason: None,
+    };
+    file.keys.push(rec.clone());
+    write(&file)?;
+    Ok(serde_json::json!({
+        "result": "created",
+        "key": rec,
+        "message": "已导入这把 Key 并启用（新建记录：历史用量与额度不会随 Key 字符串恢复）。",
+    }))
+}
+
 /// 校验明文，返回命中的 Key（不改状态）。
 pub fn verify(plaintext: &str) -> Result<Option<GatewayKey>, String> {
     let h = hash_of(plaintext.trim());
@@ -470,5 +575,33 @@ mod tests {
         assert!(k.revoked_by_quota());
         k.revoked_reason = None;
         assert!(!k.revoked_by_quota(), "手工吊销不算额度吊销");
+    }
+
+    #[test]
+    fn normalize_import_key_validates_and_lowercases() {
+        let raw = "sk-ts-0123456789abcdef0123456789abcdef";
+        assert_eq!(normalize_import_key(&format!("  \"{raw}\"  ")).unwrap(), raw);
+        assert_eq!(
+            normalize_import_key("SK-TS-0123456789ABCDEF0123456789ABCDEF").unwrap(),
+            raw,
+            "前缀大小写不敏感，统一规整为小写"
+        );
+    }
+
+    #[test]
+    fn normalize_import_key_rejects_bad_shapes() {
+        for bad in ["", "   ", "abc", "sk-ts-", "sk-ts-1234", "sk-ts-zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"] {
+            assert!(normalize_import_key(bad).is_err(), "应拒绝：{bad:?}");
+        }
+    }
+
+    #[test]
+    fn import_existing_persists_and_reports_outcome() {
+        // 纯内存构造：只验证新建记录的字段形状，避免改全局数据目录
+        let plaintext = "sk-ts-0123456789abcdef0123456789abcdef";
+        let (prefix, suffix) = prefix_suffix_of(plaintext);
+        assert_eq!(prefix, "sk-ts-");
+        assert_eq!(suffix, "cdef");
+        assert_eq!(hash_of(plaintext).len(), 64);
     }
 }

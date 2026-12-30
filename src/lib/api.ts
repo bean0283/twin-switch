@@ -2680,6 +2680,19 @@ export async function gatewayKeyResetUsage(id: string): Promise<unknown> {
   return invoke("gateway_key_reset_usage", { id });
 }
 
+/** 导入/恢复已有 Key（由本客户端生成）：库里已有则恢复，没有则按明文重建。 */
+export async function gatewayKeyImport(
+  plaintext: string,
+  name?: string,
+  scopes?: string[],
+): Promise<{ result: "created" | "restored" | "exists"; key: unknown; message: string }> {
+  return invoke("gateway_key_import", {
+    plaintext,
+    name: name ?? null,
+    scopes: scopes ?? null,
+  });
+}
+
 /// 当前生效的 token 单价与峰谷档（把额度换算成金额用）。
 export async function gatewayPricing(): Promise<{
   currency: string;

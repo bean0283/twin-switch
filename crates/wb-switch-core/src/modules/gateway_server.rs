@@ -2898,28 +2898,28 @@ fn trae_resolve_version_code(env: Option<&str>, detected: Option<&str>, default:
     default.to_string()
 }
 
-/// agent-v3 出站 IDE 版本（环境变量 `TWIN_SWITCH_trae_ide_version()` 可覆盖）。
+/// agent-v3 出站 IDE 版本（环境变量 `TWIN_SWITCH_TRAE_IDE_VERSION` 可覆盖）。
 fn trae_ide_version() -> String {
-    let env = std::env::var("TWIN_SWITCH_trae_ide_version()").ok();
+    let env = std::env::var("TWIN_SWITCH_TRAE_IDE_VERSION").ok();
     let (det, _) = trae_detected_client_versions();
     trae_resolve_version(env.as_deref(), det.as_deref(), TRAE_DEFAULT_IDE_VERSION)
 }
 
-/// agent-v3 出站版本码（环境变量 `TWIN_SWITCH_trae_ide_version_code()` 可覆盖）。
+/// agent-v3 出站版本码（环境变量 `TWIN_SWITCH_TRAE_IDE_VERSION_CODE` 可覆盖）。
 fn trae_ide_version_code() -> String {
-    let env = std::env::var("TWIN_SWITCH_trae_ide_version_code()").ok();
+    let env = std::env::var("TWIN_SWITCH_TRAE_IDE_VERSION_CODE").ok();
     let (_, det) = trae_detected_client_versions();
     trae_resolve_version_code(env.as_deref(), det.as_deref(), TRAE_DEFAULT_IDE_VERSION_CODE)
 }
 
 fn trae_v5_version() -> String {
-    let env = std::env::var("TWIN_SWITCH_trae_ide_version()").ok();
+    let env = std::env::var("TWIN_SWITCH_TRAE_IDE_VERSION").ok();
     let (det, _) = trae_detected_client_versions();
     trae_resolve_version(env.as_deref(), det.as_deref(), TRAE_V5_DEFAULT_VERSION)
 }
 
 fn trae_v5_version_code() -> String {
-    let env = std::env::var("TWIN_SWITCH_trae_ide_version_code()").ok();
+    let env = std::env::var("TWIN_SWITCH_TRAE_IDE_VERSION_CODE").ok();
     let (_, det) = trae_detected_client_versions();
     trae_resolve_version_code(env.as_deref(), det.as_deref(), TRAE_V5_DEFAULT_VERSION_CODE)
 }
