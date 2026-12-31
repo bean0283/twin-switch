@@ -600,7 +600,56 @@ pub fn export_account(client_key: &str, id: &str) -> Result<Value, String> {
     }))
 }
 
-/// 从导出 JSON 恢复到 vault；冲突时自动加后缀。返回新账号 id。
+/// 从导出包（`files[].b64`）预读账号 uid，**不落盘**：storage.json 优先，其次 oauth.json。
+///
+/// 用于导入时按 uid 去重（[`find_existing_by_uid`]）。
+fn payload_uid(payload: &Value) -> Option<String> {
+    let files = payload.get("files")?.as_array()?;
+    let read = |rel: &str| -> Option<Vec<u8>> {
+        let f = files
+            .iter()
+            .find(|f| f.get("rel").and_then(|v| v.as_str()) == Some(rel))?;
+        let b64 = f.get("b64").and_then(|v| v.as_str())?;
+        STANDARD.decode(b64).ok()
+    };
+    if let Some(data) = read(REL_STORAGE) {
+        if let Ok(text) = String::from_utf8(data) {
+            if let Some(uid) = uid_from_storage_text(&text) {
+                return Some(uid);
+            }
+        }
+    }
+    if let Some(data) = read("oauth.json") {
+        if let Ok(v) = serde_json::from_slice::<Value>(&data) {
+            if let Some(uid) = v.get("uid").and_then(|v| v.as_str()) {
+                let t = uid.trim();
+                if !t.is_empty() {
+                    return Some(t.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 本库中**同 uid** 的已有账号 id（`prefer_id` 同名优先，其次任意一个）。
+fn find_existing_by_uid(client_key: &str, want_uid: &str, prefer_id: &str) -> Option<String> {
+    let ids = list_vault_accounts(client_key);
+    if ids.iter().any(|id| id == prefer_id)
+        && uid_of_account(client_key, prefer_id).as_deref() == Some(want_uid)
+    {
+        return Some(prefer_id.to_string());
+    }
+    ids.into_iter()
+        .find(|id| uid_of_account(client_key, id).as_deref() == Some(want_uid))
+}
+
+/// 从导出 JSON 恢复到 vault。
+///
+/// **同 uid 已存在 → 覆盖那一份（沿用它的 id）**；否则按名字新建，重名加后缀。
+/// 去重按账号 uid，不是按目录名 —— 同一个人在不同机器/客户端导出的 id 常常不同
+/// （`oauth_a` vs `imported`），只看目录名会让同一个包每导一次就多一条账号
+/// （2026-12-25 用户反馈：导入账号包没有自动去重）。
 pub fn import_account(client_key: &str, payload: &Value, prefer_name: Option<&str>) -> Result<(String, usize), String> {
     if payload.get("format").and_then(|v| v.as_str()) != Some(EXPORT_FORMAT) {
         // 凭证格式（issue #25）：`{token, refreshToken, ...}` 这种「只有 token」的账号。
@@ -626,12 +675,20 @@ pub fn import_account(client_key: &str, payload: &Value, prefer_name: Option<&st
         return Err("不是 trae-switch 导出的账号文件".into());
     }
     let base = sanitize_name(prefer_name.unwrap_or(payload.get("id").and_then(|v| v.as_str()).unwrap_or("imported")));
-    let mut id = base.clone();
-    let mut n = 1usize;
-    while account_dir(client_key, &id).exists() {
-        id = format!("{base}_{}", n + 1);
-        n += 1;
-    }
+    // 去重：同 uid 已在库里 → 覆盖那一份（id 不变，文件按 payload 重写）。
+    let existing = payload_uid(payload).and_then(|want| find_existing_by_uid(client_key, &want, &base));
+    let id = match existing {
+        Some(existing_id) => existing_id,
+        None => {
+            let mut id = base.clone();
+            let mut n = 1usize;
+            while account_dir(client_key, &id).exists() {
+                id = format!("{base}_{}", n + 1);
+                n += 1;
+            }
+            id
+        }
+    };
     let dir = account_dir(client_key, &id);
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建账号目录失败: {e}"))?;
 
@@ -1239,6 +1296,43 @@ mod adopt_fs_tests {
         // 但账号本身的信息要留住
         assert_eq!(raw["kind"], json!("oauth"));
         assert_eq!(raw["display_name"], json!("账号 000000"));
+    }
+
+    /// 同一个账号包导两次：第二次按 uid 命中已有那条、**覆盖**它，不新增
+    /// （2026-12-25 用户反馈：导入账号包没有自动去重）。
+    #[test]
+    fn import_same_uid_replaces_existing_instead_of_duplicating() {
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _sb = Sandbox::new("dedup-uid");
+        seed_solo_account("oauth_a", "u1");
+        let payload = export_account("solo-cn", "oauth_a").unwrap();
+        assert_eq!(payload_uid(&payload).as_deref(), Some("u1"), "包里应能读出 uid");
+
+        let (id1, _) = import_account("trae-cn", &payload, Some("oauth_a")).unwrap();
+        let (id2, _) = import_account("trae-cn", &payload, Some("oauth_a")).unwrap();
+        assert_eq!(id1, id2, "同 uid 再导应覆盖同一条（id 不变），不能变成 _2");
+        assert_eq!(list_vault_accounts("trae-cn").len(), 1, "不能多出第二个账号");
+
+        // 换了名字再导同 uid：仍然覆盖同一条，而不是按新名字再建一个
+        let (id3, _) = import_account("trae-cn", &payload, Some("另一个名字")).unwrap();
+        assert_eq!(id3, id1);
+        assert_eq!(list_vault_accounts("trae-cn").len(), 1);
+    }
+
+    /// 不同 uid 照常新建（不能误判成同一条覆盖掉）。
+    #[test]
+    fn import_different_uid_still_creates_new_account() {
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _sb = Sandbox::new("dedup-uid2");
+        seed_solo_account("oauth_a", "u1");
+        seed_solo_account("oauth_b", "u2");
+        let p1 = export_account("solo-cn", "oauth_a").unwrap();
+        let p2 = export_account("solo-cn", "oauth_b").unwrap();
+
+        let (id1, _) = import_account("trae-cn", &p1, Some("oauth_a")).unwrap();
+        let (id2, _) = import_account("trae-cn", &p2, Some("oauth_b")).unwrap();
+        assert_ne!(id1, id2);
+        assert_eq!(list_vault_accounts("trae-cn").len(), 2, "两个不同账号各一条");
     }
 
     /// 一并带入：侧车、kind、display_name、total_bytes 全都要跟着过来。

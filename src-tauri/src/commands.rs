@@ -615,8 +615,11 @@ pub async fn trae_export_pack(client_key: String) -> Result<Value, String> {
 #[tauri::command]
 pub async fn trae_import_account(client_key: String, payload: Value, prefer_name: Option<String>) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        // 「覆盖已有」判定：id 在导入前就存在 ⇒ 这次是覆盖同 uid 那条，而不是新建。
+        let before = trae_vault::list_vault_accounts(&client_key);
         let (id, count) = trae_vault::import_account(&client_key, &payload, prefer_name.as_deref())?;
-        Ok(json!({ "ok": true, "id": id, "files": count }))
+        let replaced = before.iter().any(|x| x == &id);
+        Ok(json!({ "ok": true, "id": id, "files": count, "replaced": replaced }))
     })
     .await
     .map_err(|e| e.to_string())?

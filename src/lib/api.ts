@@ -466,7 +466,7 @@ export function traeImportAccount(
   clientKey: string,
   payload: Record<string, unknown>,
   preferName?: string,
-): Promise<{ ok: boolean; id: string; files: number }> {
+): Promise<{ ok: boolean; id: string; files: number; replaced?: boolean }> {
   return call("trae_import_account", {
     clientKey,
     payload,

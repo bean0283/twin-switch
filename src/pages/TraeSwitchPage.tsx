@@ -774,21 +774,29 @@ export default function TraeSwitchPage() {
         toast.error("账号包里没有账号", { description: "文件内容为空" });
         return;
       }
-      const imported: string[] = [];
+      // 同 uid 已存在 → 后端会覆盖那条（`replaced: true`），不新建。这里分开报，
+      // 免得用户看到「已导入 N 个」以为多了 N 条（2026-12-25：导入账号包没有自动去重）。
+      const created: string[] = [];
+      const updated: string[] = [];
       const failed: string[] = [];
       for (const item of list) {
         try {
           const r = await api.traeImportAccount(clientKey, item as Record<string, unknown>);
-          imported.push(r.id);
+          (r.replaced ? updated : created).push(r.id);
         } catch (cause) {
           const name =
             (item as { id?: string })?.id ?? (item as { name?: string })?.name ?? "未命名";
           failed.push(`${name}（${api.asError(cause)}）`);
         }
       }
-      if (imported.length) {
-        toast.success(`已导入 ${imported.length} 个账号`, {
-          description: imported.join("、"),
+      if (created.length || updated.length) {
+        toast.success(`已导入 ${created.length + updated.length} 个账号`, {
+          description: [
+            created.length ? `新增：${created.join("、")}` : "",
+            updated.length ? `已覆盖同账号旧条目：${updated.join("、")}` : "",
+          ]
+            .filter(Boolean)
+            .join("；"),
         });
         void loadOverview(clientKey);
       }
