@@ -561,6 +561,10 @@ pub struct SwitchResult {
     /// ⚠️ 与 `message` 分开：切号本身可能成功而会话复制失败，两件事必须各自说清，
     /// 不许把「会话没复制」塌缩成「切换失败」，也不许反过来。
     pub copy_error: Option<String>,
+    /// 自动同步（`auto_link_trae_sessions`）或会话同步的明细（`link_all` 的返回）。
+    /// 没触发时为 `None`。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_link: Option<Value>,
 }
 
 /// 切号时要处理的单个会话。
@@ -687,8 +691,10 @@ pub fn switch_to_with(
     // `scan_for_key` 从**进程内存**里扫。而这里下一步就把进程全杀了 ——
     // 进程一没，内存扫不到，复制必然失败（「未在目标客户端进程中找到有效密钥」）。
     // 所以这一步必须在 quit 之前做，且失败**不阻断**切号（不复制而已）。
+    let explicit_plan = copy.filter(|p| !p.items.is_empty());
+    let auto_link = explicit_plan.is_none() && crate::modules::settings::auto_link_trae_sessions();
     let mut key_ready = true;
-    if copy.is_some_and(|p| !p.items.is_empty()) {
+    if explicit_plan.is_some() || auto_link {
         if crate::modules::trae_memory_scan::load_saved_key(client_key).is_none() {
             log("目标库密钥尚未存盘，先从运行中的客户端扫一次（复制会话需要它）…");
             let db = crate::modules::trae_discover::database_path(client);
@@ -732,8 +738,9 @@ pub fn switch_to_with(
     // 而不是把整个切号判成失败 —— 那会让用户以为号也没切过去。
     let mut copied_sessions = 0usize;
     let mut copy_error: Option<String> = None;
-    if let Some(plan) = copy {
-        if !plan.items.is_empty() {
+    let mut session_link: Option<Value> = None;
+    if let Some(plan) = explicit_plan {
+        {
             if !key_ready {
                 copy_error = Some("没拿到库密钥（客户端未运行且从未存过密钥），本次未处理会话".into());
             } else if plan.source_uid.trim().is_empty() {
@@ -844,6 +851,54 @@ pub fn switch_to_with(
                         }
                     }
                     copied_sessions = synced + copied;
+                }
+            }
+        }
+    } else if auto_link {
+        // 切号时自动同步所有账号（设置开关，默认关）：与 WorkBuddy 的
+        // `auto_link_workbuddy_sessions` 同构 —— 只搬上一次同步之后新建的会话，
+        // 首次（since = 0）只登记已有副本（0 字节）。
+        if !key_ready {
+            copy_error = Some("没拿到库密钥（客户端未运行且从未存过密钥），本次未自动同步会话".into());
+        } else {
+            let since = crate::modules::settings::trae_link_since();
+            let first = since <= 0;
+            let opt = crate::modules::trae_session_links::LinkAllOptions {
+                require_closed: false,
+                copy_missing: !first,
+                since,
+                only_sessions: None,
+                target_uid: None,
+            };
+            log(if first {
+                "切号自动同步 Trae 会话：首次只登记已有副本（0 字节）…"
+            } else {
+                "切号自动同步 Trae 会话：同步上次之后新建的会话…"
+            });
+            match crate::modules::trae_session_links::link_all(client_key, opt, true, Some(&log)) {
+                Ok(mut v) => {
+                    let copied = v.get("copied").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    copied_sessions = copied;
+                    if let Err(e) = crate::modules::settings::set_trae_link_since(
+                        crate::modules::config::now_ms(),
+                    ) {
+                        if let Some(o) = v.as_object_mut() {
+                            o.insert(
+                                "progressWarning".into(),
+                                json!(format!("没记住同步进度（下次会重复登记一次，无害）：{e}")),
+                            );
+                        }
+                    }
+                    if first {
+                        if let Some(o) = v.as_object_mut() {
+                            o.insert("firstRun".into(), json!(true));
+                        }
+                    }
+                    session_link = Some(v);
+                }
+                Err(e) => {
+                    log(&format!("自动同步会话失败（切号继续）：{e}"));
+                    copy_error = Some(format!("自动同步失败：{e}"));
                 }
             }
         }
@@ -993,6 +1048,7 @@ pub fn switch_to_with(
         message,
         copied_sessions,
         copy_error,
+        session_link,
     })
 }
 

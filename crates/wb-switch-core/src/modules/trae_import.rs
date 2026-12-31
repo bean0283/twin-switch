@@ -768,6 +768,22 @@ fn taken_ref_ids(conn: &Connection, table: &str, col: &str) -> std::collections:
     out
 }
 
+/// 目标表某列是否带 NOT NULL 约束（PRAGMA table_info 第 4 列 notnull）。
+/// 查不到 / 列不存在一律按「可为空」处理 —— 保持旧的置空口径。
+fn column_is_notnull(conn: &Connection, table: &str, col: &str) -> bool {
+    let Ok(mut stmt) = conn.prepare(&format!("PRAGMA table_info(\"{table}\")")) else {
+        return false;
+    };
+    let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, i64>(3)?))) else {
+        return false;
+    };
+    let hit = rows
+        .flatten()
+        .find(|(name, _)| name == col)
+        .map(|(_, notnull)| notnull != 0);
+    hit.unwrap_or(false)
+}
+
 /// 复制单个会话（chat_session 一行 + project 归属 + 全部关联表行）。
 /// 返回 (插入行数, 跳过原因)。目标库已有该 session_id 且非同库复制时返回跳过。
 fn copy_session(
@@ -1276,11 +1292,19 @@ fn copy_session(
                 //   chat_turn.response_message_id」（2026-10-24 用户实测，本机复现不出来，
                 //   因为本机源库恰好没有这种重复引用）。
                 //
-                // 处理原则：**别为了一个坏引用丢掉整条会话**。冲突的那一列置 NULL（轮次行保留），
-                // 并如实计数写进日志 —— 置空等于「这一轮没有对应的消息」，比留一个指向别人
-                // 消息的假引用更安全，也比整条会话复制失败强。
+                // 处理原则：**别为了一个坏引用丢掉整条会话**。冲突的那一列：目标列可空
+                // 就置 NULL（=「这一轮没有对应的消息」），NOT NULL 就换全新占位 id ——
+                // 都比留一个指向别人消息的假引用安全，也比整条会话复制失败强。
                 let reply_pos = cols.iter().position(|c| *c == "reply_to_message_id");
                 let resp_pos = cols.iter().position(|c| *c == "response_message_id");
+                // ⚠️ 2026-12-31 用户实测：一键互通复制会话时整条失败，报
+                // `NOT NULL constraint failed: chat_turn.reply_to_message_id`。
+                // 新版客户端的目标 schema 里这两列是 NOT NULL —— 旧的「冲突置 NULL」
+                // 护栏在这种库里等于把整条会话炸掉。目标列 NOT NULL 时改发一个
+                // 全新占位 id（指向不存在的消息，客户端按 reply_to 查消息落空 = 没有对应
+                // 消息，语义与置空一致），既满足 NOT NULL 也天然不撞 UNIQUE。
+                let notnull_reply = column_is_notnull(dst, table, "reply_to_message_id");
+                let notnull_resp = column_is_notnull(dst, table, "response_message_id");
                 let mut taken_reply = taken_ref_ids(dst, table, "reply_to_message_id");
                 let mut taken_resp = taken_ref_ids(dst, table, "response_message_id");
                 let mut dropped_refs = 0usize;
@@ -1288,11 +1312,29 @@ fn copy_session(
                     .prepare(&format!("INSERT INTO {table} ({col_list}) VALUES ({placeholders})"))
                     .map_err(|e| format!("目标表 {table} 插入准备失败: {e}"))?;
                 for vals in out.iter_mut() {
-                    for (pos, taken) in [
-                        (reply_pos, &mut taken_reply),
-                        (resp_pos, &mut taken_resp),
+                    for (pos, taken, notnull) in [
+                        (reply_pos, &mut taken_reply, notnull_reply),
+                        (resp_pos, &mut taken_resp, notnull_resp),
                     ] {
                         let Some(pi) = pos else { continue };
+                        // 源值本身就是 NULL / 空串、而目标列 NOT NULL：补占位 id，否则必炸。
+                        match vals[pi] {
+                            rusqlite::types::Value::Null => {
+                                if notnull {
+                                    vals[pi] = rusqlite::types::Value::Text(native_hex_id());
+                                    dropped_refs += 1;
+                                }
+                                continue;
+                            }
+                            rusqlite::types::Value::Text(ref t) if t.trim().is_empty() => {
+                                if notnull {
+                                    vals[pi] = rusqlite::types::Value::Text(native_hex_id());
+                                    dropped_refs += 1;
+                                }
+                                continue;
+                            }
+                            _ => {}
+                        }
                         let rusqlite::types::Value::Text(t) = vals[pi].clone() else {
                             continue;
                         };
@@ -1301,8 +1343,12 @@ fn copy_session(
                             continue;
                         }
                         if !taken.insert(t) {
-                            vals[pi] = rusqlite::types::Value::Null;
                             dropped_refs += 1;
+                            vals[pi] = if notnull {
+                                rusqlite::types::Value::Text(native_hex_id())
+                            } else {
+                                rusqlite::types::Value::Null
+                            };
                         }
                     }
                     let args: Vec<&dyn rusqlite::types::ToSql> = vals
@@ -1315,7 +1361,7 @@ fn copy_session(
                 if dropped_refs > 0 {
                     if let Some(log) = on_log {
                         log(&format!(
-                            "   注意：{sid} 有 {dropped_refs} 处轮次引用已被别处占用（源库允许重复、目标库不允许），已置空；会话本身完整复制"
+                            "   注意：{sid} 有 {dropped_refs} 处轮次引用已被别处占用或为空（NOT NULL 列改用占位 id，其余置空），会话本身完整复制"
                         ));
                     }
                 }
@@ -3871,6 +3917,387 @@ pub fn import_sessions_ex(
     )
 }
 
+/// 多目标批量导入（同客户端、同库）：把会话补齐到**多个**目标账号，
+/// 全部目标共享**一次**写库周期 —— 一次整库解密 / 一次 WAL 合并 / 一次复制 /
+/// 一次增量回写 / 一次整库备份 / 一次替换。
+///
+/// ## 为什么要有这个函数
+///
+/// Trae 同一客户端的**所有账号共用同一个 `database.db`**（会话按 project/user_id
+/// 归属）。早前一键互通按目标账号循环调 [`import_sessions_ex`]，每个目标账号都把
+/// 同一个库完整重做一遍「解密 8 万页（300 MB 级）→ 增量回写 → 整库备份 → 替换」——
+/// N 个账号就是 N 次全库重活，互通速度随账号数线性膨胀，而这些重活只跟库有关、
+/// 与目标是几个账号无关。
+///
+/// 合并后只做一次；任一组的复制失败即整体中止（此时**尚未回写**，原库未动，无半成品）。
+///
+/// `targets`：`[(目标 uid, 源会话 id 列表)]`，至少 1 组；`already_stopped` 语义与
+/// [`import_sessions_ex`] 相同。返回值含逐目标明细（`targets[]`：count / requested /
+/// linked），供一键互通的进度与结果展示。
+pub fn import_sessions_multi_targets(
+    src_client_key: &str,
+    dst_client_key: &str,
+    targets: &[(String, Vec<String>)],
+    on_log: Option<&dyn Fn(&str)>,
+    already_stopped: bool,
+) -> Result<Value, String> {
+    let Some(dst_client) = get_client(dst_client_key) else {
+        return Err(format!("未知目标客户端: {dst_client_key}"));
+    };
+    let log = |m: &str| {
+        if let Some(cb) = on_log {
+            cb(m);
+        }
+    };
+    if let Some(c) = list_installed_clients().iter().find(|c| c.key == dst_client_key) {
+        if !c.runnable {
+            let host = c
+                .merged_into
+                .and_then(get_client)
+                .map(|x| x.label)
+                .unwrap_or("承载它的客户端");
+            return Err(format!(
+                "「{}」已并入「{host}」：本机没有它自己的程序，写进去的会话它永远不会读。\n\
+                 请改选「{host}」作为目标 —— 两边用的是同一批账号，导入过去一样用。",
+                c.label
+            ));
+        }
+    }
+    if targets.is_empty() {
+        return Err("没有要导入的目标账号".into());
+    }
+
+    // 0) 源库必须是可读的明文
+    let src_db = decrypted_db_path(src_client_key);
+    if !src_db.is_file() {
+        return Err(format!(
+            "未找到源账号解密库：{}\n请先在「Trae 记录」页对源账号运行「扫描密钥并解密」。",
+            src_db.display()
+        ));
+    }
+    let src_conn = open_decrypted(src_client_key)?;
+    // 源会话的归属账号（同库场景直接查本机会话库）
+    let src_owner_of = |sid: &str| -> Option<String> { session_owner_uid(src_client_key, sid) };
+
+    // 0b) 逐目标剔除「已属于该目标账号」的会话（与单目标路径同口径）
+    let mut per_target: Vec<(String, Vec<String>)> = Vec::new();
+    for (uid, sids) in targets {
+        let mut kept: Vec<String> = Vec::new();
+        for sid in sids {
+            match src_owner_of(sid) {
+                Some(o) if &o == uid => {
+                    log(&format!(
+                        "会话 {sid} 已属于目标账号（uid …{}），跳过（无需复制）",
+                        uid_suffix(uid)
+                    ));
+                }
+                _ => kept.push(sid.clone()),
+            }
+        }
+        if !kept.is_empty() {
+            per_target.push((uid.clone(), kept));
+        }
+    }
+    if per_target.is_empty() {
+        return Err("所有所选会话均已属于各自的目标账号，无需导入".into());
+    }
+
+    // 1) 目标库与密钥（与单目标路径同口径：20 秒停机超时 + 3 秒收尾等待）
+    let dst_db = database_path(&dst_client);
+    if !dst_db.is_file() {
+        return Err(format!("目标账号 {} 在本机没有会话库，请先用它登录一次 Trae", dst_client.label));
+    }
+    if already_stopped {
+        log("客户端已由调用方结束（切号流程），本次只写库、不碰进程");
+    } else {
+        match stop_for_maintenance(&dst_client, 20_000) {
+            Ok(MaintenanceStop::NotRunning) => {}
+            Ok(MaintenanceStop::NoOwnProgram) => log(&format!(
+                "{} 已并入其他客户端、本机没有它自己的程序：不结束任何进程。",
+                dst_client.label
+            )),
+            Ok(MaintenanceStop::Stopped(n)) => {
+                log(&format!("目标客户端 {} 正在运行，已结束 {n} 个进程，等待退出…", dst_client.label));
+            }
+            Err(_) => return Err("目标客户端未能退出，无法写入数据库".into()),
+        }
+        {
+            use std::time::{Duration, Instant};
+            let deadline = Instant::now() + Duration::from_millis(3000);
+            while Instant::now() < deadline && crate::modules::trae_switch::is_running_own(&dst_client) {
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            if crate::modules::trae_switch::is_running_own(&dst_client) {
+                log("警告：目标客户端仍有进程在收尾，重启后可能出现两个窗口（不影响写入结果）");
+            }
+        }
+    }
+    let enc_key_hex = match load_saved_key(dst_client_key) {
+        Some(k) => k,
+        None => {
+            log("目标账号没有存盘密钥，需要从进程内存扫描（请确保该账号客户端已启动并登录）…");
+            let scan = scan_for_key(dst_client_key, &dst_db, None)
+                .map_err(|e| format!("扫描目标密钥失败：{e}"))?;
+            let k = scan.key.ok_or("未在目标客户端进程中找到有效密钥")?;
+            save_key(dst_client_key, &k)?;
+            log("已扫描到目标密钥并保存");
+            k
+        }
+    };
+    {
+        let mut page1 = [0u8; PAGE_SZ];
+        use std::io::Read;
+        std::fs::File::open(&dst_db)
+            .map_err(|e| format!("打开目标库失败: {e}"))?
+            .read_exact(&mut page1)
+            .map_err(|e| format!("读目标库首页失败: {e}"))?;
+        let key = crate::modules::trae_decrypt::hex_to_bytes(&enc_key_hex);
+        if !verify_page1_hmac(&key, &page1) {
+            return Err("目标库密钥不匹配（密钥过期或目标账号已重新登录），请重新扫描密钥".into());
+        }
+    }
+
+    // 2) 目标库 → 明文副本（一次），补 reserved 字段 + 合并 WAL
+    let work = crate::modules::trae_export::work_dir("import_tmp")
+        .join(format!("{dst_client_key}-multi-{}.db", chrono::Local::now().timestamp()));
+    std::fs::create_dir_all(work.parent().unwrap_or(Path::new(".")))
+        .map_err(|e| format!("创建工作目录失败: {e}"))?;
+    let orig_plain = work.join("target-orig.db");
+    let plain = work.join("target-plain.db");
+    log("解密目标库为明文副本…");
+    let rep = decrypt_database(&dst_db, &enc_key_hex, &orig_plain, Some(&|m| log(&format!("   {m}"))))?;
+    log(&format!("目标库 {} 页 / {} 表", rep.pages, rep.tables.len()));
+    patch_reserved_field(&orig_plain)?;
+    std::fs::copy(&orig_plain, &plain).map_err(|e| format!("复制明文副本失败: {e}"))?;
+    patch_reserved_field(&plain)?;
+    merge_live_wal_into(&plain, &dst_db, &enc_key_hex, &|m| log(m))?;
+
+    // 3) 逐目标复制（同一个明文副本上依次进行；每个会话独立生成新 id、按目标 uid 归属 project）
+    let dst_conn = Connection::open(&plain).map_err(|e| format!("打开目标明文副本失败: {e}"))?;
+    let mut copied = 0usize;
+    let mut skipped: Vec<String> = Vec::new();
+    // (目标 uid, 源会话 id, 目标新 id)：登记关联要按 (源归属 uid → 目标 uid) 全维度做
+    let mut sid_pairs: Vec<(String, String, String)> = Vec::new();
+    for (uid, sids) in &per_target {
+        let label = crate::modules::trae_vault::account_label(dst_client_key, uid);
+        log(&format!("把 {} 个会话复制到 {label}…", sids.len()));
+        let opts = CopyOpts::same_db_for(Some(uid));
+        for sid in sids {
+            match copy_session(&src_conn, &dst_conn, sid.as_str(), &opts, Some(&log)) {
+                Ok(Some((n, out_sid))) => {
+                    copied += n;
+                    sid_pairs.push((uid.clone(), sid.clone(), out_sid));
+                }
+                Ok(None) => skipped.push(sid.clone()),
+                Err(e) => {
+                    // 复制阶段失败 = 明文副本不完整，整体中止（尚未回写，原库未动）。
+                    let _ = std::fs::remove_dir_all(&work);
+                    return Err(format!("复制会话 {sid} 到 {label} 失败：{e}"));
+                }
+            }
+        }
+    }
+    let plain_sessions: i64 = dst_conn
+        .query_row("SELECT count(*) FROM chat_session", [], |r| r.get(0))
+        .unwrap_or(0);
+
+    // 3b) 工程归属自愈（与单目标同口径：只扫 session_project，零成本）
+    let fixed = dst_conn
+        .execute(
+            "UPDATE session_project SET project_id = (\
+                 SELECT s.project_id FROM chat_session s \
+                 WHERE s.session_id = session_project.session_id\
+             ) \
+             WHERE EXISTS (\
+                 SELECT 1 FROM chat_session s \
+                 WHERE s.session_id = session_project.session_id \
+                   AND ifnull(s.project_id, '') <> ifnull(session_project.project_id, '')\
+             )",
+            [],
+        )
+        .unwrap_or(0);
+    if fixed > 0 {
+        log(&format!(
+            "已修正 {fixed} 条工程归属不一致的会话关联（历史副本遗留，修掉后客户端才能正常删除）"
+        ));
+    }
+
+    // 3c) 兜底清理旧版 context_usage（与单目标同口径）
+    let stripped_ctxu = dst_conn
+        .execute(
+            "UPDATE chat_turn SET context=json_remove(context,'$.context_usage') \
+             WHERE json_valid(context) AND json_extract(context,'$.context_usage') IS NOT NULL",
+            [],
+        )
+        .unwrap_or(0);
+    if stripped_ctxu > 0 {
+        log(&format!(
+            "已清理 {stripped_ctxu} 条轮次里旧版遗留的 context_usage（不清理会导致会话打不开）"
+        ));
+    }
+    dst_conn.close().map_err(|(_, e)| format!("关闭明文副本失败: {e}"))?;
+    if copied == 0 && skipped.is_empty() {
+        let _ = std::fs::remove_dir_all(&work);
+        return Err("没有会话被复制（请检查会话 ID）".into());
+    }
+
+    // 4) 增量加密回写（一次，只重写变动页）
+    let new_db = work.join("target-new.db");
+    log("增量加密回写（只重写变动页，其余沿用原密文）…");
+    let stats = write_db_incremental_with(
+        &enc_key_hex,
+        &dst_db,
+        Some(&orig_plain),
+        &plain,
+        &new_db,
+        Some(&|m| log(&format!("   {m}"))),
+    )?;
+    log(&format!(
+        "增量回写完成：全库 {} 页，仅重写 {} 页（{:.2} MB，追加 {} 页），耗时 {:.2} s",
+        stats.pages,
+        stats.changed_pages,
+        stats.changed_bytes as f64 / 1_048_576.0,
+        stats.appended_pages,
+        stats.elapsed_ms as f64 / 1000.0
+    ));
+    let pages = stats.pages;
+
+    // 5) 备份原库（一次）→ 原子替换
+    let bdir = crate::modules::trae_export::import_backup_dir();
+    let backup_dir = bdir.join(crate::modules::trae_backup::entry_name(
+        dst_client_key,
+        "import",
+        &crate::modules::trae_backup::new_stamp(),
+    ));
+    let backup_mode = {
+        let out = match crate::modules::trae_backup::snapshot_before_write(
+            &dst_db,
+            &new_db,
+            &backup_dir,
+            dst_client_key,
+            "import",
+            "导入会话前的整库备份",
+        ) {
+            Ok(out) => out,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&work);
+                return Err(format!("备份原库失败，已中止导入：{e}"));
+            }
+        };
+        log(&format!("   {}", crate::modules::trae_backup::describe(&out)));
+        out.get("mode").and_then(Value::as_str).unwrap_or("?").to_string()
+    };
+    if let Err(e) = crate::modules::trae_backup::swap_in_place(&new_db, &dst_db) {
+        let _ = std::fs::remove_dir_all(&work);
+        return Err(format!("替换数据库失败（原库未被改动）：{e}"));
+    }
+    // 6) 轻量自检（首页 HMAC + 大小）
+    let new_size = std::fs::metadata(&dst_db).map_err(|e| format!("读新库大小失败: {e}"))?.len();
+    if new_size != pages * PAGE_SZ as u64 {
+        let _ = std::fs::remove_dir_all(&work);
+        return Err(format!(
+            "自检失败：新库大小 {new_size} ≠ {pages} 页 × {PAGE_SZ}（已保留备份）"
+        ));
+    }
+    {
+        use std::io::Read;
+        let mut h = [0u8; PAGE_SZ];
+        let mut f = std::fs::File::open(&dst_db).map_err(|e| format!("打开新库失败: {e}"))?;
+        f.read_exact(&mut h).map_err(|e| format!("打开新库首页失败: {e}"))?;
+        let key = crate::modules::trae_decrypt::hex_to_bytes(&enc_key_hex);
+        if !verify_page1_hmac(&key, &h) {
+            let _ = std::fs::remove_dir_all(&work);
+            return Err("自检失败：新库首页 HMAC 校验不通过（已保留备份）".into());
+        }
+    }
+    // 6a) 提升解密快照（与单目标同口径）
+    match crate::modules::trae_export::promote_snapshot(dst_client_key, &plain) {
+        Ok(()) => log("解密快照已更新到新库（关联页立即可见新副本）"),
+        Err(e) => {
+            log(&format!("导入成功，但快照提升失败（下次读取会重新解密）：{e}"));
+            crate::modules::trae_export::drop_snapshot_meta(dst_client_key);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&work);
+    log(&format!(
+        "自检通过：新库 {pages} 页 / {:.1} MB，会话 {plain_sessions} 个",
+        new_size as f64 / 1_048_576.0
+    ));
+
+    // 6b) 按保留策略清理旧导入备份（一次）
+    let (pruned, pruned_bytes) =
+        crate::modules::trae_export::prune_with_policy(&crate::modules::trae_export::import_backup_dir());
+
+    // 6c) 登记跨账号关联：按 (源归属 uid → 目标 uid) 全维度登记，比单目标路径
+    //     （只取组内第一个会话的归属当源 uid）覆盖更全 —— 一键互通里一个目标组的
+    //     会话可能来自多个源账号。
+    let mut linked_total = 0usize;
+    let mut pair_groups: std::collections::BTreeMap<(String, String), Vec<(String, String)>> =
+        std::collections::BTreeMap::new();
+    for (tgt_uid, src_sid, new_sid) in &sid_pairs {
+        if let Some(src_uid) = src_owner_of(src_sid) {
+            if &src_uid == tgt_uid {
+                continue; // 同账号自己 → 自己，不登记（见单目标路径注释）
+            }
+            pair_groups
+                .entry((src_uid, tgt_uid.clone()))
+                .or_default()
+                .push((src_sid.clone(), new_sid.clone()));
+        }
+    }
+    for ((src_uid, tgt_uid), pairs) in &pair_groups {
+        let label = crate::modules::trae_vault::account_label(dst_client_key, tgt_uid);
+        match crate::modules::trae_session_links::register_batch(dst_client_key, src_uid, tgt_uid, pairs) {
+            Ok(n) => {
+                linked_total += n;
+                log(&format!("已登记 {n} 组跨账号关联（{src_uid} → {label}）"));
+            }
+            Err(e) => log(&format!("导入成功，但登记关联（{src_uid} → {label}）失败：{e}")),
+        }
+    }
+    if pair_groups.is_empty() {
+        log("导入成功，但源会话归属账号未知，未登记关联");
+    }
+
+    // 逐目标明细：requested = 组内请求数；count = 真正落库（拿到新 id）的会话数
+    let mut targets_out: Vec<Value> = Vec::new();
+    for (uid, sids) in &per_target {
+        let label = crate::modules::trae_vault::account_label(dst_client_key, uid);
+        let count = sid_pairs.iter().filter(|(u, _, _)| u == uid).count();
+        let linked = pair_groups
+            .iter()
+            .filter(|((_, t), _)| t == uid)
+            .map(|(_, p)| p.len())
+            .sum::<usize>();
+        targets_out.push(json!({
+            "targetUid": uid,
+            "label": label,
+            "ok": true,
+            "count": count,
+            "requested": sids.len(),
+            "linked": linked,
+        }));
+    }
+
+    Ok(json!({
+        "copied_rows": copied,
+        "sessions_requested": sid_pairs.len(),
+        "skipped": skipped,
+        "target_client": dst_client_key,
+        "target_label": dst_client.label,
+        "same_db": true,
+        "linked": linked_total,
+        "pages": pages,
+        "verified_sessions": sid_pairs.len(),
+        "targets": targets_out,
+        "backup_dir": if backup_mode == "skipped" { Value::Null } else { json!(backup_dir.to_string_lossy()) },
+        "backup_mode": backup_mode,
+        "pruned_backups": pruned,
+        "pruned_bytes": pruned_bytes,
+        "relaunched": false, // 多目标场景由调用方（一键互通/切号流程）统一拉起
+    }))
+}
+
 /// 会话包导入入口：源是**包里的库**，目标是本机目标账号。
 ///
 /// `src_client_key` 与 `dst_client_key` 传同一个值（同一个客户端），
@@ -5196,11 +5623,11 @@ mod tests {
             }
         }
         assert_eq!(
-            checked, 10,
-            "护栏失效或写路径数量变了：只扫到 {checked} 处「会毁掉 WAL」的写路径，预期 10 处\
+            checked, 11,
+            "护栏失效或写路径数量变了：只扫到 {checked} 处「会毁掉 WAL」的写路径，预期 11 处\
              （删除 / 会话编辑 / WorkBuddy 导入 / Trae 导入 / 会话复制 / 分组同步 / \
                项目修复 heal_session_projects / token 修复 heal_zero_token_usage / 通用写 apply_sql / \
-               账号归属修复 heal_project_uid）。\
+               账号归属修复 heal_project_uid / 多目标批量导入 import_sessions_multi_targets）。\
              新增写路径请一起加进来，别让护栏悄悄漏掉它。"
         );
     }
@@ -5407,6 +5834,111 @@ mod tests {
         assert_eq!(rows[1].0, "s2", "后来的会话本身也要复制进去");
         assert_eq!(rows[1].1, None, "重复的 reply 引用要置空");
         assert_eq!(rows[1].2, None, "重复的 response 引用要置空");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 2026-12-31 用户实测：一键互通复制会话 `6a3f79b0…` 整条失败，报
+    /// `NOT NULL constraint failed: chat_turn.reply_to_message_id`。
+    /// 成因：目标库（新版客户端）的 chat_turn 引用列带 NOT NULL，而旧护栏
+    /// 对「撞占用的引用」一律置 NULL —— 在这种库里等于把整条会话炸掉。
+    /// 现在的行为：NOT NULL 列改发全新占位 id（非空、不撞 UNIQUE、指向不存在的消息）。
+    #[test]
+    fn notnull_turn_refs_get_placeholder_ids_instead_of_failing() {
+        let dir = std::env::temp_dir().join(format!("ts-turnnn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src_p = dir.join("src.db");
+        let dst_p = dir.join("dst.db");
+
+        let ddl = "CREATE TABLE chat_session (
+                 session_id TEXT PRIMARY KEY, session_title TEXT, project_id TEXT,
+                 created_at TEXT, updated_at TEXT, last_unread_turn_id TEXT);
+             CREATE TABLE chat_message (
+                 message_id TEXT PRIMARY KEY, session_id TEXT, turn_id TEXT,
+                 role TEXT, content TEXT, reply_to_message_id TEXT, response_message_id TEXT);
+             CREATE TABLE chat_message_general (
+                 message_id TEXT PRIMARY KEY, session_id TEXT, turn_id TEXT, role TEXT, content TEXT);
+             CREATE TABLE chat_message_task (
+                 message_id TEXT PRIMARY KEY, session_id TEXT, turn_id TEXT, role TEXT, content TEXT);
+             CREATE TABLE chat_turn (
+                 turn_id TEXT PRIMARY KEY, session_id TEXT, conversation_id TEXT,
+                 created_at TEXT,
+                 reply_to_message_id TEXT NOT NULL,
+                 response_message_id TEXT NOT NULL);
+             CREATE TABLE session_project (session_id TEXT, project_id TEXT);
+             CREATE TABLE agent_run (
+                 agent_run_id TEXT PRIMARY KEY, session_id TEXT, parent_run_id TEXT,
+                 turn_id TEXT, status TEXT);";
+        for p in [&src_p, &dst_p] {
+            let c = Connection::open(p).unwrap();
+            c.execute_batch(ddl).unwrap();
+        }
+        // 目标库再加 UNIQUE（新版客户端两者都有）——占位 id 必须同时躲开两者。
+        Connection::open(&dst_p)
+            .unwrap()
+            .execute_batch(
+                "CREATE UNIQUE INDEX ux_turn_reply ON chat_turn(reply_to_message_id);
+                 CREATE UNIQUE INDEX ux_turn_resp ON chat_turn(response_message_id);",
+            )
+            .unwrap();
+
+        let src = Connection::open(&src_p).unwrap();
+        for sid in ["s1", "s2"] {
+            src.execute(
+                "INSERT INTO chat_session (session_id, session_title) VALUES (?1, ?1)",
+                params![sid],
+            )
+            .unwrap();
+            src.execute(
+                "INSERT INTO chat_message (message_id, session_id, role, content) \
+                 VALUES (?1, ?2, 'assistant', 'x')",
+                params![format!("msg-{sid}"), sid],
+            )
+            .unwrap();
+            // 两条会话引用同一条会话外消息（悬空引用）——mid_map 改写不中，
+            // 源 id 原样带进目标库，第二条就撞占用。
+            src.execute(
+                "INSERT INTO chat_turn (turn_id, session_id, reply_to_message_id, response_message_id) \
+                 VALUES (?1, ?2, 'dangling-reply', 'dangling-resp')",
+                params![format!("t-{sid}"), sid],
+            )
+            .unwrap();
+        }
+
+        let dst = Connection::open(&dst_p).unwrap();
+        let opts = CopyOpts::cross_db_for(None);
+        copy_session(&src, &dst, "s1", &opts, None)
+            .unwrap()
+            .expect("s1 应当复制成功");
+        copy_session(&src, &dst, "s2", &opts, None)
+            .unwrap()
+            .expect("s2 不许因为 NOT NULL 约束整条失败");
+
+        let rows: Vec<(String, Option<String>, Option<String>)> = dst
+            .prepare(
+                "SELECT session_id, reply_to_message_id, response_message_id \
+                 FROM chat_turn ORDER BY session_id",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(rows.len(), 2, "两条会话的轮次都要在：{rows:?}");
+        assert_eq!(rows[0].0, "s1");
+        assert_eq!(
+            rows[0].1.as_deref(),
+            Some("dangling-reply"),
+            "先来的照原样写入"
+        );
+        let (rep2, resp2) = (&rows[1].1, &rows[1].2);
+        assert!(rep2.is_some() && resp2.is_some(), "NOT NULL 列不许置空");
+        assert_ne!(
+            rep2.as_deref(),
+            Some("dangling-reply"),
+            "占位 id 必须躲开已占用的引用"
+        );
+        assert_ne!(rep2.as_deref(), resp2.as_deref(), "两个占位 id 互不相同");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

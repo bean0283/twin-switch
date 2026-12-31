@@ -19,10 +19,12 @@ import {
   KeyRound,
   Layers,
   LayoutList,
+  Link2,
   Link2Off,
   Loader2,
   Pencil,
   Pin,
+  Plus,
   RefreshCw,
   ScanSearch,
   Search,
@@ -70,6 +72,10 @@ import type {
   TraeDeleteInfo,
   TraeImportReport,
   TraeInstalledClient,
+  TraeLinkAllPreview,
+  TraeLinkAllReport,
+  TraeGroupCandidate,
+  TraeGroupCandidatesReport,
   TraeLinkGroup,
   TraeLinkGroupRow,
   TraeLinkMemberRow,
@@ -257,6 +263,25 @@ export default function TraeRecordsPage() {
   const [linkOvBusy, setLinkOvBusy] = useState<string | null>(null);
   const [linkOvBusyNote, setLinkOvBusyNote] = useState("");
 
+  // ── 全账号互通（对齐 WorkBuddy 的一键互通 + 切号自动同步） ──────────────
+  const [linkPreview, setLinkPreview] = useState<TraeLinkAllPreview | null>(null);
+  const [linkAllReport, setLinkAllReport] = useState<TraeLinkAllReport | null>(null);
+  const [linkAllBusy, setLinkAllBusy] = useState(false);
+  /** `null` = 设置还没读到；切号自动同步 Trae 会话（默认关）。 */
+  const [autoLinkTrae, setAutoLinkTrae] = useState<boolean | null>(null);
+
+  // 复制页：多目标复制（对齐 WorkBuddy 的 copy_sessions_multi）
+  const [copyDstSel, setCopyDstSel] = useState<Set<string>>(new Set());
+
+  // 「关联会话」页签：新增关联会话（候选 + 目标账号）
+  const [candOpen, setCandOpen] = useState(false);
+  const [candData, setCandData] = useState<TraeGroupCandidatesReport | null>(null);
+  const [candLoading, setCandLoading] = useState(false);
+  const [candQuery, setCandQuery] = useState("");
+  const [candSel, setCandSel] = useState<string>("");
+  const [candTarget, setCandTarget] = useState<string>("");
+  const [candBusy, setCandBusy] = useState(false);
+
   // 进入「复制与关联」时，若有已分叉的副本，弹一次提醒（可勾选不再提示）。
   const [divergencePrompt, setDivergencePrompt] = useState<
     { groups: TraeLinkGroup[] } | null
@@ -266,6 +291,9 @@ export default function TraeRecordsPage() {
   );
   // 每次进页面只提醒一次（同一轮会话内不重复弹）。
   const divergencePrompted = useRef(false);
+
+  // 一键互通确认（写库,可能复制多个副本）
+  const [confirmLink, setConfirmLink] = useState<ConfirmSpec | null>(null);
 
   useEffect(() => {
     // 同 workbuddy-import-card：`listen()` 异步，StrictMode 下首轮清理拿不到 un，
@@ -1049,15 +1077,15 @@ export default function TraeRecordsPage() {
     }
     setLinkOvBusy(group.key);
     try {
-      const r = await api.traeSessionUnlinkMember(group.groupId, member.uid, clientKey);
-      if (r.groupRemoved) {
+      const r = await api.traeSessionUnlinkMembers(clientKey, group.key, [member.uid]);
+      if (r.groupDeleted) {
         // 后端在剩不到 2 份时会整组删掉：要说明白，否则用户以为组还在。
         toast.success("已取消关联，整组已解散", {
           description: `${member.accountName} 已从这条关联里拆出；组里只剩不到两份，关联组一并删除了（会话数据没动）`,
         });
       } else {
         toast.success("已取消关联", {
-          description: `${member.accountName} 已拆出，组里还剩 ${r.remainingMembers} 个账号（会话数据没动）`,
+          description: `${member.accountName} 已拆出，组里还剩 ${r.remaining ?? 0} 个账号（会话数据没动）`,
         });
       }
       await loadLinkOverview();
@@ -1065,6 +1093,220 @@ export default function TraeRecordsPage() {
       toast.error("取消关联失败", { description: api.asError(cause) });
     } finally {
       setLinkOvBusy(null);
+    }
+  }
+
+  // ── 全账号互通：预览 + 一键 + 仅登记 + 切号自动同步开关 ───────────────
+  const loadLinkPreview = useCallback(async () => {
+    if (!clientKey) {
+      setLinkPreview(null);
+      return;
+    }
+    try {
+      const r = await api.traeSessionLinkAllPreview(clientKey);
+      setLinkPreview(r);
+    } catch (cause) {
+      setLinkPreview({ ok: false, error: api.asError(cause) });
+    }
+  }, [clientKey]);
+
+  useEffect(() => {
+    if (tab !== "links" || !clientKey) return;
+    void loadLinkPreview();
+  }, [tab, clientKey, loadLinkPreview]);
+
+  useEffect(() => {
+    if (tab !== "links") return;
+    let alive = true;
+    void api
+      .settingsGet()
+      .then((s) => {
+        if (alive) setAutoLinkTrae(!!s.autoLinkTraeSessions);
+      })
+      .catch(() => {
+        if (alive) setAutoLinkTrae(null);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [tab]);
+
+  /** 统一把一次互通结果报出去（两个入口共用）。 */
+  async function reportLink(r: TraeLinkAllReport) {
+    setLinkAllReport(r);
+    const adopted = r.adopted ?? 0;
+    if (r.notNeeded) {
+      toast.info(r.reason || "所有会话都已在各账号之间关联");
+    } else if ((r.copied ?? 0) === 0 && adopted > 0) {
+      toast.success(`已登记 ${adopted} 组关联`, {
+        description: "这些账号本来就有同一段对话的副本，没有复制新的",
+      });
+    } else {
+      const extra = adopted > 0 ? `，另登记 ${adopted} 组已有副本` : "";
+      toast.success(`已互通 ${r.copied ?? 0} 个会话副本${extra}`, {
+        description: `写到 ${r.byTarget?.length ?? 0} 个账号，源会话未做任何改动${
+          r.relaunched ? " · 已自动重启客户端" : ""
+        }`,
+      });
+    }
+    if (r.restartError) {
+      toast.warning("客户端没能自动重启", { description: r.restartError });
+    }
+    await Promise.all([loadLinks(), loadLinkOverview(), loadLinkPreview()]);
+  }
+
+  async function runLinkAll(skipConfirm = false) {
+    if (!clientKey || linkAllBusy) return;
+    if (!skipConfirm && (linkPreview?.planned ?? 0) > 0) {
+      setConfirmLink({
+        title: "一键互相关联会写入会话库",
+        description: (
+          <>
+            将把 <b>{linkPreview?.planned}</b> 个会话副本复制到其它账号，并登记成关联组。
+            写入前会结束 Trae（若在运行），写完自动重启；源会话不会改动。
+          </>
+        ),
+        confirmLabel: "开始互通",
+        run: () => void runLinkAll(true),
+      });
+      return;
+    }
+    setLinkAllBusy(true);
+    try {
+      await reportLink(await api.traeSessionLinkAll(clientKey));
+    } catch (cause) {
+      toast.error("一键互通失败", { description: api.asError(cause) });
+    } finally {
+      setLinkAllBusy(false);
+    }
+  }
+
+  async function runLinkExisting() {
+    if (!clientKey || linkAllBusy) return;
+    setLinkAllBusy(true);
+    try {
+      await reportLink(await api.traeSessionLinkExisting(clientKey));
+    } catch (cause) {
+      toast.error("登记失败", { description: api.asError(cause) });
+    } finally {
+      setLinkAllBusy(false);
+    }
+  }
+
+  async function toggleAutoLinkTrae(next: boolean) {
+    const prev = autoLinkTrae;
+    setAutoLinkTrae(next);
+    try {
+      const s = await api.settingsSet({ autoLinkTraeSessions: next });
+      setAutoLinkTrae(!!s.autoLinkTraeSessions);
+      toast.success(next ? "已开启：切号时自动同步 Trae 会话" : "已关闭：切号时不再自动同步 Trae 会话", {
+        description: next
+          ? "每次切换账号都会增量同步新产生的会话（Trae 关闭期间写入）"
+          : "仍可在本页手动点「一键互相关联」",
+      });
+    } catch (cause) {
+      setAutoLinkTrae(prev);
+      toast.error(api.asError(cause));
+    }
+  }
+
+  // ── 多目标复制 ───────────────────────────────────────────────────────
+  function toggleCopyDst(uid: string) {
+    setCopyDstSel((prev) => {
+      const next = new Set(prev);
+      if (next.has(uid)) next.delete(uid);
+      else next.add(uid);
+      return next;
+    });
+  }
+
+  async function runCopyMulti() {
+    if (!clientKey || copySel.size === 0 || copyBusy) return;
+    const targets = Array.from(copyDstSel).filter((u) => u !== linkSrcUid);
+    if (targets.length === 0) return;
+    setCopyBusy(true);
+    setCopyProgress([]);
+    setCopyReport(null);
+    try {
+      const r = await api.traeSessionCopyMulti(clientKey, targets, Array.from(copySel));
+      const failed = r.targets.filter((t) => !t.ok);
+      const relaunchNote = r.relaunched ? "已自动重启客户端" : "";
+      if (failed.length === 0) {
+        toast.success(`已复制 ${r.count} 个会话到 ${r.okCount} 个账号`, {
+          description: ["源账号数据未做任何改动", relaunchNote].filter(Boolean).join(" · "),
+        });
+      } else if (r.okCount > 0) {
+        toast.warning(`${r.okCount}/${r.targetCount} 个账号复制成功`, {
+          description: `${failed.length} 个失败：${failed.map((f) => f.label).join("、")}`,
+        });
+      } else {
+        toast.error("复制全部失败", { description: failed[0]?.error ?? "未知原因" });
+      }
+      setCopySel(new Set());
+      await Promise.all([loadLinks(), loadLinkOverview()]);
+      await refresh(clientKey);
+    } catch (cause) {
+      toast.error("复制失败", { description: api.asError(cause) });
+    } finally {
+      setCopyBusy(false);
+    }
+  }
+
+  // ── 新增关联会话（候选 + 目标账号） ──────────────────────────────────
+  const loadCandidates = useCallback(async () => {
+    if (!clientKey) return;
+    setCandLoading(true);
+    try {
+      const r = await api.traeSessionGroupCandidates(clientKey);
+      setCandData(r);
+      if (!r.ok) toast.error("读取候选会话失败", { description: r.error });
+    } catch (cause) {
+      setCandData({ ok: false, error: api.asError(cause) });
+      toast.error("读取候选会话失败", { description: api.asError(cause) });
+    } finally {
+      setCandLoading(false);
+    }
+  }, [clientKey]);
+
+  function openCandidates() {
+    if (!clientKey) return;
+    setCandOpen(true);
+    setCandSel("");
+    setCandTarget("");
+    setCandQuery("");
+    void loadCandidates();
+  }
+
+  const candFiltered = useMemo(() => {
+    const q = candQuery.trim().toLowerCase();
+    const items = candData?.items ?? [];
+    if (!q) return items;
+    return items.filter((c: TraeGroupCandidate) =>
+      [c.title, c.project, c.accountName, c.sessionId]
+        .filter(Boolean)
+        .some((s) => String(s).toLowerCase().includes(q)),
+    );
+  }, [candData, candQuery]);
+
+  const candSelItem = useMemo(
+    () => (candData?.items ?? []).find((c) => c.sessionId === candSel) ?? null,
+    [candData, candSel],
+  );
+
+  async function runLinkCandidate() {
+    if (!clientKey || !candSel || !candTarget || candBusy) return;
+    setCandBusy(true);
+    try {
+      const r = await api.traeSessionGroupLinkSession(clientKey, candSel, candTarget);
+      toast.success(r.adopted ? "已登记关联" : "已复制并登记关联", {
+        description: r.note ?? "",
+      });
+      setCandOpen(false);
+      await Promise.all([loadLinkOverview(), loadLinks(), loadLinkPreview()]);
+    } catch (cause) {
+      toast.error("关联失败", { description: api.asError(cause) });
+    } finally {
+      setCandBusy(false);
     }
   }
 
@@ -2083,6 +2325,7 @@ export default function TraeRecordsPage() {
             </Alert>
           ) : (
             <>
+
               <Card>
                 <CardHeader className="pb-3">
                   <CardTitle className="text-base">会话复制</CardTitle>
@@ -2144,6 +2387,45 @@ export default function TraeRecordsPage() {
                         <RefreshCw className="size-4" />
                       )}
                       刷新
+                    </Button>
+                  </div>
+
+                  {/* 多目标复制（对齐 WorkBuddy 的「复制到多个账号」）：与单目标并列，互不影响。 */}
+                  <div className="flex flex-wrap items-center gap-2 rounded-md border bg-muted/30 px-3 py-2">
+                    <span className="text-xs text-muted-foreground">复制到多个账号：</span>
+                    {linkAccounts
+                      .filter((a) => a.uid !== linkSrcUid)
+                      .map((a) => (
+                        <label key={a.uid} className="flex items-center gap-1.5 text-xs">
+                          <input
+                            type="checkbox"
+                            className="size-3.5"
+                            checked={copyDstSel.has(a.uid)}
+                            disabled={copyBusy}
+                            onChange={() => toggleCopyDst(a.uid)}
+                          />
+                          {a.label}
+                        </label>
+                      ))}
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="ml-auto"
+                      disabled={
+                        copyBusy ||
+                        copySel.size === 0 ||
+                        Array.from(copyDstSel).filter((u) => u !== linkSrcUid).length === 0
+                      }
+                      onClick={() => void runCopyMulti()}
+                      title="把勾选的会话复制给所有已勾选的目标账号（每个目标独立成败）"
+                    >
+                      {copyBusy ? (
+                        <Loader2 className="size-4 animate-spin" />
+                      ) : (
+                        <Copy className="size-4" />
+                      )}
+                      复制到所选
+                      {copyDstSel.size > 0 ? `（${copyDstSel.size}）` : ""}
                     </Button>
                   </div>
 
@@ -2470,6 +2752,156 @@ export default function TraeRecordsPage() {
                   </CardHeader>
                   {linkOpen ? (
                   <CardContent className="space-y-3">
+                    {/* ── 全账号互通（与 WorkBuddy 会话记录页同位：跨账号关联卡展开后的第一块）──
+                        把本机所有会话补一份到其它账号并登记关联；开关落 settings.json，
+                        切号流程自己会问后端，页面关着也生效。 */}
+                    <div className="rounded-lg border bg-muted/30 px-3 py-3">
+                      <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="text-sm font-medium">全账号互通</div>
+                          <p className="mt-1 text-xs text-muted-foreground">
+                            把本机所有会话补一份到其它账号，并登记成关联组 —— 之后任意账号登录都能看到
+                            同一批会话。已同步过的不会重复复制；在某个账号里主动删掉的副本不会被自动恢复。
+                          </p>
+                        </div>
+                        <div className="flex shrink-0 flex-wrap items-center gap-2">
+                          <Button
+                            size="sm"
+                            onClick={() => void runLinkAll()}
+                            disabled={linkAllBusy || linkPreview?.ok === false}
+                          >
+                            {linkAllBusy ? (
+                              <Loader2 className="size-4 animate-spin" />
+                            ) : (
+                              <Link2 className="size-4" />
+                            )}
+                            一键互相关联
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() => void runLinkExisting()}
+                            disabled={linkAllBusy || linkPreview?.ok === false}
+                            title="只登记「同一段对话已有副本」，0 字节、不碰会话库，客户端开着也能用"
+                          >
+                            仅登记已有副本
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            onClick={() => void loadLinkPreview()}
+                            disabled={linkAllBusy}
+                          >
+                            <RefreshCw className="size-4" />
+                            刷新预览
+                          </Button>
+                        </div>
+                      </div>
+                      {linkPreview?.ok === false && (
+                        <p className="mt-2 text-xs text-destructive">{linkPreview.error}</p>
+                      )}
+                      {linkPreview?.reason && (
+                        <p className="mt-2 text-xs text-muted-foreground">{linkPreview.reason}</p>
+                      )}
+                      {linkPreview && linkPreview.ok !== false && !linkPreview.reason && (
+                        <p className="mt-2 text-xs text-muted-foreground">
+                          {(linkPreview.planned ?? 0) > 0 ? (
+                            <>
+                              将复制 {linkPreview.planned} 个副本
+                              {(linkPreview.byTarget?.length ?? 0) > 0 &&
+                                `（${linkPreview.byTarget?.map((t) => `${t.label} ${t.count} 个`).join(" · ")}）`}
+                              {(linkPreview.adopted ?? 0) > 0 &&
+                                `；另 ${linkPreview.adopted} 组已有副本只需登记`}
+                            </>
+                          ) : (linkPreview.adopted ?? 0) > 0 ? (
+                            <>
+                              {linkPreview.adopted} 组已有副本只需登记，不会复制新副本
+                            </>
+                          ) : (
+                            "没有需要补的会话"
+                          )}
+                          {(linkPreview.alreadyThere ?? 0) > 0 &&
+                            `；${linkPreview.alreadyThere} 个已在别的关联组，未改动`}
+                          {(linkPreview.noBody ?? 0) > 0 && `；${linkPreview.noBody} 个无正文，跳过`}
+                        </p>
+                      )}
+                      {linkPreview?.clientRunning && (
+                        <p className="mt-1 text-xs text-amber-600">
+                          Trae 正在运行 —— 一键互通要写会话库，请先退出（用本工具切号时会自动关它）
+                        </p>
+                      )}
+
+                      <label className="mt-3 flex cursor-pointer items-start gap-2.5 border-t pt-3">
+                        <input
+                          type="checkbox"
+                          className="mt-0.5"
+                          checked={autoLinkTrae ?? false}
+                          disabled={autoLinkTrae === null}
+                          onChange={(e) => void toggleAutoLinkTrae(e.target.checked)}
+                        />
+                        <span className="min-w-0">
+                          <span className="text-sm font-medium">切换账号时自动同步所有账号</span>
+                          <span className="mt-0.5 block text-xs text-muted-foreground">
+                            开启后每次切号（Trae 已关闭、还没重启的那一刻）自动同步
+                            <b className="font-medium text-foreground">之后新产生的会话</b>
+                            —— 历史存量请先用上面的「一键互相关联」补齐一次。这一步会写会话库，默认关闭。
+                            {autoLinkTrae === null && (
+                              <span className="text-destructive">
+                                {" "}
+                                （设置读取失败，开关不可用 —— 这不是「已关闭」）
+                              </span>
+                            )}
+                          </span>
+                        </span>
+                      </label>
+
+                      {linkAllReport && (
+                        <div className="mt-3 space-y-1 border-t pt-3 text-xs text-muted-foreground">
+                          {linkAllReport.notNeeded ? (
+                            <p>{linkAllReport.reason || "没有需要补的会话"}</p>
+                          ) : (
+                            <>
+                              {(linkAllReport.copied ?? 0) > 0 && (
+                                <p>本次复制 {linkAllReport.copied} 个副本</p>
+                              )}
+                              {(linkAllReport.adopted ?? 0) > 0 && (
+                                <p>
+                                  登记 {linkAllReport.adopted} 组已有副本
+                                  （目标账号本来就有同一段对话，没有复制）
+                                </p>
+                              )}
+                              {(linkAllReport.alreadyThere ?? 0) > 0 && (
+                                <p>
+                                  {linkAllReport.alreadyThere} 个账号的同内容副本已属于别的关联组，未改动
+                                </p>
+                              )}
+                              {(linkAllReport.byTarget?.length ?? 0) > 0 && (
+                                <p>
+                                  {linkAllReport.byTarget
+                                    ?.map((t) => `${t.label} ${t.count} 个`)
+                                    .join(" · ")}
+                                </p>
+                              )}
+                              {(linkAllReport.noBody ?? 0) > 0 && (
+                                <p>{linkAllReport.noBody} 个会话没有正文，未复制</p>
+                              )}
+                              {(linkAllReport.noTitle ?? 0) > 0 && (
+                                <p>{linkAllReport.noTitle} 个会话没有标题，无法判定为同一段对话</p>
+                              )}
+                              {(linkAllReport.failedCount ?? 0) > 0 && (
+                                <p className="text-destructive">
+                                  {linkAllReport.failedCount} 个账号写入失败：{linkAllReport.reason}
+                                </p>
+                              )}
+                            </>
+                          )}
+                          {linkAllReport.restartError && (
+                            <p className="text-amber-600">{linkAllReport.restartError}</p>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
                     {linksLoading && !links ? (
                       <Skeleton className="h-24 rounded-lg" />
                     ) : links?.error ? (
@@ -2717,6 +3149,11 @@ export default function TraeRecordsPage() {
           {!clientKey ? (
             <p className="text-sm text-muted-foreground">先在上方选择 Trae 客户端</p>
           ) : (
+            <>
+            <Button size="sm" variant="outline" className="w-fit" onClick={openCandidates}>
+              <Plus className="size-4" />
+              新增关联会话
+            </Button>
             <SessionLinkGroups
               productLabel="Trae"
               accounts={linkOv?.accounts ?? []}
@@ -2728,7 +3165,10 @@ export default function TraeRecordsPage() {
               busyNote={linkOvBusyNote}
               note="同一段对话在每个账号里各有一份副本（会话 id 不同）。这里把它们摆在一起看谁落后、谁缺，并按需补齐或以某一份为准。判据只有「消息条数 + 更新时间」—— Trae 的正文在加密库里，不做逐行内容比对，所以不会出现「有分歧」这种更强结论。"
               onReload={() => void loadLinkOverview()}
-              onNewLink={() => setTab("links")}
+              onNewLink={() => {
+                if (clientKey) openCandidates();
+                else setTab("links");
+              }}
               onCopy={(g, uid) => void linkCopyTo(g, uid)}
               onUnify={(g, m) => void linkUnifyFrom(g, m)}
               onUnlink={(g) => void linkUnlinkGroup(g)}
@@ -2748,6 +3188,7 @@ export default function TraeRecordsPage() {
                 };
               }}
             />
+            </>
           )}
         </TabsContent>
       </Tabs>
@@ -3003,6 +3444,114 @@ export default function TraeRecordsPage() {
       {/* 会话包导入（跨电脑迁移）：选包 → 预检 → 选目标账号 → 写库。 */}
       <ConfirmDialog spec={confirmExportAll} onClose={() => setConfirmExportAll(null)} />
       <ConfirmDialog spec={confirmMove} onClose={() => setConfirmMove(null)} />
+      <ConfirmDialog spec={confirmLink} onClose={() => setConfirmLink(null)} />
+
+      {/* 新增关联会话：选一条还没关联的会话 + 一个目标账号 → 复制/登记并自动进关联组 */}
+      <Dialog open={candOpen} onOpenChange={(v) => { if (!candBusy) setCandOpen(v); }}>
+        <DialogContent className="max-w-2xl">
+          <DialogHeader>
+            <DialogTitle>新增关联会话</DialogTitle>
+            <DialogDescription>
+              选一条还没进任何关联组的会话，再选目标账号：目标已有同内容副本时只登记，
+              否则复制一份过去并自动登记关联。写库会先退出 Trae，写完自动重启。
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative">
+                <Search className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                <Input
+                  value={candQuery}
+                  onChange={(e) => setCandQuery(e.target.value)}
+                  placeholder="搜索标题 / 工作空间 / 账号"
+                  className="h-8 w-[240px] pl-7 text-xs"
+                />
+              </div>
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => void loadCandidates()}
+                disabled={candLoading}
+              >
+                {candLoading ? (
+                  <Loader2 className="size-4 animate-spin" />
+                ) : (
+                  <RefreshCw className="size-4" />
+                )}
+                刷新
+              </Button>
+              <span className="text-xs text-muted-foreground">
+                共 {candFiltered.length} 条候选
+              </span>
+            </div>
+            {candData?.ok === false && (
+              <p className="text-xs text-destructive">{candData.error}</p>
+            )}
+            <div className="max-h-64 space-y-1 overflow-auto rounded-md border p-1.5">
+              {candLoading && candFiltered.length === 0 ? (
+                <p className="p-3 text-xs text-muted-foreground">正在读取候选会话…</p>
+              ) : candFiltered.length === 0 ? (
+                <p className="p-3 text-xs text-muted-foreground">没有可关联的会话</p>
+              ) : (
+                candFiltered.map((c) => (
+                  <button
+                    key={c.sessionId}
+                    type="button"
+                    onClick={() => setCandSel(c.sessionId)}
+                    className={cn(
+                      "block w-full rounded px-2 py-1.5 text-left text-xs",
+                      candSel === c.sessionId
+                        ? "bg-primary/10 ring-1 ring-primary/30"
+                        : "hover:bg-muted/60",
+                    )}
+                  >
+                    <div className="truncate font-medium" title={c.title}>
+                      {c.title || "(无标题)"}
+                    </div>
+                    <div className="truncate text-muted-foreground">
+                      {c.accountName || c.uid} · {c.project || "（未归属）"} · {c.updatedAt || ""}
+                    </div>
+                  </button>
+                ))
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs text-muted-foreground">目标账号</span>
+              <select
+                value={candTarget}
+                onChange={(e) => setCandTarget(e.target.value)}
+                className="h-8 max-w-56 rounded-md border border-border bg-background px-2 text-xs"
+              >
+                <option value="">请选择目标账号</option>
+                {(candData?.accounts ?? [])
+                  .filter((a) => a.uid !== candSelItem?.uid)
+                  .map((a) => (
+                    <option key={a.uid} value={a.uid}>
+                      {a.label}
+                    </option>
+                  ))}
+              </select>
+              {candSelItem && (
+                <span className="text-xs text-muted-foreground">
+                  已选：{candSelItem.title || "(无标题)"}（{candSelItem.accountName || candSelItem.uid}）
+                </span>
+              )}
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setCandOpen(false)} disabled={candBusy}>
+              取消
+            </Button>
+            <Button
+              onClick={() => void runLinkCandidate()}
+              disabled={candBusy || !candSel || !candTarget}
+            >
+              {candBusy ? <Loader2 className="size-4 animate-spin" /> : <Link2 className="size-4" />}
+              关联
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <SessionPackImportDialog
         open={packOpen}

@@ -16,12 +16,15 @@
 //!   · `verdict` 四态由「两端各自是否活着」推出，且**归属必须真的等于预期 uid**
 //!     （软删、或归属被改回别的账号，都算失效）。
 
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::modules::config::store_dir;
+use crate::modules::trae_export::SessionInfo;
+use crate::modules::trae_switch::{is_running_own, launch, stop_for_maintenance, MaintenanceStop};
 
 /// 关联存储格式版本。读到不认识的版本**报错并保留原文件**，不尝试猜测解析。
 pub const LINK_STORE_VERSION: u32 = 1;
@@ -49,6 +52,20 @@ pub struct LinkGroup {
     pub members: Vec<LinkMember>,
 }
 
+/// 被用户**明确拆开**的副本：不再参与「同标题副本」的自动聚类。
+///
+/// 与 WorkBuddy 的 `LinkSplit` 同名同义：同标题聚类组（`dup:<标题>`）本来没有
+/// 正式记录，取消关联时不落盘就会被刷新后再聚回来。`client_key` 一并存下 ——
+/// 同一个关联存储文件被多个 Trae 客户端共用。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkSplit {
+    pub client_key: String,
+    pub uid: String,
+    pub session_id: String,
+    pub at: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct LinkStore {
@@ -56,6 +73,9 @@ pub struct LinkStore {
     pub version: u32,
     #[serde(default)]
     pub groups: Vec<LinkGroup>,
+    /// 取消关联过的副本（不再参与同标题自动聚类）。老文件缺这个键 → 空表。
+    #[serde(default)]
+    pub splits: Vec<LinkSplit>,
 }
 
 fn links_file() -> PathBuf {
@@ -269,6 +289,16 @@ fn upsert_group(
     now: i64,
 ) -> String {
     store.version = LINK_STORE_VERSION;
+    // 重新登记 = 用户明确要重新关联：清掉这几份副本的「已拆开」记录。
+    let forget = |store: &mut LinkStore, pairs: &[(&str, &str)]| {
+        store.splits.retain(|sp| {
+            !(sp.client_key == client_key
+                && pairs
+                    .iter()
+                    .any(|(u, c)| sp.uid == *u && sp.session_id == *c))
+        });
+    };
+    forget(store, &[(source_uid, source_cid), (target_uid, target_cid)]);
     let member = |uid: &str, cid: &str| LinkMember {
         client_key: client_key.to_string(),
         uid: uid.to_string(),
@@ -1095,9 +1125,39 @@ pub fn overview(client_key: &str) -> Value {
             .unwrap_or_else(|| format!("uid …{}", uid.chars().rev().take(6).collect::<String>()))
     };
 
+    // 视图集合 = 正式关联组 + 「没有记录、但同标题跨账号」的自动聚类组。
+    //
+    // 与 WorkBuddy 的 collect 同构：正式记录是权威关系，照认；没有记录的副本
+    // 按「同标题」聚成 `dup:<标题>`，被用户拆开过的（`splits`）不再聚回来。
+    // 没有这一步，历史手动复制的同标题副本永远不出现在「关联会话」里。
+    let assistant = assistant_session_ids(client_key);
+    let used_sids: std::collections::HashSet<String> = store
+        .groups
+        .iter()
+        .flat_map(|g| g.members.iter())
+        .filter(|m| m.client_key == client_key)
+        .map(|m| m.session_id.clone())
+        .collect();
+    let is_split = |uid: &str, sid: &str| -> bool {
+        store.splits.iter().any(|sp| {
+            sp.client_key == client_key
+                && sp.session_id == sid
+                && (sp.uid == uid || canonical_uid(client_key, &sp.uid) == uid)
+        })
+    };
+    let mut view_groups: Vec<(LinkGroup, bool)> = store
+        .groups
+        .iter()
+        .filter(|g| g.members.iter().any(|m| m.client_key == client_key))
+        .map(|g| (g.clone(), false))
+        .collect();
+    for dup in cluster_dup_sessions(client_key, &all, &used_sids, &assistant, &is_split) {
+        view_groups.push((dup, true));
+    }
+
     let mut groups: Vec<Value> = Vec::new();
     let mut tally = (0usize, 0usize, 0usize, 0usize);
-    for g in store.groups.iter() {
+    for (g, is_dup) in view_groups.iter() {
         let mine: Vec<&LinkMember> = g
             .members
             .iter()
@@ -1313,6 +1373,8 @@ pub fn overview(client_key: &str) -> Value {
             "canCopy": alive_count >= 1,
             "missingAccounts": missing_accounts,
             "missingCount": missing_accounts.len(),
+            // `dup` = 同标题自动聚类（尚未登记成正式关联组）；「以此为准」会先登记。
+            "cluster": if *is_dup { "dup" } else { "link" },
             "members": members,
         }));
     }
@@ -1545,26 +1607,19 @@ pub fn unlink_group(group_id: &str) -> Result<Value, String> {
 ///    没有方向性，谁先谁后不影响任何判据（`source` 只用于显示「源副本」列）。
 /// 3. 找不到这条成员就报错，**不静默成功**：否则界面会以为已经拆掉了。
 pub fn unlink_member(group_id: &str, uid: &str, client_key: &str) -> Result<Value, String> {
-    let mut store = load_links()?;
-    if !store.groups.iter().any(|g| g.id == group_id) {
-        return Err(format!("没有找到关联组 {group_id}"));
-    }
-    let (left, removed_group) = unlink_member_in(&mut store, group_id, uid, client_key)
-        .ok_or_else(|| {
-            format!("这个账号（{uid}）不在该关联组里（可能已经被拆掉了，刷新看看）")
-        })?;
-    save_links(&store)?;
+    let r = unlink_members(client_key, group_id, &[uid.to_string()])?;
     Ok(json!({
         "ok": true,
         "groupId": group_id,
         "uid": uid,
-        "remainingMembers": left,
-        "groupRemoved": removed_group,
+        "remainingMembers": r["remaining"],
+        "groupRemoved": r["groupDeleted"],
     }))
 }
 
 /// [`unlink_member`] 的**纯逻辑**：在内存里的 store 上拆一个成员，返回
 /// `(剩下的成员数, 整组是否被删掉)`。抽出来是为了能单测钉住「剩不到 2 份就整组删」。
+#[allow(dead_code)]
 fn unlink_member_in(store: &mut LinkStore, group_id: &str, uid: &str, client_key: &str) -> Option<(usize, bool)> {
     let idx = store.groups.iter().position(|g| g.id == group_id)?;
     let before = store.groups[idx].members.len();
@@ -1583,6 +1638,1170 @@ fn unlink_member_in(store: &mut LinkStore, group_id: &str, uid: &str, client_key
 }
 
 // ---------------------------------------------------------------------------
+// 同标题副本自动聚类（与 WorkBuddy 的 `dup:` 组同构）
+// ---------------------------------------------------------------------------
+
+/// 会话是不是「TRAE 宝 / 个人助理」会话。
+///
+/// 每个账号天生自带一份，标题与条数可能完全相同 —— 不能按同标题当成
+/// 「同一段对话的副本」去聚类或自动复制（见 `switch_plan` 里的同款说明）。
+pub fn assistant_session_ids(client_key: &str) -> HashSet<String> {
+    let mut set = HashSet::new();
+    if let Ok(conn) = crate::modules::trae_export::open_decrypted(client_key) {
+        let q = "SELECT s.session_id FROM chat_session s \
+                 LEFT JOIN project p ON s.project_id = p.project_id \
+                 WHERE ifnull(s.deleted_at, 0) = 0 \
+                   AND (COALESCE(s.session_type, '') = 'assistant_chat' \
+                        OR COALESCE(p.project_kind, '') = 'global_assistant')";
+        if let Ok(mut stmt) = conn.prepare(q) {
+            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                for sid in rows.flatten() {
+                    set.insert(sid);
+                }
+            }
+        }
+    }
+    set
+}
+
+/// 本地时间串（`YYYY-MM-DD HH:MM:SS`）→ 毫秒时间戳；解析失败返回 0。
+fn local_ms(ts: &str) -> i64 {
+    chrono::NaiveDateTime::parse_from_str(ts.trim(), "%Y-%m-%d %H:%M:%S")
+        .ok()
+        .and_then(|n| n.and_local_timezone(chrono::Local).single())
+        .map(|d| d.timestamp_millis())
+        .unwrap_or(0)
+}
+
+/// 把「同标题、尚未入组」的跨账号副本按标题聚成 `dup:<标题>` 组。
+///
+/// 与 WorkBuddy 的 dup 聚类同一口径：
+/// - 标题为空的不聚（`Untitled Task` 一抓一大把，按标题匹配必错）；
+/// - 已在正式关联组里 / 已被用户拆开（`is_split`）的跳过；
+/// - 同一个账号同一标题最多取最新的那一份（避免一个账号两份副本被画成两个成员）；
+/// - 只保留至少涉及两个账号的簇（单账号的同标题副本没有「跨账号关联」价值）。
+///
+/// 纯函数：`is_split` 与 `assistant` 由调用方注入，便于单测。
+fn cluster_dup_sessions(
+    client_key: &str,
+    all: &[SessionInfo],
+    used_sids: &HashSet<String>,
+    assistant: &HashSet<String>,
+    is_split: &dyn Fn(&str, &str) -> bool,
+) -> Vec<LinkGroup> {
+    let mut by_title: BTreeMap<String, HashMap<String, &SessionInfo>> = BTreeMap::new();
+    for s in all {
+        let title = s.title.trim();
+        if title.is_empty() || s.owner_uid.trim().is_empty() {
+            continue;
+        }
+        if used_sids.contains(&s.id) || assistant.contains(&s.id) || is_split(&s.owner_uid, &s.id) {
+            continue;
+        }
+        let per_uid = by_title.entry(title.to_string()).or_default();
+        let better = per_uid
+            .get(&s.owner_uid)
+            .map(|old| s.updated > old.updated)
+            .unwrap_or(true);
+        if better {
+            per_uid.insert(s.owner_uid.clone(), s);
+        }
+    }
+    let mut out: Vec<LinkGroup> = Vec::new();
+    for (title, per_uid) in by_title {
+        if per_uid.len() < 2 {
+            continue;
+        }
+        let mut list: Vec<&SessionInfo> = per_uid.into_values().collect();
+        // 最新在前；第 0 个当规范 source（`linked_at` 最小），与 overview 的
+        // `canonicalUid` 口径一致。
+        list.sort_by(|a, b| b.updated.cmp(&a.updated).then(a.id.cmp(&b.id)));
+        let members = list
+            .iter()
+            .enumerate()
+            .map(|(i, s)| LinkMember {
+                client_key: client_key.to_string(),
+                uid: s.owner_uid.clone(),
+                session_id: s.id.clone(),
+                linked_at: i as i64,
+            })
+            .collect();
+        out.push(LinkGroup {
+            id: format!("dup:{title}"),
+            created_at: 0,
+            members,
+        });
+    }
+    let stamp = |g: &LinkGroup| -> String {
+        g.members
+            .first()
+            .and_then(|m| all.iter().find(|s| s.id == m.session_id))
+            .map(|s| s.updated.clone())
+            .unwrap_or_default()
+    };
+    out.sort_by(|a, b| stamp(b).cmp(&stamp(a)));
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 一键互通（全账号同步）—— 对齐 WorkBuddy 的 `link_all` / `link_all_preview`
+// ---------------------------------------------------------------------------
+
+/// 互通的可用账号：本客户端账号库里能解析出真实 uid 的账号；不足 2 个时
+/// 退回「会话库里出现过归属的 uid」（至少不让功能被说成不可用）。
+fn usable_accounts(client_key: &str, all: &[SessionInfo]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for id in crate::modules::trae_vault::list_vault_accounts(client_key) {
+        let Some(uid) = crate::modules::trae_vault::uid_of_account(client_key, &id) else {
+            continue;
+        };
+        let uid = canonical_uid(client_key, uid.trim());
+        if uid.is_empty() || out.iter().any(|(u, _)| *u == uid) {
+            continue;
+        }
+        let label = crate::modules::trae_vault::account_label(client_key, &uid);
+        out.push((uid, label));
+    }
+    if out.len() < 2 {
+        for s in all {
+            let uid = s.owner_uid.trim();
+            if uid.is_empty() || out.iter().any(|(u, _)| u == uid) {
+                continue;
+            }
+            out.push((uid.to_string(), s.owner_label.clone()));
+        }
+    }
+    out.sort_by(|a, b| a.1.cmp(&b.1));
+    out
+}
+
+/// 一键互通的选项（对应 WorkBuddy 的 `LinkOptions`，按 Trae 的实际能力裁剪）。
+#[derive(Debug, Clone)]
+pub struct LinkAllOptions {
+    /// 客户端正在运行就拒绝（界面入口 `true`；切号自动同步 `false`，那时已退出）。
+    pub require_closed: bool,
+    /// 是否复制缺失副本。`false` = 只登记已有副本（0 字节、不碰会话库）。
+    pub copy_missing: bool,
+    /// 只复制这个时刻之后**创建**的会话（毫秒；0 = 不限制）。切号自动同步用它做增量。
+    pub since: i64,
+    /// 只处理这些源会话 id（`None` = 不限制）。
+    pub only_sessions: Option<Vec<String>>,
+    /// 只同步到这个账号（`None` = 所有可用账号）。
+    pub target_uid: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LinkPlanItem {
+    source_uid: String,
+    source_sid: String,
+    target_uid: String,
+    target_sid: String,
+}
+
+#[derive(Debug, Default)]
+struct LinkPlan {
+    copies: Vec<LinkPlanItem>,
+    adopts: Vec<LinkPlanItem>,
+    no_body: usize,
+    no_title: usize,
+    already_there: usize,
+}
+
+/// 规划「谁复制给谁、谁只需登记」—— 纯逻辑（不碰磁盘），便于单测。
+///
+/// - 已在关联组里的成员不会再复制（`existing` 按**存活成员**算，失效成员会被重新补）；
+/// - 目标账号已有同标题 + 同消息条数的副本 → 只登记（`adopt`），不复制；
+/// - 该副本已属于别的关联组 → 不抢（`already_there`），避免一个会话挂两个组；
+/// - TRAE 宝（个人助理）一类的会话：每个账号自带一份，**只跟目标账号自己那份登记**，
+///   绝不复制出第二份；
+/// - 无正文（`messages <= 0`）的会话复制过去也是空壳，跳过并计数。
+fn plan_links(
+    client_key: &str,
+    alive: &[&SessionInfo],
+    uids: &[String],
+    store: &LinkStore,
+    assistant: &HashSet<String>,
+    since: i64,
+    only: Option<&HashSet<String>>,
+) -> LinkPlan {
+    let alive_keys: HashSet<(String, String)> = alive
+        .iter()
+        .map(|s| (s.owner_uid.clone(), s.id.clone()))
+        .collect();
+    let mut group_of_member: HashMap<(String, String), String> = HashMap::new();
+    let mut live_uids: HashMap<String, HashSet<String>> = HashMap::new();
+    for g in &store.groups {
+        for m in g.members.iter().filter(|m| m.client_key == client_key) {
+            let uid = canonical_uid(client_key, &m.uid);
+            group_of_member.insert((uid.clone(), m.session_id.clone()), g.id.clone());
+            if alive_keys.contains(&(uid.clone(), m.session_id.clone())) {
+                live_uids.entry(g.id.clone()).or_default().insert(uid);
+            }
+        }
+    }
+
+    let mut plan = LinkPlan::default();
+    let mut consumed: HashSet<(String, String)> = HashSet::new();
+    let mut handled_groups: HashSet<String> = HashSet::new();
+
+    for s in alive {
+        if let Some(sel) = only {
+            if !sel.contains(&s.id) {
+                continue;
+            }
+        }
+        if s.owner_uid.trim().is_empty() {
+            continue;
+        }
+        if consumed.contains(&(s.owner_uid.clone(), s.id.clone())) {
+            continue;
+        }
+        let group_id = group_of_member
+            .get(&(s.owner_uid.clone(), s.id.clone()))
+            .cloned();
+        if let Some(gid) = &group_id {
+            if !handled_groups.insert(gid.clone()) {
+                continue;
+            }
+        }
+        let existing: HashSet<String> = group_id
+            .as_ref()
+            .and_then(|g| live_uids.get(g))
+            .cloned()
+            .unwrap_or_default();
+
+        if assistant.contains(&s.id) {
+            // 每个账号一份助理会话：只登记已有副本，不复制。
+            for u in uids {
+                if *u == s.owner_uid || existing.contains(u) {
+                    continue;
+                }
+                let Some(t) = alive
+                    .iter()
+                    .filter(|o| {
+                        o.owner_uid == *u && o.id != s.id && assistant.contains(&o.id)
+                    })
+                    .max_by(|a, b| a.updated.cmp(&b.updated))
+                else {
+                    continue;
+                };
+                if group_of_member.contains_key(&(u.clone(), t.id.clone())) {
+                    plan.already_there += 1;
+                    continue;
+                }
+                consumed.insert((u.clone(), t.id.clone()));
+                plan.adopts.push(LinkPlanItem {
+                    source_uid: s.owner_uid.clone(),
+                    source_sid: s.id.clone(),
+                    target_uid: u.clone(),
+                    target_sid: t.id.clone(),
+                });
+            }
+            continue;
+        }
+
+        if s.title.trim().is_empty() {
+            // 空标题无法判断「是不是同一段对话」，一键互通不搬（否则两端互相复制，
+            // 每个账号会多出两份几乎一样的无名会话）。需要时走「复制」页手动选。
+            plan.no_title += 1;
+            continue;
+        }
+        if s.messages <= 0 {
+            plan.no_body += 1;
+            continue;
+        }
+
+        for u in uids {
+            if *u == s.owner_uid || existing.contains(u) {
+                continue;
+            }
+            let twin = if !s.title.trim().is_empty() {
+                alive.iter().find(|o| {
+                    o.owner_uid == *u
+                        && o.id != s.id
+                        && o.messages == s.messages
+                        && o.messages > 0
+                        && !assistant.contains(&o.id)
+                        && o.title == s.title
+                })
+            } else {
+                None
+            };
+            if let Some(t) = twin {
+                if group_of_member.contains_key(&(u.clone(), t.id.clone())) {
+                    plan.already_there += 1;
+                    continue;
+                }
+                consumed.insert((u.clone(), t.id.clone()));
+                plan.adopts.push(LinkPlanItem {
+                    source_uid: s.owner_uid.clone(),
+                    source_sid: s.id.clone(),
+                    target_uid: u.clone(),
+                    target_sid: t.id.clone(),
+                });
+                continue;
+            }
+            if since > 0 && local_ms(&s.created) <= since {
+                continue;
+            }
+            plan.copies.push(LinkPlanItem {
+                source_uid: s.owner_uid.clone(),
+                source_sid: s.id.clone(),
+                target_uid: u.clone(),
+                target_sid: String::new(),
+            });
+        }
+    }
+    plan
+}
+
+fn by_target_counts(
+    client_key: &str,
+    uids: &[String],
+    copies: &[LinkPlanItem],
+) -> (Vec<Value>, Vec<Value>) {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for c in copies {
+        *counts.entry(c.target_uid.clone()).or_insert(0) += 1;
+    }
+    let mut by_target: Vec<Value> = Vec::new();
+    let mut target_accounts: Vec<Value> = Vec::new();
+    for u in uids {
+        let label = crate::modules::trae_vault::account_label(client_key, u);
+        target_accounts.push(json!({ "uid": u, "label": label }));
+        if let Some(n) = counts.remove(u) {
+            by_target.push(json!({ "uid": u, "label": label, "count": n }));
+        }
+    }
+    (by_target, target_accounts)
+}
+
+/// 一键互通的只读预览：与 [`link_all`] 共用规划逻辑，数字不可能对不上。
+pub fn link_all_preview(client_key: &str) -> Value {
+    let Some(client) = crate::modules::trae_discover::get_client(client_key) else {
+        return json!({ "ok": false, "error": format!("未知客户端：{client_key}") });
+    };
+    if let Err(e) = crate::modules::trae_export::ensure_decrypted(client_key, None) {
+        return json!({ "ok": false, "error": format!("会话快照刷新失败：{e}") });
+    }
+    let all = match crate::modules::trae_export::list_sessions(client_key) {
+        Ok(v) => v,
+        Err(e) => return json!({ "ok": false, "error": e }),
+    };
+    let accounts = usable_accounts(client_key, &all);
+    let uids: Vec<String> = accounts.iter().map(|(u, _)| u.clone()).collect();
+    if uids.len() < 2 {
+        return json!({
+            "ok": true,
+            "accounts": accounts.iter().map(|(u,l)| json!({"uid":u,"label":l})).collect::<Vec<_>>(),
+            "planned": 0,
+            "adopted": 0,
+            "reason": "只有一个账号，没有可互通的对方",
+            "clientRunning": is_running_own(client),
+        });
+    }
+    let mut alive: Vec<&SessionInfo> = all.iter().filter(|s| !s.owner_uid.is_empty()).collect();
+    alive.sort_by(|a, b| b.updated.cmp(&a.updated));
+    let store = match load_links() {
+        Ok(s) => s,
+        Err(e) => return json!({ "ok": false, "error": e }),
+    };
+    let assistant = assistant_session_ids(client_key);
+    let plan = plan_links(client_key, &alive, &uids, &store, &assistant, 0, None);
+    let (by_target, target_accounts) = by_target_counts(client_key, &uids, &plan.copies);
+    json!({
+        "ok": true,
+        "accounts": target_accounts,
+        "planned": plan.copies.len(),
+        "adopted": plan.adopts.len(),
+        "noBody": plan.no_body,
+        "noTitle": plan.no_title,
+        "alreadyThere": plan.already_there,
+        "byTarget": by_target,
+        "clientRunning": is_running_own(client),
+    })
+}
+
+/// 一键互通：把每个存活会话补齐到其它所有账号，并登记成关联组。
+///
+/// `already_stopped`：调用方（切号流程）已经结束客户端，且负责之后拉起 ——
+/// 这里不 stop、不 launch。否则本函数负责「客户端没跑就直接写；在跑就结束它、
+/// 写完再拉起来」（写库必须在客户端退出时进行）。
+///
+/// 每个目标账号一次写库（`import_sessions_ex` 一次处理该目标全部会话），
+/// 避免逐会话重启客户端。任一步失败都如实回报到 `targets[]`，不假装全部成功。
+pub fn link_all(
+    client_key: &str,
+    opt: LinkAllOptions,
+    already_stopped: bool,
+    on_log: Option<&dyn Fn(&str)>,
+) -> Result<Value, String> {
+    let log = |m: &str| {
+        if let Some(f) = on_log {
+            f(m);
+        }
+    };
+    let Some(client) = crate::modules::trae_discover::get_client(client_key) else {
+        return Err(format!("未知客户端：{client_key}"));
+    };
+    if opt.require_closed && is_running_own(client) {
+        return Err("Trae 正在运行，一键互通要写会话库。请先退出 Trae 再操作（用本工具切号时会自动关它）".into());
+    }
+    if let Err(e) = crate::modules::trae_export::ensure_decrypted(client_key, None) {
+        return Err(format!("会话快照刷新失败，已中止：{e}"));
+    }
+    let all = crate::modules::trae_export::list_sessions(client_key)?;
+    let accounts = usable_accounts(client_key, &all);
+    let mut uids: Vec<String> = accounts.iter().map(|(u, _)| u.clone()).collect();
+    if let Some(t) = &opt.target_uid {
+        let t = canonical_uid(client_key, t.trim());
+        uids.retain(|u| *u == t);
+        if uids.is_empty() {
+            return Ok(json!({
+                "ok": true, "mode": "adoptOnly", "notNeeded": true,
+                "reason": "目标账号不在可用账号列表里（可能已禁用或未建档）",
+                "accounts": accounts.iter().map(|(u,l)| json!({"uid":u,"label":l})).collect::<Vec<_>>(),
+                "copied": 0, "adopted": 0, "planned": 0,
+            }));
+        }
+    }
+    if uids.len() < 2 && opt.target_uid.is_none() {
+        return Ok(json!({
+            "ok": true, "mode": "adoptOnly", "notNeeded": true,
+            "reason": "只有一个账号，没有可互通的对方",
+            "accounts": accounts.iter().map(|(u,l)| json!({"uid":u,"label":l})).collect::<Vec<_>>(),
+            "copied": 0, "adopted": 0, "planned": 0,
+        }));
+    }
+    let mut alive: Vec<&SessionInfo> = all.iter().filter(|s| !s.owner_uid.is_empty()).collect();
+    alive.sort_by(|a, b| b.updated.cmp(&a.updated));
+    let mut store = load_links()?;
+    let assistant = assistant_session_ids(client_key);
+    let only: Option<HashSet<String>> = opt
+        .only_sessions
+        .as_ref()
+        .map(|v| v.iter().cloned().collect());
+    let mut plan = plan_links(
+        client_key,
+        &alive,
+        &uids,
+        &store,
+        &assistant,
+        opt.since,
+        only.as_ref(),
+    );
+    if !opt.copy_missing {
+        plan.copies.clear();
+    }
+    let mode = if !opt.copy_missing {
+        "adoptOnly"
+    } else if opt.since > 0 {
+        "incremental"
+    } else {
+        "copy"
+    };
+    let (_, target_accounts) = by_target_counts(client_key, &uids, &plan.copies);
+    let planned = plan.copies.len();
+    let adopted = plan.adopts.len();
+
+    if planned == 0 {
+        if !plan.adopts.is_empty() {
+            let now = crate::modules::config::now_ms();
+            for a in &plan.adopts {
+                upsert_group(
+                    &mut store,
+                    client_key,
+                    &a.source_uid,
+                    &a.source_sid,
+                    &a.target_uid,
+                    &a.target_sid,
+                    now,
+                );
+            }
+            save_links(&store)?;
+        }
+        return Ok(json!({
+            "ok": true,
+            "mode": mode,
+            "notNeeded": plan.adopts.is_empty(),
+            "copied": 0,
+            "adopted": adopted,
+            "planned": 0,
+            "accounts": target_accounts,
+            "noBody": plan.no_body,
+            "noTitle": plan.no_title,
+            "alreadyThere": plan.already_there,
+            "reason": if plan.adopts.is_empty() {
+                if !opt.copy_missing {
+                    "没有发现「同一段对话在两处各有一份」的副本，无需登记".to_string()
+                } else if opt.since > 0 {
+                    "没有需要同步的新会话（自动同步只搬新产生的会话）".to_string()
+                } else {
+                    "所有会话都已在各账号之间关联，没有需要补的".to_string()
+                }
+            } else {
+                format!("已登记 {adopted} 组关联，未复制新副本")
+            },
+            "storePath": links_store_path(),
+        }));
+    }
+
+    // 写库前：不在 already_stopped 流程里就由本函数负责结束客户端；关过就开回来。
+    let mut stopped_by_us = false;
+    if !already_stopped {
+        match stop_for_maintenance(client, 20_000) {
+            Ok(MaintenanceStop::Stopped(_)) => stopped_by_us = true,
+            Ok(MaintenanceStop::NotRunning) | Ok(MaintenanceStop::NoOwnProgram) => {}
+            Err(e) => return Err(format!("未能退出目标客户端，无法写库：{e}")),
+        }
+    }
+
+    // 按目标账号分组；**所有目标共享一次写库周期**（一次整库解密 / 一次增量回写 /
+    // 一次备份 / 一次替换）。Trae 各账号共用同一个库文件，早前逐目标循环调
+    // `import_sessions_ex` 时 N 个目标就是 N 次全库重活（每次解密 8 万页 / 300 MB 级），
+    // 是一键互通慢的主因。
+    let mut per_target: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for c in &plan.copies {
+        per_target
+            .entry(c.target_uid.clone())
+            .or_default()
+            .push(c.source_sid.clone());
+    }
+    let target_list: Vec<(String, Vec<String>)> = per_target.into_iter().collect();
+    let body = (|| -> Result<Value, String> {
+        let requested_total: usize = target_list.iter().map(|(_, s)| s.len()).sum();
+        log(&format!(
+            "{} 个目标账号共 {} 个会话副本，合并为一次写库周期…",
+            target_list.len(),
+            requested_total
+        ));
+        let (targets, total_copied, failed_count, mut errors) =
+            match crate::modules::trae_import::import_sessions_multi_targets(
+                client_key,
+                client_key,
+                &target_list,
+                on_log,
+                true, // 客户端已结束（这里负责或切号流程负责），import 只管写库
+            ) {
+                Ok(v) => {
+                    let copied =
+                        v.get("verified_sessions").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    let t = v.get("targets").cloned().unwrap_or_else(|| json!([]));
+                    (t, copied, 0usize, Vec::new())
+                }
+                Err(e) => {
+                    // 整体失败：失败即整库未动（复制阶段就中止，原库未改写），
+                    // 各目标组按失败口径如实回报。
+                    let t: Vec<Value> = target_list
+                        .iter()
+                        .map(|(uid, sids)| {
+                            json!({
+                                "targetUid": uid,
+                                "label": crate::modules::trae_vault::account_label(client_key, uid),
+                                "ok": false,
+                                "count": 0,
+                                "requested": sids.len(),
+                                "error": e,
+                            })
+                        })
+                        .collect();
+                    let n = target_list.len();
+                    (json!(t), 0usize, n, vec![e.clone()])
+                }
+            };
+        // import 内部已经写了关联记录，这里**重新读**再补登记 adopt，避免用旧内存覆盖它。
+        let mut after = load_links().unwrap_or(store.clone());
+        if !plan.adopts.is_empty() {
+            let now = crate::modules::config::now_ms();
+            for a in &plan.adopts {
+                upsert_group(
+                    &mut after,
+                    client_key,
+                    &a.source_uid,
+                    &a.source_sid,
+                    &a.target_uid,
+                    &a.target_sid,
+                    now,
+                );
+            }
+            if let Err(e) = save_links(&after) {
+                errors.push(format!("已复制但登记已有副本失败：{e}"));
+            }
+        }
+        let copy_items: Vec<LinkPlanItem> = target_list
+            .iter()
+            .flat_map(|(u, sids)| {
+                sids.iter().map(move |sid| LinkPlanItem {
+                    source_uid: String::new(),
+                    source_sid: sid.clone(),
+                    target_uid: u.clone(),
+                    target_sid: String::new(),
+                })
+            })
+            .collect();
+        let (by_target, _) = by_target_counts(
+            client_key,
+            &target_list.iter().map(|(u, _)| u.clone()).collect::<Vec<_>>(),
+            &copy_items,
+        );
+        let ok = failed_count == 0;
+        Ok(json!({
+            "ok": ok,
+            "mode": mode,
+            "copied": total_copied,
+            "adopted": adopted,
+            "planned": planned,
+            "accounts": target_accounts,
+            "targets": targets,
+            "failedCount": failed_count,
+            "byTarget": by_target,
+            "noBody": plan.no_body,
+            "noTitle": plan.no_title,
+            "alreadyThere": plan.already_there,
+            "reason": if failed_count > 0 {
+                errors.join("；")
+            } else {
+                format!("已复制 {total_copied} 份副本、登记 {adopted} 组已有副本")
+            },
+            "storePath": links_store_path(),
+        }))
+    })();
+
+    let relaunched = if stopped_by_us {
+        match launch(client_key) {
+            Ok(_) => true,
+            Err(e) => {
+                log(&format!("自动重启客户端失败：{e}"));
+                false
+            }
+        }
+    } else {
+        false
+    };
+    let mut out = body?;
+    if let Some(o) = out.as_object_mut() {
+        o.insert("relaunched".into(), json!(relaunched));
+        if stopped_by_us && !relaunched {
+            o.insert("restartError".into(), json!("自动重启客户端失败，请手动打开 Trae"));
+        }
+    }
+    Ok(out)
+}
+
+/// 关联会话页「新增关联会话」的候选：还没进任何关联组（含同标题聚类组）的会话。
+pub fn group_candidates(client_key: &str) -> Value {
+    let Some(client) = crate::modules::trae_discover::get_client(client_key) else {
+        return json!({ "ok": false, "error": format!("未知客户端：{client_key}") });
+    };
+    if let Err(e) = crate::modules::trae_export::ensure_decrypted(client_key, None) {
+        return json!({ "ok": false, "error": format!("会话快照刷新失败：{e}") });
+    }
+    let all = match crate::modules::trae_export::list_sessions(client_key) {
+        Ok(v) => v,
+        Err(e) => return json!({ "ok": false, "error": e }),
+    };
+    let store = match load_links() {
+        Ok(s) => s,
+        Err(e) => return json!({ "ok": false, "error": e }),
+    };
+    let assistant = assistant_session_ids(client_key);
+    let mut used: HashSet<String> = store
+        .groups
+        .iter()
+        .flat_map(|g| g.members.iter())
+        .filter(|m| m.client_key == client_key)
+        .map(|m| m.session_id.clone())
+        .collect();
+    let is_split = |uid: &str, sid: &str| -> bool {
+        store.splits.iter().any(|sp| {
+            sp.client_key == client_key
+                && sp.session_id == sid
+                && (sp.uid == uid || canonical_uid(client_key, &sp.uid) == uid)
+        })
+    };
+    for g in cluster_dup_sessions(client_key, &all, &used, &assistant, &is_split) {
+        for m in g.members {
+            used.insert(m.session_id);
+        }
+    }
+    let items: Vec<Value> = all
+        .iter()
+        .filter(|s| {
+            !s.owner_uid.is_empty()
+                && s.messages > 0
+                && !assistant.contains(&s.id)
+                && !used.contains(&s.id)
+        })
+        .take(300)
+        .map(|s| {
+            json!({
+                "sessionId": s.id,
+                "uid": s.owner_uid,
+                "accountName": s.owner_label,
+                "title": s.title,
+                "project": s.workspace,
+                "updatedAt": s.updated,
+            })
+        })
+        .collect();
+    let accounts: Vec<Value> = usable_accounts(client_key, &all)
+        .into_iter()
+        .map(|(u, l)| json!({ "uid": u, "label": l }))
+        .collect();
+    json!({
+        "ok": true,
+        "items": items,
+        "accounts": accounts,
+        "clientRunning": is_running_own(client),
+    })
+}
+
+/// 把一段还没关联的会话复制给目标账号（复制后自动进同一个关联组）。
+///
+/// 目标账号已有同标题同条数副本时**只登记**（不复制第二份）。
+pub fn link_session(
+    client_key: &str,
+    session_id: &str,
+    target_uid: &str,
+) -> Result<Value, String> {
+    let session_id = session_id.trim();
+    let target_uid = canonical_uid(client_key, target_uid.trim());
+    if session_id.is_empty() {
+        return Err("没有指定要关联的会话".into());
+    }
+    if target_uid.is_empty() {
+        return Err("没有指定目标账号".into());
+    }
+    if let Err(e) = crate::modules::trae_export::ensure_decrypted(client_key, None) {
+        return Err(format!("会话快照刷新失败：{e}"));
+    }
+    let all = crate::modules::trae_export::list_sessions(client_key)?;
+    let src = all
+        .iter()
+        .find(|s| s.id == session_id && !s.owner_uid.is_empty())
+        .ok_or_else(|| "这个会话已不存在（可能被删除），请刷新".to_string())?;
+    if src.owner_uid == target_uid {
+        return Err("来源账号与目标账号相同，无需关联".into());
+    }
+    let assistant = assistant_session_ids(client_key);
+    if assistant.contains(&src.id) {
+        return Err("个人助理会话每个账号自带一份，不支持手动复制关联".into());
+    }
+    if src.messages <= 0 {
+        return Err("这个会话没有正文，复制过去也是空壳".into());
+    }
+    let store = load_links()?;
+    let target_alive = all.iter().find(|s| {
+        s.owner_uid == target_uid
+            && s.id != src.id
+            && s.messages == src.messages
+            && s.messages > 0
+            && !assistant.contains(&s.id)
+            && !src.title.trim().is_empty()
+            && s.title == src.title
+    });
+    if let Some(t) = target_alive {
+        let in_group = store.groups.iter().any(|g| {
+            g.members.iter().any(|m| {
+                m.client_key == client_key
+                    && m.session_id == t.id
+                    && canonical_uid(client_key, &m.uid) == target_uid
+            })
+        });
+        if in_group {
+            return Err("目标账号已有同标题同内容的副本，且已属于另一个关联组".into());
+        }
+        let gid = register_pair(
+            client_key,
+            &src.owner_uid,
+            &src.id,
+            &target_uid,
+            &t.id,
+        )?;
+        return Ok(json!({
+            "ok": true,
+            "adopted": 1,
+            "copied": 0,
+            "linked": 1,
+            "groupId": gid,
+            "groupKey": format!("link:{gid}"),
+            "targetSessionId": t.id,
+            "note": "目标账号已有同内容副本，只登记关联，未复制",
+        }));
+    }
+    // 没有同内容副本：走标准同库复制（会自动登记关联）。import 自己会结束/拉起客户端。
+    let rep = crate::modules::trae_import::import_sessions_ex(
+        client_key,
+        client_key,
+        Some(&target_uid),
+        &[session_id.to_string()],
+        None,
+        false,
+    )?;
+    let gid = load_links()
+        .ok()
+        .and_then(|s| {
+            s.groups.iter().find_map(|g| {
+                let has_src = g.members.iter().any(|m| {
+                    m.client_key == client_key
+                        && m.session_id == session_id
+                        && canonical_uid(client_key, &m.uid) == src.owner_uid
+                });
+                has_src.then(|| g.id.clone())
+            })
+        })
+        .unwrap_or_default();
+    Ok(json!({
+        "ok": true,
+        "adopted": 0,
+        "copied": rep.get("verified_sessions").cloned().unwrap_or(json!(0)),
+        "linked": rep.get("linked").cloned().unwrap_or(json!(0)),
+        "groupId": gid,
+        "groupKey": if gid.is_empty() { String::new() } else { format!("link:{gid}") },
+        "targetSessionId": Value::Null,
+        "relaunched": rep.get("relaunched").cloned().unwrap_or(json!(false)),
+        "targetLabel": rep.get("target_label").cloned().unwrap_or(Value::Null),
+        "note": "已复制副本并登记关联；原会话不受影响",
+    }))
+}
+
+/// 同标题聚类组（`dup:<标题>`）在「以此为准」写库前**登记成正式关联组**，返回新组 id。
+///
+/// 同标题聚类只是视图上的推断、没有关联记录；`sync_group` 按正式组 id 下发，
+/// 所以先物化一组（并把成员从 `splits` 里清出来）。已是正式组 id 时原样返回。
+pub fn materialize_group(client_key: &str, group_key: &str) -> Result<String, String> {
+    if !group_key.starts_with("dup:") {
+        return Ok(group_key.to_string());
+    }
+    if let Err(e) = crate::modules::trae_export::ensure_decrypted(client_key, None) {
+        return Err(format!("会话快照刷新失败：{e}"));
+    }
+    let all = crate::modules::trae_export::list_sessions(client_key)?;
+    let mut store = load_links()?;
+    let assistant = assistant_session_ids(client_key);
+    let used: HashSet<String> = store
+        .groups
+        .iter()
+        .flat_map(|g| g.members.iter())
+        .filter(|m| m.client_key == client_key)
+        .map(|m| m.session_id.clone())
+        .collect();
+    let is_split = |uid: &str, sid: &str| -> bool {
+        store.splits.iter().any(|sp| {
+            sp.client_key == client_key
+                && sp.session_id == sid
+                && (sp.uid == uid || canonical_uid(client_key, &sp.uid) == uid)
+        })
+    };
+    let cluster = cluster_dup_sessions(client_key, &all, &used, &assistant, &is_split)
+        .into_iter()
+        .find(|g| g.id == group_key)
+        .ok_or_else(|| "这个同标题关联组已经不存在（可能已被拆开或登记），请刷新".to_string())?;
+    let now = crate::modules::config::now_ms();
+    let members: Vec<LinkMember> = cluster
+        .members
+        .into_iter()
+        .map(|m| LinkMember {
+            client_key: client_key.to_string(),
+            uid: canonical_uid(client_key, &m.uid),
+            session_id: m.session_id,
+            // 保留「最新在前」的顺序：linked_at 最小的成员当规范 source。
+            linked_at: now + m.linked_at,
+        })
+        .collect();
+    store.splits.retain(|sp| {
+        !(sp.client_key == client_key
+            && members
+                .iter()
+                .any(|m| m.uid == sp.uid && m.session_id == sp.session_id))
+    });
+    let id = uuid::Uuid::new_v4().to_string();
+    store.groups.push(LinkGroup {
+        id: id.clone(),
+        created_at: now,
+        members,
+    });
+    store.version = LINK_STORE_VERSION;
+    save_links(&store)?;
+    Ok(id)
+}
+
+/// 取消关联（支持一次移除多个账号，且支持同标题聚类组 `dup:<标题>`）。
+///
+/// 与 WorkBuddy 的 `unlink_members` 同义：
+/// - 只改关联记录 / 拆分记录，**不动任何会话数据**，不需要关客户端；
+/// - 正式关联组：删成员，剩不到 2 份整组解散；被拆掉的成员记入 `splits`
+///   （否则同标题聚类会把它再次聚回来）；
+/// - 同标题聚类组：没有正式记录可删 ⇒ 给留下的成员补一条正式组（≥2 份时），
+///   并把被拆开的记入 `splits`；不足 2 份时整组散开、所有成员都记入 `splits`。
+pub fn unlink_members(
+    client_key: &str,
+    group_key: &str,
+    uids: &[String],
+) -> Result<Value, String> {
+    let mut store = load_links()?;
+    let now = crate::modules::config::now_ms();
+    let mut want: Vec<String> = Vec::new();
+    for u in uids {
+        let u = u.trim();
+        if !u.is_empty() && !want.iter().any(|x| x == u) {
+            want.push(u.to_string());
+        }
+    }
+    let remove_all = want.is_empty();
+    let matches_want = |uid: &str| -> bool {
+        remove_all || want.iter().any(|w| w == uid || canonical_uid(client_key, w) == uid)
+    };
+
+    let title;
+    let mut group_deleted = false;
+    let removed: Vec<(String, String)>;
+    let keep: Vec<(String, String)>;
+
+    if group_key.starts_with("dup:") {
+        if let Err(e) = crate::modules::trae_export::ensure_decrypted(client_key, None) {
+            return Err(format!("会话快照刷新失败：{e}"));
+        }
+        let all = crate::modules::trae_export::list_sessions(client_key)?;
+        let assistant = assistant_session_ids(client_key);
+        let used: HashSet<String> = store
+            .groups
+            .iter()
+            .flat_map(|g| g.members.iter())
+            .filter(|m| m.client_key == client_key)
+            .map(|m| m.session_id.clone())
+            .collect();
+        let is_split = |uid: &str, sid: &str| -> bool {
+            store.splits.iter().any(|sp| {
+                sp.client_key == client_key
+                    && sp.session_id == sid
+                    && (sp.uid == uid || canonical_uid(client_key, &sp.uid) == uid)
+            })
+        };
+        let cluster = cluster_dup_sessions(client_key, &all, &used, &assistant, &is_split)
+            .into_iter()
+            .find(|g| g.id == group_key)
+            .ok_or_else(|| "这个同标题关联组已经不存在（请刷新）".to_string())?;
+        title = group_key.strip_prefix("dup:").unwrap_or("").to_string();
+        let members: Vec<(String, String)> = cluster
+            .members
+            .iter()
+            .map(|m| (canonical_uid(client_key, &m.uid), m.session_id.clone()))
+            .collect();
+        let mut rem = Vec::new();
+        let mut keep_v = Vec::new();
+        for (u, sid) in members {
+            if matches_want(&u) {
+                rem.push((u, sid));
+            } else {
+                keep_v.push((u, sid));
+            }
+        }
+        if rem.is_empty() {
+            return Err("这些账号本来就不在这个关联组里（请刷新后重试）".into());
+        }
+        removed = rem;
+        keep = keep_v;
+        if keep.len() >= 2 {
+            // 留下的补一条正式关联组，避免下次又变成「同标题聚类」丢掉用户意图。
+            let gid = uuid::Uuid::new_v4().to_string();
+            store.groups.push(LinkGroup {
+                id: gid,
+                created_at: now,
+                members: keep
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (u, sid))| LinkMember {
+                        client_key: client_key.to_string(),
+                        uid: u.clone(),
+                        session_id: sid.clone(),
+                        linked_at: now + i as i64,
+                    })
+                    .collect(),
+            });
+        } else {
+            group_deleted = true;
+        }
+    } else {
+        let idx = store
+            .groups
+            .iter()
+            .position(|g| g.id == group_key)
+            .ok_or_else(|| format!("没有找到关联组 {group_key}"))?;
+        title = String::new();
+        let members: Vec<(String, String)> = store.groups[idx]
+            .members
+            .iter()
+            .filter(|m| m.client_key == client_key)
+            .map(|m| (m.uid.clone(), m.session_id.clone()))
+            .collect();
+        let mut rem = Vec::new();
+        let mut keep_v = Vec::new();
+        for (u, sid) in members {
+            if matches_want(&u) || matches_want(&canonical_uid(client_key, &u)) {
+                rem.push((u, sid));
+            } else {
+                keep_v.push((u, sid));
+            }
+        }
+        if rem.is_empty() {
+            return Err("这些账号本来就不在这个关联组里（请刷新后重试）".into());
+        }
+        let removed_set: HashSet<(String, String)> = rem.iter().cloned().collect();
+        store.groups[idx].members.retain(|m| {
+            !(m.client_key == client_key
+                && removed_set.iter().any(|(u, sid)| {
+                    sid == &m.session_id
+                        && (u == &m.uid || canonical_uid(client_key, &m.uid) == *u)
+                }))
+        });
+        removed = rem;
+        keep = keep_v;
+        if store.groups[idx].members.len() <= 1 {
+            store.groups.remove(idx);
+            group_deleted = true;
+        }
+    }
+
+    // 落盘「已拆开」：被拆掉的成员永远记；整组解散时留下的一并记（这段对话已经散开）。
+    let mut remember: Vec<(String, String)> = removed
+        .iter()
+        .map(|(u, sid)| (canonical_uid(client_key, u), sid.clone()))
+        .collect();
+    if group_deleted {
+        remember.extend(
+            keep.iter()
+                .map(|(u, sid)| (canonical_uid(client_key, u), sid.clone())),
+        );
+    }
+    for (uid, sid) in remember {
+        if !store
+            .splits
+            .iter()
+            .any(|sp| sp.client_key == client_key && sp.uid == uid && sp.session_id == sid)
+        {
+            store.splits.push(LinkSplit {
+                client_key: client_key.to_string(),
+                uid,
+                session_id: sid,
+                at: now,
+            });
+        }
+    }
+    store.version = LINK_STORE_VERSION;
+    save_links(&store)?;
+    Ok(json!({
+        "ok": true,
+        "title": title,
+        "removed": removed.iter().map(|(u, _)| canonical_uid(client_key, u)).collect::<Vec<_>>(),
+        "removedCount": removed.len(),
+        "remaining": keep.len(),
+        "groupDeleted": group_deleted,
+        "note": "只删了关联记录，会话数据一个字节都没动",
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// 多目标复制（对齐 WorkBuddy 的 `copy_sessions_multi`）
+// ---------------------------------------------------------------------------
+
+/// 把同一批会话复制给**多个**目标账号（同客户端同库、每条生成新 id 并登记关联）。
+///
+/// 与 WorkBuddy 的 `copy_sessions_multi` 同义：每个目标独立成败，一个目标失败不
+/// 中断其余；整个过程中客户端只结束一次、结束时只拉起一次（不是每个目标各重启一遍）。
+pub fn copy_multi(
+    client_key: &str,
+    target_uids: &[String],
+    ids: &[String],
+) -> Result<Value, String> {
+    if ids.is_empty() {
+        return Err("没有选择任何会话".into());
+    }
+    let Some(client) = crate::modules::trae_discover::get_client(client_key) else {
+        return Err(format!("未知客户端：{client_key}"));
+    };
+    let mut seen: Vec<String> = Vec::new();
+    for u in target_uids {
+        let u = canonical_uid(client_key, u.trim());
+        if u.is_empty() || seen.iter().any(|x| *x == u) {
+            continue;
+        }
+        seen.push(u);
+    }
+    if seen.is_empty() {
+        return Err("没有选择目标账号".into());
+    }
+    if let Err(e) = crate::modules::trae_export::ensure_decrypted(client_key, None) {
+        return Err(format!("会话快照刷新失败：{e}"));
+    }
+    let mut stopped = false;
+    match stop_for_maintenance(client, 20_000) {
+        Ok(MaintenanceStop::Stopped(_)) => stopped = true,
+        Ok(MaintenanceStop::NotRunning) | Ok(MaintenanceStop::NoOwnProgram) => {}
+        Err(e) => return Err(format!("未能退出目标客户端，无法写库：{e}")),
+    }
+    let body = (|| -> Result<Value, String> {
+        let mut targets: Vec<Value> = Vec::new();
+        let mut ok_count = 0usize;
+        let mut total = 0usize;
+        for uid in &seen {
+            let label = crate::modules::trae_vault::account_label(client_key, uid);
+            match crate::modules::trae_import::import_sessions_ex(
+                client_key,
+                client_key,
+                Some(uid),
+                ids,
+                None,
+                true,
+            ) {
+                Ok(v) => {
+                    let n = v
+                        .get("verified_sessions")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0) as usize;
+                    ok_count += 1;
+                    total += n;
+                    targets.push(json!({
+                        "targetUid": uid,
+                        "label": label,
+                        "ok": true,
+                        "count": n,
+                        "requested": ids.len(),
+                        "linked": v.get("linked").cloned().unwrap_or(json!(0)),
+                    }));
+                }
+                Err(e) => targets.push(json!({
+                    "targetUid": uid,
+                    "label": label,
+                    "ok": false,
+                    "error": e,
+                })),
+            }
+        }
+        Ok(json!({
+            "ok": ok_count > 0,
+            "okCount": ok_count,
+            "targetCount": seen.len(),
+            "count": total,
+            "targets": targets,
+        }))
+    })();
+    let relaunched = if stopped {
+        match launch(client_key) {
+            Ok(_) => true,
+            Err(_) => false,
+        }
+    } else {
+        false
+    };
+    let mut out = body?;
+    if let Some(o) = out.as_object_mut() {
+        o.insert("relaunched".into(), json!(relaunched));
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
 // 测试
 // ---------------------------------------------------------------------------
 
@@ -1594,6 +2813,7 @@ mod tests {
         LinkStore {
             version: LINK_STORE_VERSION,
             groups: Vec::new(),
+            splits: Vec::new(),
         }
     }
 
@@ -2055,5 +3275,209 @@ mod tests {
         assert_eq!(divergence_of(false, false, None, None, None, None), "unknown");
         // 消息数读不到 ⇒ unknown，哪怕两端都活着
         assert_eq!(divergence_of(true, true, None, Some(8), Some(t), Some(t)), "unknown");
+    }
+
+    // -----------------------------------------------------------------------
+    // 一键互通 / 同标题聚类 / 取消关联 的纯逻辑测试
+    // -----------------------------------------------------------------------
+
+    fn si(uid: &str, id: &str, title: &str, messages: i64, updated: &str) -> SessionInfo {
+        SessionInfo {
+            id: id.to_string(),
+            title: title.to_string(),
+            created: "2026-12-01 09:00:00".to_string(),
+            updated: updated.to_string(),
+            turns: 1,
+            messages,
+            owner_uid: uid.to_string(),
+            owner_label: uid.to_string(),
+            workspace: String::new(),
+            workspace_key: String::new(),
+            workspace_path: String::new(),
+            pinned: false,
+            pinned_at: 0,
+        }
+    }
+
+    #[test]
+    fn plan_links_adopts_existing_twin_instead_of_copying() {
+        let a = si("u1", "s1", "同一段对话", 5, "2026-12-02 10:00:00");
+        let b = si("u2", "s2", "同一段对话", 5, "2026-12-01 10:00:00");
+        let alive = vec![&a, &b];
+        let uids = vec!["u1".to_string(), "u2".to_string()];
+        let store = store_with();
+        let plan = plan_links("trae-cn", &alive, &uids, &store, &HashSet::new(), 0, None);
+        assert_eq!(plan.copies.len(), 0, "目标已有同标题同条数副本，不该再复制一份");
+        assert_eq!(plan.adopts.len(), 1, "应当登记成关联组");
+        assert_eq!(plan.adopts[0].source_sid, "s1");
+        assert_eq!(plan.adopts[0].target_sid, "s2");
+    }
+
+    #[test]
+    fn plan_links_blank_titles_never_match_as_twin() {
+        let a = si("u1", "s1", "", 5, "2026-12-02 10:00:00");
+        let b = si("u2", "s2", "", 5, "2026-12-01 10:00:00");
+        let alive = vec![&a, &b];
+        let uids = vec!["u1".to_string(), "u2".to_string()];
+        let plan = plan_links("trae-cn", &alive, &uids, &store_with(), &HashSet::new(), 0, None);
+        assert_eq!(plan.adopts.len(), 0, "空标题绝不能当同内容判据");
+        assert_eq!(plan.copies.len(), 0, "空标题也不进一键互通的复制（避免两端互抄）");
+        assert_eq!(plan.no_title, 2);
+    }
+
+    #[test]
+    fn plan_links_skips_twin_already_in_another_group() {
+        let a = si("u1", "s1", "T", 5, "2026-12-02 10:00:00");
+        let b = si("u2", "s2", "T", 5, "2026-12-01 10:00:00");
+        let c = si("u3", "s3", "其它", 2, "2026-12-01 09:00:00");
+        let mut store = store_with();
+        store.groups.push(LinkGroup {
+            id: "g-other".into(),
+            created_at: 1,
+            members: vec![
+                LinkMember {
+                    client_key: "trae-cn".into(),
+                    uid: "u2".into(),
+                    session_id: "s2".into(),
+                    linked_at: 1,
+                },
+                LinkMember {
+                    client_key: "trae-cn".into(),
+                    uid: "u3".into(),
+                    session_id: "s3".into(),
+                    linked_at: 1,
+                },
+            ],
+        });
+        let alive = vec![&a, &b, &c];
+        let uids = vec!["u1".to_string(), "u2".to_string()];
+        let plan = plan_links("trae-cn", &alive, &uids, &store, &HashSet::new(), 0, None);
+        // s1 不该抢走已经属于别的组的 s2；但 s2 所在组的视角里，s1 是
+        // 「另一账号已有的同内容副本」→ 只登记（adopt）进 s2 所在的组，不复制。
+        assert_eq!(plan.copies.len(), 0);
+        assert_eq!(plan.adopts.len(), 1);
+        assert_eq!(plan.adopts[0].target_uid, "u1");
+        assert_eq!(plan.adopts[0].target_sid, "s1");
+        assert_eq!(plan.already_there, 1);
+    }
+
+    #[test]
+    fn plan_links_skips_existing_live_member() {
+        let a = si("u1", "s1", "T", 5, "2026-12-02 10:00:00");
+        let mut store = store_with();
+        store.groups.push(LinkGroup {
+            id: "g1".into(),
+            created_at: 1,
+            members: vec![
+                LinkMember {
+                    client_key: "trae-cn".into(),
+                    uid: "u1".into(),
+                    session_id: "s1".into(),
+                    linked_at: 1,
+                },
+                LinkMember {
+                    client_key: "trae-cn".into(),
+                    uid: "u2".into(),
+                    session_id: "s2".into(),
+                    linked_at: 1,
+                },
+            ],
+        });
+        // 目标成员还活着（s2 在 all 里）：不需要再补
+        let b = si("u2", "s2", "T", 5, "2026-12-01 10:00:00");
+        let alive = vec![&a, &b];
+        let uids = vec!["u1".to_string(), "u2".to_string()];
+        let plan = plan_links("trae-cn", &alive, &uids, &store, &HashSet::new(), 0, None);
+        assert_eq!(plan.copies.len(), 0);
+        assert_eq!(plan.adopts.len(), 0);
+    }
+
+    #[test]
+    fn plan_links_since_only_copies_new_sessions() {
+        let a = si("u1", "s1", "旧会话", 5, "2026-12-01 10:00:00");
+        let b = si("u1", "s2", "新会话", 5, "2026-12-03 10:00:00");
+        let mut b = b;
+        b.created = "2026-12-03 10:00:00".to_string();
+        let alive = vec![&a, &b];
+        let uids = vec!["u1".to_string(), "u2".to_string()];
+        let since = local_ms("2026-12-02 00:00:00");
+        let plan = plan_links("trae-cn", &alive, &uids, &store_with(), &HashSet::new(), since, None);
+        assert_eq!(plan.copies.len(), 1, "只该复制 since 之后新建的那条");
+        assert_eq!(plan.copies[0].source_sid, "s2");
+    }
+
+    #[test]
+    fn plan_links_assistant_never_copies() {
+        let a = si("u1", "s1", "我的助理", 2, "2026-12-02 10:00:00");
+        let b = si("u2", "s2", "我的助理", 2, "2026-12-01 10:00:00");
+        let c = si("u3", "s3", "我的助理", 2, "2026-12-01 09:00:00");
+        let mut assistant = HashSet::new();
+        assistant.insert("s1".to_string());
+        assistant.insert("s2".to_string());
+        assistant.insert("s3".to_string());
+        let alive = vec![&a, &b, &c];
+        let uids = vec!["u1".to_string(), "u2".to_string(), "u3".to_string()];
+        let plan = plan_links("trae-cn", &alive, &uids, &store_with(), &assistant, 0, None);
+        assert_eq!(plan.copies.len(), 0, "个人助理会话绝不能复制出第二份");
+        assert_eq!(plan.adopts.len(), 2, "每个账号自带的那份只登记关联");
+    }
+
+    #[test]
+    fn cluster_dup_groups_same_title_across_accounts() {
+        let a = si("u1", "s1", "同名对话", 5, "2026-12-02 10:00:00");
+        let b = si("u2", "s2", "同名对话", 3, "2026-12-01 10:00:00");
+        let c = si("u1", "s3", "同名对话", 6, "2026-12-03 10:00:00"); // 同账号更新的一份
+        let d = si("u2", "s4", "", 1, "2026-12-03 10:00:00"); // 空标题不聚
+        let all = vec![a, b, c, d];
+        let groups = cluster_dup_sessions(
+            "trae-cn",
+            &all,
+            &HashSet::new(),
+            &HashSet::new(),
+            &|_, _| false,
+        );
+        assert_eq!(groups.len(), 1, "只有一个跨账号同标题簇");
+        let g = &groups[0];
+        assert_eq!(g.id, "dup:同名对话");
+        assert_eq!(g.members.len(), 2, "同账号同标题只取最新那一份");
+        assert!(g.members.iter().any(|m| m.session_id == "s3"));
+        assert!(g.members.iter().any(|m| m.session_id == "s2"));
+    }
+
+    #[test]
+    fn cluster_dup_respects_used_split_and_assistant() {
+        let a = si("u1", "s1", "T", 5, "2026-12-02 10:00:00");
+        let b = si("u2", "s2", "T", 3, "2026-12-01 10:00:00");
+        let mut used = HashSet::new();
+        used.insert("s1".to_string());
+        // 已在正式关联组的成员不参与 dup 聚类
+        assert!(cluster_dup_sessions("trae-cn", &[a.clone(), b.clone()], &used, &HashSet::new(), &|_, _| false).is_empty());
+        // 已被拆开的成员不参与
+        assert!(cluster_dup_sessions(
+            "trae-cn",
+            &[a.clone(), b.clone()],
+            &HashSet::new(),
+            &HashSet::new(),
+            &|uid, sid| uid == "u1" && sid == "s1"
+        )
+        .is_empty());
+        // 个人助理不参与
+        let mut asst = HashSet::new();
+        asst.insert("s1".to_string());
+        assert!(cluster_dup_sessions("trae-cn", &[a, b], &HashSet::new(), &asst, &|_, _| false).is_empty());
+    }
+
+    #[test]
+    fn link_store_deserializes_without_splits_for_backward_compat() {
+        let old = r#"{"version":1,"groups":[{"id":"g1","createdAt":1,"members":[]}]}"#;
+        let store: LinkStore = serde_json::from_str(old).expect("老文件必须能读");
+        assert!(store.splits.is_empty());
+        assert_eq!(store.groups.len(), 1);
+    }
+
+    #[test]
+    fn copy_multi_rejects_empty_inputs_before_touching_disk() {
+        assert!(copy_multi("trae-cn", &["u1".to_string()], &[]).is_err());
+        assert!(copy_multi("trae-cn", &[], &["s1".to_string()]).is_err());
     }
 }

@@ -1021,6 +1021,23 @@ export default function TraeSwitchPage() {
           description: res.message || undefined,
         });
       }
+      // 「切号自动同步会话」的结果与切号本身分开说：它写库、可能失败，不能被绿色 toast 盖掉。
+      const sl = res.session_link;
+      if (sl) {
+        if ((sl.failedCount ?? 0) > 0) {
+          toast.warning("自动同步会话部分失败", {
+            description: sl.reason || `${sl.failedCount} 个账号写入失败`,
+          });
+        } else if ((sl.copied ?? 0) > 0 || (sl.adopted ?? 0) > 0) {
+          const parts: string[] = [];
+          if ((sl.copied ?? 0) > 0) parts.push(`复制 ${sl.copied} 个副本`);
+          if ((sl.adopted ?? 0) > 0) parts.push(`登记 ${sl.adopted} 组已有副本`);
+          toast.success("已自动同步 Trae 会话", { description: parts.join(" · ") });
+        }
+        if (sl.restartError) {
+          toast.warning("Trae 未能自动重新打开", { description: sl.restartError });
+        }
+      }
       await loadOverview(clientKey);
       // 切完顺带看一眼积分：**过期才刷**（15 分钟窗口内一个请求都不发）。
       // 不能写 `credits.refresh()` —— 那是 `force = true`，等于每次切号都把

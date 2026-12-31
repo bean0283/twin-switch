@@ -1476,6 +1476,16 @@ async fn chat(
         let mut t = trace.clone();
         t.hit(&cand.scope, &cand.key);
         t.failovers = tried - 1;
+        // 故障切换成功 ⇒ 会话改绑**实际服务成功的号**。不改绑的话，粘滞表还指着
+        // 原号：它还在冷却时下一轮又换出去、冷却刚过又弹回来 —— 同一段对话的
+        // 账号在指标里来回跳（2026-12-31 用户反馈「固定账号变来变去」）。
+        // 改绑到刚成功的号最稳：它此刻证明能用。
+        if tried > 1
+            && cand.key != picked.key
+            && crate::modules::gateway_routing::should_bind(routing.policy)
+        {
+            gateway_pool::sticky_bind(&conv, &cand.key);
+        }
         match forward(cand, &bare, &upstream_req, stream_ok, t).await {
             Ok(Upstream::Json(resp)) => {
                 REQUESTS.fetch_add(1, Ordering::Relaxed);
@@ -3209,7 +3219,10 @@ fn trae_split_system_reminders(text: &str) -> (String, String) {
 /// - 普通用户轮 = 末尾连续 user 消息；
 /// - 同轮工具回灌 = 从末尾 tool/function 向上回溯，穿过 assistant(tool_calls) 直到触发本轮的 user；
 /// - 遇无 tool_calls 的已完成 assistant 回复即止（历史轮图片只留占位、不重传）。
-fn trae_flatten_for_agent(messages: &[Value]) -> Result<(String, String, Vec<String>), String> {
+fn trae_flatten_for_agent(
+    messages: &[Value],
+    has_tools: bool,
+) -> Result<(String, String, Vec<String>), String> {
     if messages.is_empty() {
         return Err("messages 不能为空".into());
     }
@@ -3344,8 +3357,27 @@ fn trae_flatten_for_agent(messages: &[Value]) -> Result<(String, String, Vec<Str
     if !seen_non_system || blocks.is_empty() {
         return Err("messages 里没有非 system 消息".into());
     }
+    // 尾部续跑引导：最后一条消息是工具结果时，deepseek 系模型有较高概率「宣布意图但不调工具」
+    // 直接文本收尾（WorkBuddy 会把运行当成结束）。A/B 实测（N=60/组）续工具调用率
+    // 53.3% → 81.7%，Fisher 单侧 p≈0.0008。
+    // 用户新消息后也有同样问题（N=60/组 实测 58.3% → 75.0%，p≈0.04），故带 tools 的请求
+    // 在 user 结尾时也追加引导；无 tools 的纯聊天请求不催调工具。
+    if let Some(last) = messages.last() {
+        let role = role_of(last);
+        if role == "tool" || role == "function" {
+            blocks.push(format!("User: {TRAE_TAIL_GUIDANCE}"));
+        } else if role == "user" && has_tools {
+            blocks.push(format!("User: {TRAE_USER_TAIL_GUIDANCE}"));
+        }
+    }
     Ok((blocks.join("\n\n"), systems.join("\n\n"), images))
 }
+
+/// 工具结果后的尾部续跑引导语（A/B 验证过的原文，勿随意改动）。
+const TRAE_TAIL_GUIDANCE: &str = "（系统提示：以上是刚返回的工具结果。若任务未完成，请立即继续调用下一个工具推进任务，不要只输出文字说明；仅在全部完成后才输出最终答复。）";
+
+/// 用户消息后的尾部续跑引导语（A/B 验证过的原文，勿随意改动）。
+const TRAE_USER_TAIL_GUIDANCE: &str = "（系统提示：若任务未完成，请立即调用工具推进任务，不要只输出文字说明；仅在全部完成后才输出最终答复。）";
 
 // ---------------------------------------------------------------------------
 // agent-v3 图片上传（get_resource_upload_url → PUT(Content-CRC32) → commit）
@@ -3820,7 +3852,12 @@ async fn trae_agent_request(
     let msgs_val = Value::Array(messages.clone());
     let seed = crate::modules::gateway_stream::session_seed(model, &cred.uid, &msgs_val);
     let conv_id = trae_agent_conv_id(&seed);
-    let (prompt, system_prompt, image_urls) = trae_flatten_for_agent(messages)
+    let has_tools = req
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(|a| !a.is_empty())
+        .unwrap_or(false);
+    let (prompt, system_prompt, image_urls) = trae_flatten_for_agent(messages, has_tools)
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("Trae 请求构造失败：{e}")))?;
 
     // 当前活动轮图片：先做格式/大小预检（原子上限），再按账号上传（缓存命中不重传）。
@@ -6209,7 +6246,12 @@ async fn trae_v5_prepare_state(
     if messages.is_empty() {
         return Err((StatusCode::BAD_REQUEST, "messages 不能为空".into()));
     }
-    let (prompt, system, image_urls) = trae_flatten_for_agent(messages)
+    let has_tools = req
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(|a| !a.is_empty())
+        .unwrap_or(false);
+    let (prompt, system, image_urls) = trae_flatten_for_agent(messages, has_tools)
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("Trae 请求构造失败：{e}")))?;
     let image_ids = trae_v5_prepare_images(cred, &image_urls).await?;
     let tools = trae_v5_declared_tools(req);
@@ -6298,8 +6340,14 @@ async fn trae_v5_stream(
 ) -> Result<Upstream, V5FlowError> {
     // 首字探测加强：攒批读到出现正文/工具调用才提交；上游偶发「只回思考就结束」
     // （空流），此时还没向客户端发过字节，换新会话重试一次。
+    // 另外识别「意图式停跑」：带工具的请求只回一小段「我来…/我先…」就 finish=stop，
+    // 同样未向客户端发过字节，换新会话重试一次（见 trae_is_intent_stop）。
+    let has_tools = req
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
     let mut last_err: Option<(StatusCode, String)> = None;
-    for _attempt in 0..2u8 {
+    for attempt in 0..trae_v5_retry_budget(false, true) {
         let state = trae_v5_prepare_state(model, req, cred, 900)
             .await
             .map_err(|(c, m)| V5FlowError::Fail(c, m))?;
@@ -6333,19 +6381,51 @@ async fn trae_v5_stream(
         let mut pending: Vec<Delta> = Vec::new();
         let mut probe_err: Option<String> = None;
         let mut fin: Option<String> = None;
+        let mut content_text = String::new();
+        let mut tool_seen = false;
+        // 探测判定：
+        // - 出现工具调用 → 立即提交；
+        // - 正文超过缓冲上限 → 正常长答复，提交（不再等流结束）；
+        // - 流以 finish=stop 结束且正文是短「宣布意图」→ 不提交，重试；
+        // - 其余（空流/探测期报错）→ 未发字节，重试。
         let committed = loop {
             match reader.next_batch().await {
                 Ok(Some(ds)) => {
                     if let Some(Delta::Finish(r)) = ds.iter().find(|d| matches!(d, Delta::Finish(_))) {
                         fin = Some(r.clone());
                     }
-                    let hit = ds.iter().any(has_payload);
+                    if ds.iter().any(|d| matches!(d, Delta::ToolCall(_))) {
+                        tool_seen = true;
+                    }
+                    for d in &ds {
+                        if let Delta::Content(t) = d {
+                            content_text.push_str(t);
+                        }
+                    }
                     pending.extend(ds);
-                    if hit {
+                    // 第一次判定；重试后的尝试只要有产出就提交（不再按短收尾
+                    // 白名单卡第二次——那是漏判与误杀并存的口径）。
+                    let mut commit = trae_probe_should_commit(
+                        fin.as_deref(),
+                        tool_seen,
+                        &content_text,
+                        has_tools,
+                    );
+                    if !commit
+                        && attempt > 0
+                        && trae_probe_should_commit_after_retry(tool_seen, &content_text)
+                    {
+                        commit = true;
+                    }
+                    if commit {
                         break true;
                     }
+                    if fin.is_some() {
+                        // 已结束但决策为不提交（意图停跑/空流）→ 重试。
+                        break false;
+                    }
                 }
-                Ok(None) => break false,
+                Ok(None) => break !content_text.is_empty(),
                 Err(e) => {
                     probe_err = Some(e);
                     break false;
@@ -6365,12 +6445,22 @@ async fn trae_v5_stream(
             match (&probe_err, fin.as_deref()) {
                 (Some(e), _) => e.clone(),
                 (None, Some("content_filter")) => "Trae v5 回答被上游内容拦截（空流）".to_string(),
-                (None, Some(r)) => format!("Trae v5 空流（finish_reason={r}）"),
+                (None, Some(r)) if !content_text.is_empty() => format!(
+                    "Trae v5 模型只回「宣布意图」文本未调用工具就收尾（finish_reason={r}，已自动重试一次仍如此）"
+                ),
+                (None, Some(r)) => format!(
+                    "Trae v5 空流（finish_reason={r}，本账号已自动重试 {} 次仍如此）",
+                    attempt
+                ),
                 (None, None) => {
                     "Trae v5 返回了事件流，但没有正文也没有工具调用（空流）".to_string()
                 }
             },
         ));
+        // 当前失败形态的重试预算用完就退出（纯空流 4 次、其余 2 次）。
+        if attempt + 1 >= trae_v5_retry_budget(probe_err.is_some(), content_text.is_empty()) {
+            break;
+        }
     }
     let (st, msg) = last_err.unwrap_or((
         StatusCode::BAD_GATEWAY,
@@ -6396,10 +6486,14 @@ async fn trae_agent_forward(
         )
     })?;
     // 2026-12-26 起 v3 持续 403/4011：优先走官方已迁移的 agent-v5 主通道；
-    // 只有端点不存在（404）或模型不在 v5 agent 提供（5900000）才回退 v3。
+    // 端点不存在（404）/模型不在 v5 agent 提供（5900000）/v5 空流耗尽重试时回退 v3。
     match trae_v5_forward(model, req, &cred).await {
         Ok(v) => return Ok(v),
-        Err(V5FlowError::Fail(st, msg)) => return Err((st, msg)),
+        Err(V5FlowError::Fail(st, msg)) => {
+            if !trae_v5_fail_should_fallback_v3(&msg) {
+                return Err((st, msg));
+            }
+        }
         Err(V5FlowError::Fallback) => {}
     }
     let mut last: Option<(StatusCode, String)> = None;
@@ -6476,12 +6570,22 @@ async fn trae_agent_stream(
             "找不到可用的 Trae 登录态（账号可能在 vault 里但解不开）".to_string(),
         )
     })?;
-    // 与 `trae_agent_forward` 同口径：先 v5，仅 404/5900000 回退 v3。
+    // 与 `trae_agent_forward` 同口径：先 v5，404/5900000 回退 v3；v5 **空流**
+    // 耗尽内部重试后同样回退 v3 —— DeepSeek-V4-Pro 实测 v5 空流率 ~90%
+    // （重试换会话也难翻盘），v3 是渲染/采样路径不同的最后兜底。
     match trae_v5_stream(model, req, trace.clone(), &cred).await {
         Ok(up) => return Ok(up),
-        Err(V5FlowError::Fail(st, msg)) => return Err((st, msg)),
         Err(V5FlowError::Fallback) => {}
+        Err(V5FlowError::Fail(st, msg)) => {
+            if !trae_v5_fail_should_fallback_v3(&msg) {
+                return Err((st, msg));
+            }
+        }
     }
+    let has_tools = req
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
     let mut last: Option<(StatusCode, String)> = None;
     for attempt in 0..2u8 {
         let (body, seed) = match trae_agent_request(model, req, &cred).await {
@@ -6501,19 +6605,51 @@ async fn trae_agent_stream(
             .with_tools(req.get("tools").unwrap_or(&Value::Null));
         reader.set_live(trace.live_id);
         // 与 v5 同口径：攒批读到正文/工具调用才提交；空流/探测期报错时
-        // 还没向客户端发过字节，换会话 id 重试一次。
+        // 还没向客户端发过字节，换会话 id 重试一次。「意图式停跑」（带工具的
+        // 请求只回短「宣布意图」文本就 finish=stop）同样重试。
         let mut pending: Vec<Delta> = Vec::new();
         let mut probe_err: Option<String> = None;
+        let mut fin: Option<String> = None;
+        let mut content_text = String::new();
+        let mut tool_seen = false;
         let committed = loop {
             match reader.next_batch().await {
                 Ok(Some(ds)) => {
-                    let hit = ds.iter().any(has_payload);
+                    if let Some(Delta::Finish(r)) = ds.iter().find(|d| matches!(d, Delta::Finish(_))) {
+                        fin = Some(r.clone());
+                    }
+                    if ds.iter().any(|d| matches!(d, Delta::ToolCall(_))) {
+                        tool_seen = true;
+                    }
+                    for d in &ds {
+                        if let Delta::Content(t) = d {
+                            content_text.push_str(t);
+                        }
+                    }
                     pending.extend(ds);
-                    if hit {
+                    // 第一次判定；重试后的尝试只要有产出就提交（不再按短收尾
+                    // 白名单卡第二次——那是漏判与误杀并存的口径）。
+                    let mut commit = trae_probe_should_commit(
+                        fin.as_deref(),
+                        tool_seen,
+                        &content_text,
+                        has_tools,
+                    );
+                    if !commit
+                        && attempt > 0
+                        && trae_probe_should_commit_after_retry(tool_seen, &content_text)
+                    {
+                        commit = true;
+                    }
+                    if commit {
                         break true;
                     }
+                    if fin.is_some() {
+                        // 已结束但决策为不提交（意图停跑/空流）→ 重试。
+                        break false;
+                    }
                 }
-                Ok(None) => break false,
+                Ok(None) => break !content_text.is_empty(),
                 Err(e) => {
                     probe_err = Some(e);
                     break false;
@@ -6531,6 +6667,11 @@ async fn trae_agent_stream(
         trae_agent_rotate_conv(&seed);
         last = Some(match probe_err {
             Some(e) => (StatusCode::BAD_GATEWAY, e),
+            None if !content_text.is_empty() => (
+                StatusCode::BAD_GATEWAY,
+                "Trae agent-v3 模型只回「宣布意图」文本未调用工具就收尾（已自动重试一次仍如此）"
+                    .to_string(),
+            ),
             None => (
                 StatusCode::BAD_GATEWAY,
                 "Trae agent-v3 返回了事件流，但没有正文也没有工具调用".to_string(),
@@ -6606,6 +6747,100 @@ async fn trae_stream(
 /// 只有思考内容不算 —— 但也不当失败（思考说明上游在干活，继续等正文）。
 fn has_payload(d: &Delta) -> bool {
     matches!(d, Delta::Content(_) | Delta::ToolCall(_))
+}
+
+/// 探测期「正文缓冲」上限（字符数）：超过即视为正常长答复，照常提交流式。
+pub const TRAE_INTENT_STOP_MAX_CHARS: usize = 240;
+
+/// 「意图式停跑」判定：请求声明了工具，模型却只回一小段「宣布意图」文本就
+/// `finish=stop`（如「我来深入调查。先查看…」），对智能体循环是死路——客户端
+/// 把它当最终答复收尾，运行就此中断。deepseek 系模型实测有 20~30% 概率这样
+/// 输出（2026-12-30/31 多轮 A/B）。
+///
+/// 2026-12-31 起提交决策（`trae_probe_should_commit`）改为「带工具短收尾一律
+/// 重试」，本函数退居诊断/实验用途（A/B 实验与日志分析仍用白名单口径统计），
+/// 不再参与提交判定。
+#[allow(dead_code)]
+fn trae_is_intent_stop(text: &str) -> bool {
+    const MARKERS: &[&str] = &[
+        "我来", "让我", "我先", "我要先", "我会先", "首先", "接下来我", "我将",
+        "我需要", "现在我来", "先查看", "让我看看", "我看看", "我准备",
+        "Let me", "I'll", "I will", "I'm going", "I am going", "I'm gonna",
+    ];
+    let t = text.trim_start();
+    if t.is_empty() || t.chars().count() > TRAE_INTENT_STOP_MAX_CHARS {
+        return false;
+    }
+    MARKERS.iter().any(|m| t.starts_with(m))
+}
+
+/// v5 探测失败的重试预算（返回**总尝试次数**上限）。
+///
+/// 依据（2026-12-31 线上 metrics，trae:DeepSeek-V4-Pro 会话 `f34ac28f`）：
+/// - Pro 单次尝试空流率 ~90%（外层 4 账号 × 每账号 2 次 = 8 连试仍有 43% 的请求
+///   最终失败），且重试**同 prompt** 行为高度趋同，唯一低成本翻盘手段就是多换
+///   新会话多试几次；
+/// - 纯空流（finish=stop、零正文零工具）：预算 4 次；
+/// - 意图停跑（有短正文）与探测期报错：换会话后行为同样趋同且单次成本更高，
+///   维持 2 次（重试 1 次）。
+fn trae_v5_retry_budget(probe_err: bool, no_content: bool) -> u8 {
+    if !probe_err && no_content {
+        4
+    } else {
+        2
+    }
+}
+
+/// v5 失败是否值得回退 agent-v3 通道兜底：只认「上游空流类」错误。
+///
+/// 流式探测期的错误串是「Trae v5 空流（finish_reason=…）」；非流式聚合路径
+/// 是「Trae 返回了事件流，但没有正文也没有工具调用（…）」。两类都说明 v5
+/// 通道对这个 prompt 放不出内容，换通道是最后的翻盘手段（v3 通道对同一
+/// prompt 的渲染/采样路径不同，实测可解 v5 空流会话）。
+fn trae_v5_fail_should_fallback_v3(msg: &str) -> bool {
+    msg.contains("空流") || msg.contains("没有正文")
+}
+
+/// 探测期提交决策（纯函数，便于单测）：返回 true = 提交给客户端，false =
+/// 还没向客户端发过字节、可以换会话重试。
+///
+/// - 出现工具调用 → 立即提交；
+/// - 流已结束（fin）：**带工具的请求短收尾（≤240 字符）一律重试**。2026-12-31
+///   下午修正设计：原实现按「我来/让我/我先…」意图动词白名单判定停跑，
+///   实测 deepseek 系停跑句式多样（「好的，我先…」「明白了，接下来…」等）
+///   大量漏判 → 客户端「一句就结束」；而白名单也误杀以意图动词开头的合法
+///   简短答复。改为短收尾一律先重试一次（调用方对重试后的结果放宽提交），
+///   宁可多花一次请求也不让智能体运行停在一句宣言上。无工具的纯聊天不受
+///   影响；**零正文空流 → 重试**（2026-12-31 08:32 线上回归：fin 分支曾把
+///   空流也提交，务必保留此判定）；其余正常收尾 → 提交；
+/// - 流未结束：正文超过缓冲上限 → 正常长答复提前提交；否则继续攒批。
+fn trae_probe_should_commit(
+    fin: Option<&str>,
+    tool_seen: bool,
+    content_text: &str,
+    has_tools: bool,
+) -> bool {
+    if tool_seen {
+        return true;
+    }
+    if let Some(r) = fin {
+        if r == "stop"
+            && has_tools
+            && content_text.chars().count() <= TRAE_INTENT_STOP_MAX_CHARS
+        {
+            return false;
+        }
+        return !content_text.is_empty();
+    }
+    content_text.chars().count() > TRAE_INTENT_STOP_MAX_CHARS
+}
+
+/// 重试后的提交放宽（纯函数）：第一次探测被拒后，第二次尝试只要**有产出**
+/// （正文或工具调用）就提交，不再按短收尾白名单卡第二次——白名单判定有漏
+/// 判与误杀两重缺陷，重试的目的是给停跑一次翻盘机会，而不是反复猜。
+/// 零正文零工具的空流仍不提交（走空流重试预算）。
+fn trae_probe_should_commit_after_retry(tool_seen: bool, content_text: &str) -> bool {
+    tool_seen || !content_text.is_empty()
 }
 
 /// `messages[].content` 字符串 → `[{ "type": "text", "text": … }]`。
@@ -7801,7 +8036,7 @@ mod trae_agent_tests {
             json!({"role":"assistant","content":"你好呀"}),
             json!({"role":"user","content":[{"type":"text","text":"再见"}]}),
         ];
-        let (prompt, system, images) = trae_flatten_for_agent(&msgs).unwrap();
+        let (prompt, system, images) = trae_flatten_for_agent(&msgs, false).unwrap();
         assert!(system.contains("你是助手"));
         assert!(prompt.contains("User: 你好"));
         assert!(prompt.contains("Assistant: 你好呀"));
@@ -7817,7 +8052,7 @@ mod trae_agent_tests {
             json!({"role":"assistant","content":"看到了"}),
             json!({"role":"user","content":[{"type":"text","text":"看这张"},{"type":"image_url","image_url":{"url":img}}]}),
         ];
-        let (prompt, _sys, images) = trae_flatten_for_agent(&msgs).unwrap();
+        let (prompt, _sys, images) = trae_flatten_for_agent(&msgs, false).unwrap();
         assert_eq!(images, vec![img.to_string()], "只收集当前活动轮图片");
         assert!(prompt.contains("历史图片"), "历史轮图片只保留占位: {prompt}");
         assert!(prompt.contains("[Image #1]"), "当前轮图片要带编号标记: {prompt}");
@@ -7828,7 +8063,7 @@ mod trae_agent_tests {
             json!({"role":"assistant","content":"","tool_calls":[{"id":"c1","function":{"name":"read","arguments":"{}"}}]}),
             json!({"role":"tool","tool_call_id":"c1","content":"ok"}),
         ];
-        let (_, _, images2) = trae_flatten_for_agent(&msgs2).unwrap();
+        let (_, _, images2) = trae_flatten_for_agent(&msgs2, false).unwrap();
         assert_eq!(images2, vec![img.to_string()]);
     }
 
@@ -7845,7 +8080,7 @@ mod trae_agent_tests {
                 {"type":"text","text":"<user_query>在AI助手中加复制按钮</user_query>"},
             ]}),
         ];
-        let (prompt, system, _images) = trae_flatten_for_agent(&msgs).unwrap();
+        let (prompt, system, _images) = trae_flatten_for_agent(&msgs, false).unwrap();
         assert!(system.contains("你是助手"));
         assert!(system.contains("system-reminder"), "脚手架要进 system: {system}");
         assert!(system.contains("current_time"), "多个提醒块都要进 system");
@@ -7861,11 +8096,119 @@ mod trae_agent_tests {
             json!({"role":"assistant","content":"好"}),
             json!({"role":"user","content":"<system-reminder>\n<broken/>"}),
         ];
-        let (prompt, system, _) = trae_flatten_for_agent(&msgs).unwrap();
+        let (prompt, system, _) = trae_flatten_for_agent(&msgs, false).unwrap();
         assert!(system.contains("<system-reminder>"));
         assert!(!prompt.contains("User: \n"), "不该有空 User 块: {prompt}");
         assert!(prompt.contains("<system-reminder>\n<broken/>"), "未闭合标签留正文: {prompt}");
         assert!(prompt.contains("Assistant: 好"));
+    }
+
+    #[test]
+    fn flatten_appends_tail_guidance_only_after_tool_result() {
+        // 工具结果收尾时追加续跑引导（A/B 实测 53.3%→81.7%）；
+        // user 结尾且带 tools 时追加用户轮引导（58.3%→75.0%）；无 tools 的纯聊天不催。
+        let msgs = vec![
+            json!({"role":"user","content":"查一下"}),
+            json!({"role":"assistant","content":"","tool_calls":[{"id":"c1","function":{"name":"Bash","arguments":"{}"}}]}),
+            json!({"role":"tool","tool_call_id":"c1","content":"ok"}),
+        ];
+        let (prompt, _, _) = trae_flatten_for_agent(&msgs, true).unwrap();
+        assert!(prompt.ends_with(TRAE_TAIL_GUIDANCE), "tool 结尾应带引导: {prompt}");
+
+        let msgs2 = vec![
+            json!({"role":"user","content":"查一下"}),
+            json!({"role":"assistant","content":"好了"}),
+        ];
+        let (prompt2, _, _) = trae_flatten_for_agent(&msgs2, true).unwrap();
+        assert!(!prompt2.contains(TRAE_TAIL_GUIDANCE), "assistant 结尾不该带引导: {prompt2}");
+
+        let msgs3 = vec![json!({"role":"user","content":"查一下"})];
+        let (prompt3, _, _) = trae_flatten_for_agent(&msgs3, true).unwrap();
+        assert!(prompt3.ends_with(TRAE_USER_TAIL_GUIDANCE), "user 结尾+带 tools 应带引导: {prompt3}");
+        let (prompt4, _, _) = trae_flatten_for_agent(&msgs3, false).unwrap();
+        assert!(!prompt4.contains(TRAE_USER_TAIL_GUIDANCE), "无 tools 纯聊天不该带引导: {prompt4}");
+    }
+
+    #[test]
+    fn intent_stop_detector_matches_real_stop_runs() {
+        // 真实停跑样本（2026-12-30/31 实测）：短文本 + 意图动词开头。
+        assert!(trae_is_intent_stop("我来深入调查。先查看最近的日志和 AI 助手核心代码。"));
+        assert!(trae_is_intent_stop("我来查询数据库中 AI 助手的最新会话记录。"));
+        assert!(trae_is_intent_stop("  我先查看最近的会话记录，了解数据结构。"));
+        assert!(trae_is_intent_stop("Let me check the logs first."));
+        assert!(trae_is_intent_stop("让我看看这个问题的具体情况。"));
+        // 正常最终答复不该命中。
+        assert!(!trae_is_intent_stop("已经完成了。最新的会话记录如下：……"));
+        assert!(!trae_is_intent_stop("查询结果为空。"));
+        assert!(!trae_is_intent_stop("好的，任务全部完成，没有发现异常。"));
+        // 超长文本（>240 字符）不命中，避免重试正常长答复。
+        let long_ok: String = "已完成。".repeat(60);
+        assert!(!trae_is_intent_stop(&long_ok));
+        // 空文本不命中。
+        assert!(!trae_is_intent_stop("   "));
+    }
+
+    #[test]
+    fn probe_commit_decision_covers_all_stream_shapes() {
+        let tools = true;
+        // 工具调用：立即提交。
+        assert!(trae_probe_should_commit(None, true, "", tools));
+        assert!(trae_probe_should_commit(Some("tool_calls"), true, "部分文本", tools));
+        // 空流（只回思考就结束，零正文）：必须重试（2026-12-31 线上回归保护）。
+        assert!(!trae_probe_should_commit(Some("stop"), false, "", tools));
+        assert!(!trae_probe_should_commit(Some("length"), false, "", tools));
+        assert!(!trae_probe_should_commit(None, false, "", tools));
+        // 带工具的短收尾：一律重试（2026-12-31 下午设计修正：白名单口径漏判
+        // 「好的，我先…」类停跑、又误杀以意图动词开头的合法短答复）。
+        assert!(!trae_probe_should_commit(
+            Some("stop"),
+            false,
+            "我来深入调查。先查看日志。",
+            tools
+        ));
+        assert!(!trae_probe_should_commit(
+            Some("stop"),
+            false,
+            "好的，我先检查一下配置。",
+            tools
+        ));
+        // 无意图动词的短收尾（合法简短答复）同样先重试一次，由重试后放宽提交兜底。
+        assert!(!trae_probe_should_commit(Some("stop"), false, "已经完成了。", tools));
+        // 正常长答复：提交（无论是否到达 fin）。
+        let long: String = "已完成。".repeat(61);
+        assert!(trae_probe_should_commit(Some("stop"), false, &long, tools));
+        assert!(trae_probe_should_commit(None, false, &long, tools));
+        // 恰好等于上限（240 字符）未结束时不提前提交，继续攒批等 fin。
+        let edge: String = "已完成。".repeat(60);
+        assert!(!trae_probe_should_commit(None, false, &edge, tools));
+        // 无工具请求：短收尾不受影响，正常提交；空流仍重试。
+        assert!(trae_probe_should_commit(Some("stop"), false, "我来介绍一下。", false));
+        assert!(trae_probe_should_commit(Some("stop"), false, "已经完成了。", false));
+        assert!(!trae_probe_should_commit(Some("stop"), false, "", false));
+        // 重试后的放宽口径：有产出（正文或工具调用）即提交，空流除外。
+        assert!(trae_probe_should_commit_after_retry(true, ""));
+        assert!(trae_probe_should_commit_after_retry(false, "好的，任务完成。"));
+        assert!(!trae_probe_should_commit_after_retry(false, ""));
+    }
+
+    #[test]
+    fn v5_retry_budget_and_v3_fallback_predicate() {
+        // 纯空流（无探测报错、零正文）：预算 4 次 —— Pro 实测单次空流率 ~90%。
+        assert_eq!(trae_v5_retry_budget(false, true), 4);
+        // 意图停跑（有短正文）与探测期报错：维持 2 次。
+        assert_eq!(trae_v5_retry_budget(false, false), 2);
+        assert_eq!(trae_v5_retry_budget(true, false), 2);
+        assert_eq!(trae_v5_retry_budget(true, true), 2);
+        // 空流类错误 → 允许回退 v3 兜底。
+        assert!(trae_v5_fail_should_fallback_v3("Trae v5 空流（finish_reason=stop）"));
+        assert!(trae_v5_fail_should_fallback_v3(
+            "Trae 返回了事件流，但没有正文也没有工具调用（只可能是空回答或被拦）"
+        ));
+        // 意图停跑 / 上游硬错误不回退。
+        assert!(!trae_v5_fail_should_fallback_v3(
+            "Trae v5 模型只回「宣布意图」文本未调用工具就收尾（finish_reason=stop，已自动重试一次仍如此）"
+        ));
+        assert!(!trae_v5_fail_should_fallback_v3("Trae 上游返回 HTTP 401：未授权"));
     }
 
     #[test]

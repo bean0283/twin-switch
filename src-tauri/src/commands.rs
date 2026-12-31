@@ -1412,6 +1412,8 @@ pub struct SettingsPatch {
         Option<wb_switch_core::modules::workbuddy_source::CompareMode>,
     /// 切号时是否把 WorkBuddy 的会话自动同步给所有账号（`None` = 不改）。
     pub auto_link_workbuddy_sessions: Option<bool>,
+    /// 切号时是否把 Trae 的会话自动同步给所有账号（`None` = 不改）。
+    pub auto_link_trae_sessions: Option<bool>,
     /// **诊断日志**设置（`None` = 不改）。整块覆盖：开关 / 级别 / 保留天数 / 份数 / 单文件上限。
     pub log: Option<wb_switch_core::modules::diag_log::DiagLogConfig>,
 }
@@ -1441,6 +1443,7 @@ fn settings_snapshot(s: &settings::Settings, path: &std::path::Path) -> Value {
         "workbuddySessionCompareModeLabel": s.workbuddy_session_compare_mode.label(),
         // 切号是否把会话自动同步给所有账号（写会话库，默认关）。
         "autoLinkWorkbuddySessions": s.auto_link_workbuddy_sessions,
+        "autoLinkTraeSessions": s.auto_link_trae_sessions,
         "beforeWriteSummary": if s.backup_before_write {
             "开启 —— 每次写库前留一份备份（页级增量，只存变动页，通常几 MB）"
         } else {
@@ -1524,6 +1527,9 @@ pub async fn settings_set(patch: SettingsPatch) -> Result<Value, String> {
         }
         if let Some(v) = patch.auto_link_workbuddy_sessions {
             next.auto_link_workbuddy_sessions = v;
+        }
+        if let Some(v) = patch.auto_link_trae_sessions {
+            next.auto_link_trae_sessions = v;
         }
         if let Some(m) = patch.trae_exe {
             // ⚠️ 存之前先校验：一个不存在的路径存进去，等于把「找不到主程序」
@@ -3196,6 +3202,12 @@ pub async fn trae_session_sync_group(
     direction: String,
 ) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        // 同标题聚类组（`dup:<标题>`）还没有正式关联记录：写库前先物化成正式组。
+        let group_id = if group_id.starts_with("dup:") {
+            wb_switch_core::modules::trae_session_links::materialize_group(&client_key, &group_id)?
+        } else {
+            group_id
+        };
         wb_switch_core::modules::trae_import::sync_group(
             &client_key,
             &group_id,
@@ -3241,6 +3253,134 @@ pub async fn trae_session_sync_groups(
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// Trae：会话多目标复制（认勾选的会话复制给多个账号；每个目标独立成败）。
+///
+/// 整批只结束/拉起客户端一次（不是每个目标各重启一遍）。重活 ⇒ `spawn_blocking`。
+#[tauri::command]
+pub async fn trae_session_copy_multi(
+    app: tauri::AppHandle,
+    client_key: String,
+    target_uids: Vec<String>,
+    ids: Vec<String>,
+) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        wb_switch_core::modules::trae_session_links::copy_multi(&client_key, &target_uids, &ids)
+            .inspect(|_| {
+                let _ = app.emit("trae-import-progress", json!({ "line": "多目标复制完成" }));
+            })
+    })
+    .await
+    .map_err(|e| format!("多目标复制任务失败: {e}"))?
+}
+
+/// Trae：一键把关机会话互通到所有账号（先复制缺失副本，再登记关联组）。
+///
+/// 重操作：界面必须先给预览数字并让用户确认。客户端在跑会被拒绝（先退出）。
+#[tauri::command]
+pub async fn trae_session_link_all(
+    app: tauri::AppHandle,
+    client_key: String,
+) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        wb_switch_core::modules::trae_session_links::link_all(
+            &client_key,
+            wb_switch_core::modules::trae_session_links::LinkAllOptions {
+                require_closed: true,
+                copy_missing: true,
+                since: 0,
+                only_sessions: None,
+                target_uid: None,
+            },
+            false,
+            Some(&|m| {
+                let _ = app.emit("trae-import-progress", json!({ "line": m }));
+            }),
+        )
+    })
+    .await
+    .map_err(|e| format!("一键互通任务失败: {e}"))?
+}
+
+/// Trae：只把「已有副本」登记成关联组（0 字节、不复制、不碰会话库）。
+#[tauri::command]
+pub async fn trae_session_link_existing(
+    app: tauri::AppHandle,
+    client_key: String,
+) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        wb_switch_core::modules::trae_session_links::link_all(
+            &client_key,
+            wb_switch_core::modules::trae_session_links::LinkAllOptions {
+                require_closed: false,
+                copy_missing: false,
+                since: 0,
+                only_sessions: None,
+                target_uid: None,
+            },
+            false,
+            Some(&|m| {
+                let _ = app.emit("trae-import-progress", json!({ "line": m }));
+            }),
+        )
+    })
+    .await
+    .map_err(|e| format!("登记关联失败: {e}"))?
+}
+
+/// Trae：一键互通的只读预览（要复制几个、登记几组、客户端是否在运行）。
+#[tauri::command]
+pub async fn trae_session_link_all_preview(client_key: String) -> Value {
+    off_main(move || {
+        wb_switch_core::modules::trae_session_links::link_all_preview(&client_key)
+    })
+    .await
+    .unwrap_or_else(|e| json!({ "ok": false, "error": e }))
+}
+
+/// Trae：关联会话页「新增关联会话」候选（还没进任何关联组的会话）。
+#[tauri::command]
+pub async fn trae_session_group_candidates(client_key: String) -> Value {
+    off_main(move || {
+        wb_switch_core::modules::trae_session_links::group_candidates(&client_key)
+    })
+    .await
+    .unwrap_or_else(|e| json!({ "ok": false, "error": e }))
+}
+
+/// Trae：把一个未关联的会话复制给目标账号（复制后自动进同一个关联组；
+/// 目标已有同内容副本时只登记不复制）。
+#[tauri::command]
+pub async fn trae_session_group_link_session(
+    client_key: String,
+    session_id: String,
+    target_uid: String,
+) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        wb_switch_core::modules::trae_session_links::link_session(
+            &client_key,
+            &session_id,
+            &target_uid,
+        )
+    })
+    .await
+    .map_err(|e| format!("新增关联会话失败: {e}"))?
+}
+
+/// Trae：取消关联（可一次移除多个账号；也支持同标题聚类组 `dup:<标题>`）。
+#[tauri::command]
+pub async fn trae_session_unlink_members(
+    client_key: String,
+    group_key: String,
+    uids: Vec<String>,
+) -> Result<Value, String> {
+    off_main(move || {
+        wb_switch_core::modules::trae_session_links::unlink_members(
+            &client_key, &group_key, &uids,
+        )
+    })
+    .await?
 }
 
 /// Trae：切号后的**分叉探测**（只读）——某账号参与的关联组里，哪些两端已经不一致。

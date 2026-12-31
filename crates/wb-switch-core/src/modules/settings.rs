@@ -380,6 +380,19 @@ pub struct Settings {
     /// 从下一次开始才是真正的增量复制。
     #[serde(default)]
     pub wb_link_since: i64,
+    /// **切号时自动把 Trae 会话同步到所有账号**（默认**关**，与 WorkBuddy 对称）。
+    ///
+    /// 打开后：每次切换 Trae 账号（客户端已被关掉、还没重新启动的那一刻）跑一次
+    /// [`crate::modules::trae_session_links::link_all`]——把还没同步到其它账号的
+    /// 会话补一份过去并登记关联组。默认关：会往其它账号的会话库里写数据。
+    #[serde(default)]
+    pub auto_link_trae_sessions: bool,
+    /// **Trae 自动同步的增量起点**（毫秒时间戳；0 = 还没跑过）。
+    ///
+    /// 首次（0）只登记已有副本（0 字节），并把起点推到当前时刻；
+    /// 之后切号只搬「起点之后新建的会话」，历史存量走「一键互相关联」。
+    #[serde(default)]
+    pub trae_link_since: i64,
     /// **诊断日志**（2026-10-26 新增）。**默认关闭**。
     ///
     /// 加这个是因为有用户报「账号刷新失败 / 401」而开发侧复现不了 —— 只能让
@@ -424,10 +437,12 @@ impl Default for Settings {
             // 这两个是**故意默认关**：写库 / 往别人账号写数据必须本人亲手打开。
             backup_before_write: false,
             auto_link_workbuddy_sessions: false,
+            auto_link_trae_sessions: false,
             trae_exe: HashMap::new(),
             workbuddy_exe: String::new(),
             qoder_exe: HashMap::new(),
             wb_link_since: 0,
+            trae_link_since: 0,
             log: crate::modules::diag_log::DiagLogConfig::default(),
             qinglong: QinglongConfig::default(),
         }
@@ -582,6 +597,23 @@ pub fn wb_link_since() -> i64 {
 pub fn set_wb_link_since(at_ms: i64) -> Result<(), String> {
     let mut s = load_strict()?;
     s.wb_link_since = at_ms;
+    save(&s).map(|_| ())
+}
+
+/// 切号时要不要自动把 Trae 会话同步给所有账号 —— **唯一出口**。
+pub fn auto_link_trae_sessions() -> bool {
+    load().auto_link_trae_sessions
+}
+
+/// Trae 自动同步的增量起点（见 [`Settings::trae_link_since`]）。
+pub fn trae_link_since() -> i64 {
+    load().trae_link_since
+}
+
+/// 记住 Trae 自动同步的进度（与 [`set_wb_link_since`] 同款安全写法）。
+pub fn set_trae_link_since(at_ms: i64) -> Result<(), String> {
+    let mut s = load_strict()?;
+    s.trae_link_since = at_ms;
     save(&s).map(|_| ())
 }
 

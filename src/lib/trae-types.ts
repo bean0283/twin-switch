@@ -250,6 +250,8 @@ export interface TraeSwitchResult {
   copied_sessions?: number;
   /** 会话复制失败的原因（成功或没复制时为空）。与 `message` 分开，两件事各自说清。 */
   copy_error?: string | null;
+  /** 切号时自动同步会话的结果（`auto_link_trae_sessions` 开着才会有）。 */
+  session_link?: TraeLinkAllReport | null;
 }
 
 export interface TraeTableStat {
@@ -741,6 +743,8 @@ export interface TraeLinkMemberRow {
 /** 「关联会话」矩阵里的一组（同一段对话在各账号的副本）。 */
 export interface TraeLinkGroupRow {
   groupId: string;
+  /** 视图来源：`link` = 正式关联组；`dup` = 同标题聚类（未登记，写库前才物化）。 */
+  cluster?: "dup" | "link" | string;
   key: string;
   title: string;
   /** 归属工作空间（卡片左上角的「来源」标签）。 */
@@ -783,9 +787,126 @@ export interface TraeLinkOverview {
     pending: number;
     missing: number;
     unknown: number;
+    /** 同标题聚类（`dup:` 组）的个数。 */
+    dup?: number;
   };
   groups?: TraeLinkGroupRow[];
   storePath?: string;
+}
+
+/** 一键互通的目标分布（按账号计数）。 */
+export interface TraeLinkTargetCount {
+  uid: string;
+  label: string;
+  count: number;
+}
+
+/** 一键互通预览（只读，不写库）。 */
+export interface TraeLinkAllPreview {
+  ok: boolean;
+  error?: string;
+  /** 只有一个账号时的说明。 */
+  reason?: string;
+  accounts?: { uid: string; label: string }[];
+  planned?: number;
+  adopted?: number;
+  noBody?: number;
+  noTitle?: number;
+  alreadyThere?: number;
+  byTarget?: TraeLinkTargetCount[];
+  clientRunning?: boolean;
+}
+
+/** 一键互通结果（`link_all` / `link_existing` 同构）。 */
+export interface TraeLinkAllReport {
+  ok: boolean;
+  error?: string;
+  /** `copy` 全量 / `incremental` 只搬新会话 / `adoptOnly` 只登记已有副本。 */
+  mode?: "copy" | "incremental" | "adoptOnly" | string;
+  notNeeded?: boolean;
+  reason?: string;
+  copied?: number;
+  adopted?: number;
+  planned?: number;
+  accounts?: { uid: string; label: string }[];
+  targets?: {
+    targetUid: string;
+    label: string;
+    ok: boolean;
+    count?: number;
+    requested?: number;
+    linked?: number;
+    error?: string;
+  }[];
+  failedCount?: number;
+  byTarget?: TraeLinkTargetCount[];
+  noBody?: number;
+  noTitle?: number;
+  alreadyThere?: number;
+  relaunched?: boolean;
+  restartError?: string;
+  storePath?: string;
+}
+
+/** 新增关联会话：还没进任何关联组的候选会话。 */
+export interface TraeGroupCandidate {
+  sessionId: string;
+  uid: string;
+  accountName?: string;
+  title?: string;
+  project?: string;
+  updatedAt?: string;
+}
+
+export interface TraeGroupCandidatesReport {
+  ok: boolean;
+  error?: string;
+  items?: TraeGroupCandidate[];
+  accounts?: { uid: string; label: string }[];
+  clientRunning?: boolean;
+}
+
+/** 把未关联会话复制给目标账号并登记关联的结果。 */
+export interface TraeSessionLinkResult {
+  ok: boolean;
+  adopted?: number;
+  copied?: number;
+  linked?: number;
+  groupId?: string;
+  groupKey?: string;
+  targetSessionId?: string | null;
+  relaunched?: boolean;
+  targetLabel?: string | null;
+  note?: string;
+}
+
+/** 多目标复制结果（每个目标独立成败）。 */
+export interface TraeCopyMultiReport {
+  ok: boolean;
+  okCount: number;
+  targetCount: number;
+  count: number;
+  targets: {
+    targetUid: string;
+    label: string;
+    ok: boolean;
+    count?: number;
+    requested?: number;
+    linked?: number;
+    error?: string;
+  }[];
+  relaunched?: boolean;
+}
+
+/** 批量取消关联结果（支持 dup 聚类组与多 uid）。 */
+export interface TraeUnlinkMembersResult {
+  ok: boolean;
+  title?: string;
+  removed?: string[];
+  removedCount?: number;
+  remaining?: number;
+  groupDeleted?: boolean;
+  note?: string;
 }
 
 /**
@@ -2818,6 +2939,11 @@ export interface SettingsSnapshot {
    * 新装与老用户升级都是关 —— 这是写库操作，必须本人亲手打开。
    */
   autoLinkWorkbuddySessions: boolean;
+  /**
+   * 切号时是否把 Trae 会话自动同步给所有账号（写会话库，默认关）。
+   * 打开后每次切号只增量同步新产生的会话（`trae_link_since` 起点）。
+   */
+  autoLinkTraeSessions: boolean;
   /**
    * **诊断日志**设置（2026-10-26 新增，**默认关闭**）。
    *

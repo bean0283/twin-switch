@@ -126,6 +126,8 @@ export default function SettingsPage() {
   const [mergingAuto, setMergingAuto] = useState(false);
   /** 切号是否自动把会话同步给所有账号（null = 还没读到设置）。 */
   const [autoLinkSessions, setAutoLinkSessions] = useState<boolean | null>(null);
+  /** 切号是否自动把 Trae 会话同步给所有账号（null = 还没读到设置）。 */
+  const [autoLinkTraeSessions, setAutoLinkTraeSessions] = useState<boolean | null>(null);
   const [wbDraft, setWbDraft] = useState<string>("");
   const [probingWb, setProbingWb] = useState(false);
   /** Qoder 两个区域的主程序路径草稿（`cn | global → 路径`，空 = 自动探测）。 */
@@ -172,6 +174,7 @@ export default function SettingsPage() {
       setSyncMode(s.workbuddyAutomationSyncMode ?? "skip");
       setCompareMode(s.workbuddySessionCompareMode ?? "full");
       setAutoLinkSessions(s.autoLinkWorkbuddySessions ?? false);
+      setAutoLinkTraeSessions(s.autoLinkTraeSessions ?? false);
       setLogDraft(s.log ?? null);
       void loadClients(false);
       void refreshLogStatus();
@@ -187,6 +190,7 @@ export default function SettingsPage() {
       setSyncMode(null);
       setCompareMode(null);
       setAutoLinkSessions(null);
+      setAutoLinkTraeSessions(null);
       setLogDraft(null);
       setLogStatus(null);
       setError(api.asError(cause));
@@ -216,6 +220,7 @@ export default function SettingsPage() {
         workbuddyAutomationSyncMode: syncMode ?? "skip",
         workbuddySessionCompareMode: compareMode ?? "full",
         autoLinkWorkbuddySessions: autoLinkSessions ?? false,
+        autoLinkTraeSessions: autoLinkTraeSessions ?? false,
         // 日志整块覆盖（后端会 sanitized 夹区间，回读值再刷表单）。
         ...(logDraft ? { log: logDraft } : {}),
       });
@@ -231,6 +236,7 @@ export default function SettingsPage() {
       setSyncMode(next.workbuddyAutomationSyncMode ?? "skip");
       setCompareMode(next.workbuddySessionCompareMode ?? "full");
       setAutoLinkSessions(next.autoLinkWorkbuddySessions ?? false);
+      setAutoLinkTraeSessions(next.autoLinkTraeSessions ?? false);
       setLogDraft(next.log ?? null);
       void refreshLogStatus();
       // 路径改了 ⇒ 让探测结果跟着刷新（否则下面那几行还挂着「未找到」）。
@@ -261,6 +267,9 @@ export default function SettingsPage() {
           }
           if ((snap.autoLinkWorkbuddySessions ?? false) !== next.autoLinkWorkbuddySessions) {
             changed.push(`切号同步会话：${next.autoLinkWorkbuddySessions ? "开" : "关"}`);
+          }
+          if ((snap.autoLinkTraeSessions ?? false) !== next.autoLinkTraeSessions) {
+            changed.push(`切号同步 Trae 会话：${next.autoLinkTraeSessions ? "开" : "关"}`);
           }
           if (JSON.stringify(snap.backupRetention) !== JSON.stringify(next.backupRetention)) {
             changed.push("备份保留策略");
@@ -297,6 +306,7 @@ export default function SettingsPage() {
       (syncMode ?? "skip") !== (snap.workbuddyAutomationSyncMode ?? "skip") ||
       (compareMode ?? "full") !== (snap.workbuddySessionCompareMode ?? "full") ||
       (autoLinkSessions ?? false) !== (snap.autoLinkWorkbuddySessions ?? false) ||
+      (autoLinkTraeSessions ?? false) !== (snap.autoLinkTraeSessions ?? false) ||
       (!!logDraft && JSON.stringify(logDraft) !== JSON.stringify(snap.log)));
 
   /** 放弃**所有**草稿改动。
@@ -314,6 +324,7 @@ export default function SettingsPage() {
     setSyncMode(snap.workbuddyAutomationSyncMode ?? "skip");
     setCompareMode(snap.workbuddySessionCompareMode ?? "full");
     setAutoLinkSessions(snap.autoLinkWorkbuddySessions ?? false);
+    setAutoLinkTraeSessions(snap.autoLinkTraeSessions ?? false);
     setLogDraft(snap.log ?? null);
   }
 
@@ -733,6 +744,41 @@ export default function SettingsPage() {
                       {(snap.autoLinkWorkbuddySessions ?? false) ? "开" : "关"}
                     </strong>
                     {(autoLinkSessions ?? false) !== (snap.autoLinkWorkbuddySessions ?? false) ? (
+                      <strong className="text-amber-700 dark:text-amber-400">
+                        {" "}
+                        —— 勾选尚未保存，点下面的「保存」后才生效
+                      </strong>
+                    ) : null}
+                  </span>
+                </span>
+              </label>
+
+              {/* ── 切号时自动同步 Trae 会话 ─────────────────────────────── */}
+              <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border bg-muted/30 px-3 py-3">
+                <input
+                  type="checkbox"
+                  className="mt-0.5"
+                  checked={autoLinkTraeSessions ?? false}
+                  disabled={autoLinkTraeSessions === null}
+                  onChange={(e) => setAutoLinkTraeSessions(e.target.checked)}
+                />
+                <span className="min-w-0">
+                  <span className="text-sm font-medium">
+                    切换账号时自动同步 Trae 会话到所有账号
+                  </span>
+                  <span className="mt-0.5 block text-xs text-muted-foreground">
+                    开启后每次切号（Trae 已关闭、尚未重启）时会自动把新产生的会话增量同步给
+                    其它账号并登记关联；历史存量请在「Trae 会话记录 → 复制与关联」点一次
+                    「一键互相关联」。
+                    <span className="font-medium text-foreground">默认关闭</span>
+                    ：它会往其它账号的会话库里写数据。
+                  </span>
+                  <span className="mt-1 block text-xs text-muted-foreground">
+                    已保存：
+                    <strong className="text-foreground">
+                      {(snap.autoLinkTraeSessions ?? false) ? "开" : "关"}
+                    </strong>
+                    {(autoLinkTraeSessions ?? false) !== (snap.autoLinkTraeSessions ?? false) ? (
                       <strong className="text-amber-700 dark:text-amber-400">
                         {" "}
                         —— 勾选尚未保存，点下面的「保存」后才生效

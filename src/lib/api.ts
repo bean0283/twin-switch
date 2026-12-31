@@ -57,6 +57,12 @@ import type {
   TraeSwitchResult,
   TraeLinksPreview,
   TraeLinkOverview,
+  TraeLinkAllPreview,
+  TraeLinkAllReport,
+  TraeGroupCandidatesReport,
+  TraeSessionLinkResult,
+  TraeCopyMultiReport,
+  TraeUnlinkMembersResult,
   TraeDivergedLinks,
   TraeVaultMeta,
   TraeWbCleanupReport,
@@ -1124,6 +1130,60 @@ export function traeSessionUnlinkMember(
 }
 
 /**
+ * 批量取消关联（支持 `dup:` 同标题聚类组与多个 uid）。
+ *
+ * `uids` 传空数组 = 解除整组；同标题聚类只拆掉指定账号时，剩余成员会写成正式组。
+ * 只删关联记录，会话数据一个字不动。
+ */
+export function traeSessionUnlinkMembers(
+  clientKey: string,
+  groupKey: string,
+  uids: string[],
+): Promise<TraeUnlinkMembersResult> {
+  return call("trae_session_unlink_members", { clientKey, groupKey, uids });
+}
+
+/** 多目标复制：把同一批会话复制给多个目标账号（每条生成新 id 并登记关联）。 */
+export function traeSessionCopyMulti(
+  clientKey: string,
+  targetUids: string[],
+  ids: string[],
+): Promise<TraeCopyMultiReport> {
+  return call("trae_session_copy_multi", { clientKey, targetUids, ids });
+}
+
+/** 一键互通：把本机所有会话补齐到其它账号并登记关联（写库，客户端在跑会被拒绝）。 */
+export function traeSessionLinkAll(clientKey: string): Promise<TraeLinkAllReport> {
+  return call("trae_session_link_all", { clientKey });
+}
+
+/** 只登记「同一段对话已有副本」：0 字节、不碰会话库，客户端开着也能用。 */
+export function traeSessionLinkExisting(clientKey: string): Promise<TraeLinkAllReport> {
+  return call("trae_session_link_existing", { clientKey });
+}
+
+/** 一键互通预览（与真跑同源，计划数一致）。 */
+export function traeSessionLinkAllPreview(clientKey: string): Promise<TraeLinkAllPreview> {
+  return call("trae_session_link_all_preview", { clientKey });
+}
+
+/** 「新增关联会话」候选：还没进任何关联组（含同标题聚类）的会话。 */
+export function traeSessionGroupCandidates(
+  clientKey: string,
+): Promise<TraeGroupCandidatesReport> {
+  return call("trae_session_group_candidates", { clientKey });
+}
+
+/** 把一个未关联的会话复制给目标账号并登记关联（目标已有同内容副本时只登记）。 */
+export function traeSessionGroupLinkSession(
+  clientKey: string,
+  sessionId: string,
+  targetUid: string,
+): Promise<TraeSessionLinkResult> {
+  return call("trae_session_group_link_session", { clientKey, sessionId, targetUid });
+}
+
+/**
  * 「同步差异」：把关联组里较新一端的内容就地覆盖到较旧一端。
  *
  * ⚠️ 这是**写库**操作（会结束客户端 → 备份 → 增量回写 → 校验 → 重启），
@@ -1504,6 +1564,8 @@ export function settingsSet(patch: {
   workbuddySessionCompareMode?: WbCompareMode;
   /** 切号时是否把 WorkBuddy 会话自动同步给所有账号（写会话库）。 */
   autoLinkWorkbuddySessions?: boolean;
+  /** 切号时是否把 Trae 会话自动同步给所有账号（写会话库）。 */
+  autoLinkTraeSessions?: boolean;
   /** 诊断日志设置（**整块覆盖**：给全量，不是增量）。 */
   log?: DiagLogSettings;
 }): Promise<SettingsSnapshot> {
