@@ -182,6 +182,8 @@ export function WorkbuddySessionEditor({
   const [checking, setChecking] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
   const [saveLog, setSaveLog] = React.useState<string[]>([]);
+  /** 校验明细 / 写入日志折叠态：默认收起（只留一行摘要），错误或新日志出现时自动展开。 */
+  const [diagOpen, setDiagOpen] = React.useState(false);
 
   /** 展开的行 key（工具 / 元信息卡片）与「原始 JSON」开关。 */
   const [expanded, setExpanded] = React.useState<Set<string>>(new Set());
@@ -509,7 +511,12 @@ export function WorkbuddySessionEditor({
   }, [open, doc, summary, sessionId, JSON.stringify(ops), JSON.stringify(rowPatch)]);
 
   const errorCount = report?.errorCount ?? 0;
-  const warnCount = report?.warnCount ?? 0;
+  const warnLines = Array.from(
+    new Set([...(doc?.warnings ?? []), ...(report?.warnings ?? [])].map((w) => w.trim()).filter(Boolean)),
+  );
+  React.useEffect(() => {
+    if (errorCount > 0 || saveLog.length > 0) setDiagOpen(true);
+  }, [errorCount, saveLog.length]);
 
   // -------------------------------------------------------------------------
   // 行操作
@@ -934,8 +941,11 @@ export function WorkbuddySessionEditor({
   return (
     <>
       <Dialog open={open} onOpenChange={onOpenChange}>
-        <ResizableDialogContent storageKey="wb-session-edit" className="sm:max-w-6xl">
-          <DialogHeader>
+        <ResizableDialogContent
+          storageKey="wb-session-edit"
+          className="p-4 sm:max-w-6xl [@media(min-height:820px)]:p-6"
+        >
+          <DialogHeader className="gap-1 pr-6">
             <DialogTitle className="flex items-center gap-2">
               <Layers className="size-4" />
               会话编辑器
@@ -963,29 +973,35 @@ export function WorkbuddySessionEditor({
                     <Check className="size-3" /> 校验通过
                   </span>
                 )}
-                {warnCount > 0 && (
-                  <span className="text-amber-600 dark:text-amber-400">{warnCount} 处提醒</span>
+                {warnLines.length > 0 && (
+                  <span className="text-amber-600 dark:text-amber-400">
+                    {warnLines.length} 处提醒
+                  </span>
                 )}
               </span>
             </DialogTitle>
-            <DialogDescription className="break-all font-mono text-xs">
+            <DialogDescription className="text-muted-foreground break-all font-mono text-[10px] leading-4 [@media(max-height:760px)]:hidden">
               {doc?.sessionId ?? "—"}
               {doc?.ownerLabel ? ` · 归属 ${doc.ownerLabel}` : ""}
               {doc ? ` · ${turns.length} 个回合 / ${doc.body.lineCount} 行` : ""}
             </DialogDescription>
           </DialogHeader>
 
+          {/* 中段统一收进一个可收缩的列：可调弹窗的网格只给「头 / 身 / 脚」三行，
+              校验明细、跨账号/跨客户端提示都塞在这里，否则会掉到隐式行里把页脚挤出可视区
+              （issue #40：底部「写入方式」与按钮被裁掉、压上横向滚动条）。 */}
+          <div className="flex min-h-0 min-w-0 flex-col gap-3 overflow-y-auto">
           {/* 两栏。⚠️ 两栏都要 min-w-0，否则长内容会把列压成 0 宽（症状：文字竖排）。 */}
-          <div className="grid min-h-0 grid-cols-1 gap-3 md:grid-cols-[minmax(240px,320px)_minmax(0,1fr)]">
+          <div className="grid min-h-0 flex-1 grid-cols-1 gap-2 md:grid-cols-[minmax(240px,320px)_minmax(0,1fr)]">
             {/* ---- 左栏：会话标识（只读）+ 回合列表 ---- */}
-            <div className="flex min-h-0 min-w-0 flex-col gap-2 rounded-lg border p-2">
+            <div className="flex min-h-0 min-w-0 flex-col gap-1.5 rounded-lg border p-1.5">
               <div className="flex shrink-0 items-start gap-1">
                 <div className="min-w-0 flex-1">
                   <div className="truncate text-xs font-medium" title={doc?.title || undefined}>
                     {doc?.title || (loading ? "读取中…" : "（无标题）")}
                   </div>
                   <div
-                    className="truncate font-mono text-[10px] text-muted-foreground"
+                    className="truncate font-mono text-[10px] text-muted-foreground [@media(max-height:760px)]:hidden"
                     title={doc?.body.workspace || undefined}
                   >
                     {doc?.body.workspace || "—"}
@@ -1018,14 +1034,6 @@ export function WorkbuddySessionEditor({
                 <span>工具 {doc?.counts.toolCall ?? 0}</span>
                 <span>{bytesLabel(doc)}</span>
               </div>
-
-              {doc && doc.warnings.length > 0 && (
-                <div className="max-h-24 shrink-0 overflow-auto rounded-md border border-amber-500/40 bg-amber-500/5 px-2 py-1 text-[10px] text-amber-700 dark:text-amber-400">
-                  {doc.warnings.map((w, i) => (
-                    <div key={i}>{w}</div>
-                  ))}
-                </div>
-              )}
 
               <div className="relative shrink-0">
                 <Search className="text-muted-foreground absolute top-1/2 left-2 size-3 -translate-y-1/2" />
@@ -1119,7 +1127,7 @@ export function WorkbuddySessionEditor({
                         multi ? toggleTurn(t.index) : setSel({ kind: "turn", index: t.index })
                       }
                       className={cn(
-                        "min-w-0 flex-1 rounded-md border px-2 py-1.5 text-left",
+                        "min-w-0 flex-1 rounded-md border px-2 py-1 text-left [@media(min-height:820px)]:py-1.5",
                         multi && multiSel.has(t.index)
                           ? "border-destructive/60 bg-destructive/[0.06]"
                           : sel?.kind === "turn" && sel.index === t.index
@@ -1149,7 +1157,7 @@ export function WorkbuddySessionEditor({
                           {t.userText || "（空提问）"}
                         </span>
                       </div>
-                      <div className="text-muted-foreground mt-0.5 truncate text-[10px]">
+                      <div className="text-muted-foreground mt-0.5 truncate text-[10px] [@media(max-height:800px)]:hidden">
                         行 {t.start}–{t.end} · {t.lines} 行
                         {t.tools.length > 0 ? ` · ${t.tools.length} 次工具` : ""}
                       </div>
@@ -1381,45 +1389,76 @@ export function WorkbuddySessionEditor({
             </div>
           </div>
 
-          {/* 页脚上方：长文本（校验明细 / 写入日志）必须放这儿 —— 塞进 DialogFooter 在窄屏会压成「一个字一行」 */}
-          {(errorCount > 0 || warnCount > 0 || (doc?.warnings.length ?? 0) > 0 || saveLog.length > 0) && (
-            <div className="max-h-40 shrink-0 space-y-2 overflow-auto">
-              {errorCount > 0 && (
-                <Alert variant="destructive">
-                  <AlertTriangle className="size-4" />
-                  <AlertTitle>必须修好才能写入（{errorCount}）</AlertTitle>
-                  <AlertDescription className="text-xs">
-                    <ul className="mt-1 list-disc space-y-0.5 pl-4">
-                      {report?.errors.slice(0, 12).map((e, i) => (
-                        <li key={i} className="break-all">
-                          {e}
-                        </li>
-                      ))}
-                    </ul>
-                    {errorCount > 12 && <div className="mt-1">…另有 {errorCount - 12} 处</div>}
-                  </AlertDescription>
-                </Alert>
-              )}
-              {warnCount > 0 && (
-                <Alert>
-                  <AlertTriangle className="size-4" />
-                  <AlertTitle>提醒（不阻止写入，共 {warnCount}）</AlertTitle>
-                  <AlertDescription className="text-xs">
-                    <ul className="mt-1 list-disc space-y-0.5 pl-4">
-                      {report?.warnings.slice(0, 8).map((w, i) => (
-                        <li key={i} className="break-all">
-                          {w}
-                        </li>
-                      ))}
-                    </ul>
-                    {warnCount > 8 && <div className="mt-1">…另有 {warnCount - 8} 处</div>}
-                  </AlertDescription>
-                </Alert>
-              )}
-              {saveLog.length > 0 && (
-                <pre className="bg-muted/50 max-h-24 overflow-auto rounded-md p-2 font-mono text-[11px] whitespace-pre-wrap">
-                  {saveLog.slice(0, 40).join("\n")}
-                </pre>
+          {/* 校验明细 / 写入日志默认折叠成一行摘要：会话编辑的主内容区在笔记本高度下本来就紧，
+              提醒块整块铺开会把正文挤成一条缝（issue #40 反馈「内容太拥挤」）；错误与写入日志自动展开。 */}
+          {(errorCount > 0 || warnLines.length > 0 || saveLog.length > 0) && (
+            <div className="shrink-0">
+              <button
+                type="button"
+                onClick={() => setDiagOpen((v) => !v)}
+                aria-expanded={diagOpen}
+                className="bg-muted/25 hover:bg-muted/50 flex w-full items-center gap-1.5 rounded-md border px-2 py-1 text-left text-[11px] text-muted-foreground transition-colors"
+              >
+                <AlertTriangle
+                  className={cn(
+                    "size-3 shrink-0",
+                    errorCount > 0 ? "text-destructive" : "text-amber-600 dark:text-amber-400",
+                  )}
+                />
+                <span className="min-w-0 flex-1 truncate">
+                  {errorCount > 0
+                    ? `${errorCount} 处必须修（不修好不能写入）`
+                    : warnLines.length > 0
+                      ? `提醒 ${warnLines.length} 条（不阻止写入）`
+                      : "写入日志"}
+                  {errorCount > 0 && warnLines.length > 0
+                    ? ` · 另有 ${warnLines.length} 条提醒`
+                    : warnLines.length > 0
+                      ? `：${warnLines[0]}`
+                      : ""}
+                </span>
+                <ChevronDown
+                  className={cn("size-3 shrink-0 transition-transform", diagOpen && "rotate-180")}
+                />
+              </button>
+              {diagOpen && (
+                <div className="mt-1.5 max-h-32 space-y-1.5 overflow-auto text-[11px]">
+                  {errorCount > 0 && (
+                    <div className="border-destructive/30 bg-destructive/5 text-destructive rounded-md border px-2.5 py-1.5">
+                      <div className="mb-0.5 font-medium">必须修好才能写入（{errorCount}）</div>
+                      <ul className="list-disc space-y-0.5 pl-4">
+                        {report?.errors.slice(0, 12).map((e, i) => (
+                          <li key={i} className="break-all">
+                            {e}
+                          </li>
+                        ))}
+                      </ul>
+                      {errorCount > 12 && <div className="mt-0.5">…另有 {errorCount - 12} 处</div>}
+                    </div>
+                  )}
+                  {warnLines.length > 0 && (
+                    <div className="rounded-md border border-amber-500/30 bg-amber-500/5 px-2.5 py-1.5">
+                      <div className="mb-0.5 font-medium text-amber-700 dark:text-amber-400">
+                        提醒（不阻止写入，共 {warnLines.length}）
+                      </div>
+                      <ul className="text-muted-foreground list-disc space-y-0.5 pl-4">
+                        {warnLines.slice(0, 12).map((w, i) => (
+                          <li key={i} className="break-all">
+                            {w}
+                          </li>
+                        ))}
+                      </ul>
+                      {warnLines.length > 12 && (
+                        <div className="text-muted-foreground mt-0.5">…另有 {warnLines.length - 12} 处</div>
+                      )}
+                    </div>
+                  )}
+                  {saveLog.length > 0 && (
+                    <pre className="bg-muted/50 max-h-24 overflow-auto rounded-md p-2 font-mono text-[11px] whitespace-pre-wrap">
+                      {saveLog.slice(0, 40).join("\n")}
+                    </pre>
+                  )}
+                </div>
               )}
             </div>
           )}
@@ -1427,7 +1466,7 @@ export function WorkbuddySessionEditor({
           {/* 跨客户端搬迁（数据迁移页）：必须写明「源会话会被改写」——
               用户以为只是「把改过的那份搬过去」，其实导入链路读的是库里的内容。 */}
           {doc && cross && crossAccount ? (
-            <Alert>
+            <Alert className="shrink-0">
               <AlertTriangle className="size-4" />
               <AlertTitle>
                 写入到另一个客户端：{cross.toLabel}
@@ -1444,7 +1483,7 @@ export function WorkbuddySessionEditor({
 
           {/* 跨账号写入必须有**独立提示**：这一步会改会话的归属账号。 */}
           {doc && !cross && mode === "insert" && targetUid !== "" ? (
-            <Alert>
+            <Alert className="shrink-0">
               <AlertTriangle className="size-4" />
               <AlertTitle>将写入另一个账号</AlertTitle>
               <AlertDescription className="text-xs">
@@ -1455,7 +1494,9 @@ export function WorkbuddySessionEditor({
             </Alert>
           ) : null}
 
-          <div className="flex flex-wrap items-center justify-end gap-2 border-t pt-3">
+          </div>
+
+          <div className="flex flex-wrap items-center justify-end gap-2 border-t pt-2">
             <div className="mr-auto flex flex-wrap items-center gap-3">
               {/* ⚠️ 跨客户端模式（数据迁移页）下**整块换掉**同客户端的写入方式 / 写入到账号：
                   那几个选项在这两个页面上只会把人绕回去（用户报的「怎么还是 workbuddy 到 workbuddy」）。 */}
@@ -1516,8 +1557,8 @@ export function WorkbuddySessionEditor({
                 </>
               ) : (
                 <>
-                  <div className="min-w-0">
-                    <Label className="text-xs">写入方式</Label>
+                  <div className="flex min-w-0 items-center gap-2">
+                    <Label className="text-xs whitespace-nowrap">写入方式</Label>
                     <Select value={mode} onValueChange={(v) => setMode(v as "overwrite" | "insert")}>
                       <SelectTrigger className="h-8 w-[min(17rem,100%)] text-xs">
                         <SelectValue />
@@ -1531,8 +1572,8 @@ export function WorkbuddySessionEditor({
                     </Select>
                   </div>
                   {mode === "insert" ? (
-                    <div className="min-w-0">
-                      <Label className="text-xs">写入到账号</Label>
+                    <div className="flex min-w-0 items-center gap-2">
+                      <Label className="text-xs whitespace-nowrap">写入到账号</Label>
                       <Select
                         value={targetUid === "" ? SAME_ACCOUNT : targetUid}
                         onValueChange={(v) => setTargetUid(v === SAME_ACCOUNT ? "" : v)}

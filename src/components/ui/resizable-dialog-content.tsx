@@ -28,9 +28,22 @@ type Size = { w: number; h: number };
 
 function defaultSize(): Size {
   if (typeof window === "undefined") return { w: 960, h: 720 };
+  // 内容编辑器（会话编辑 / 详情）要尽量给主内容区留高度：高度贴到上下仅留 GAP，
+  // 宽度 94%（上限 1440）。旧值 86% 在 751 高的窗口里会把内容区压到 300 多像素（issue #40 反馈「太拥挤」）。
   return {
-    w: Math.round(window.innerWidth * 0.9),
-    h: Math.round(window.innerHeight * 0.86),
+    w: Math.min(1440, Math.round(window.innerWidth * 0.94)),
+    h: Math.max(320, window.innerHeight - GAP * 2),
+  };
+}
+
+/** 把任意尺寸收敛到「当前窗口装得下」（含初始读取历史尺寸时）。 */
+function clampToWindow(next: Size, minWidth: number, minHeight: number): Size {
+  if (typeof window === "undefined") return next;
+  const maxW = Math.max(320, window.innerWidth - GAP * 2);
+  const maxH = Math.max(240, window.innerHeight - GAP * 2);
+  return {
+    w: Math.min(Math.max(next.w, minWidth), maxW),
+    h: Math.min(Math.max(next.h, minHeight), maxH),
   };
 }
 
@@ -69,11 +82,14 @@ export function ResizableDialogContent({
   minWidth?: number;
   minHeight?: number;
 }) {
-  const [size, setSize] = useState<Size>(() => readStored(storageKey) ?? defaultSize());
+  // 初次打开就按当前窗口收敛：历史记住的尺寸可能来自更大的屏幕/拖动过的弹窗，
+  // 若不收敛会直接超出视口底部，页脚被裁掉（issue #40）。
+  const initialSize = () => clampToWindow(readStored(storageKey) ?? defaultSize(), minWidth, minHeight);
+  const [size, setSize] = useState<Size>(initialSize);
   // 顶部锚点（px）。默认垂直居中，拖大时保持不变 —— 于是内容只往右下长。
   const [top, setTop] = useState(() => {
-    const { h } = readStored(storageKey) ?? defaultSize();
     if (typeof window === "undefined") return GAP;
+    const { h } = initialSize();
     return Math.max(GAP, Math.round((window.innerHeight - h) / 2));
   });
 
