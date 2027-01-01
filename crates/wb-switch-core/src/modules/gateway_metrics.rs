@@ -80,6 +80,8 @@ pub struct Trace {
     /// scope / key 由 [`Trace::hit`] 补上，最后由 [`Trace::finish`] 收尾。
     /// **换号重试不重复登记**：克隆共享同一个 id，一条用户请求只算一个活跃。
     pub live_id: u64,
+    /// 本次请求的唯一 id（响应头 `x-request-id` 同值）：与客户端对账日志用。
+    pub request_id: String,
     /// 已经写过盘，避免同一份记录落两行。
     ///
     /// ⚠️ 故意**不用** `Arc<AtomicBool>`：换号重试时每次尝试都是 `Clone` 出来的一份，
@@ -118,6 +120,7 @@ impl Trace {
             conv: String::new(),
             cached_tokens: None,
             key_id: None,
+            request_id: String::new(),
             live_id,
             logged: false,
         }
@@ -211,6 +214,7 @@ impl Trace {
             .collect();
         let line = json!({
             "ts": chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+            "request_id": if self.request_id.is_empty() { Value::Null } else { json!(self.request_id) },
             "model": self.model,
             "scope": self.scope,
             "account": self.account,

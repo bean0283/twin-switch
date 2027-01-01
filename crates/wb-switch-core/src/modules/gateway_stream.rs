@@ -29,7 +29,7 @@ use serde_json::{json, Value};
 use crate::modules::gateway_metrics::Trace;
 use crate::modules::gateway_server::ToolCallAcc;
 
-type BoxStream = Pin<Box<dyn futures_util::Stream<Item = reqwest::Result<Bytes>> + Send>>;
+pub(crate) type BoxStream = Pin<Box<dyn futures_util::Stream<Item = reqwest::Result<Bytes>> + Send>>;
 
 /// 上游流式协议。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1470,6 +1470,16 @@ pub fn normalize_usage(u: &Value) -> Value {
 /// `trace.finish` 是所有请求（流式/非流式/成功/失败）记额度与指标的**唯一收口**。
 pub fn passthrough(
     resp: reqwest::Response,
+    trace: Trace,
+    rewrite_model: Option<(String, String)>,
+) -> Response {
+    passthrough_stream(Box::pin(resp.bytes_stream()), trace, rewrite_model)
+}
+
+/// [`passthrough`] 的核心：接收任意字节流（WB 探测函数会把「已缓冲的前缀」接在
+/// 上游剩余流前面再交进来）。
+pub fn passthrough_stream(
+    mut stream: BoxStream,
     mut trace: Trace,
     rewrite_model: Option<(String, String)>,
 ) -> Response {
@@ -1478,14 +1488,13 @@ pub fn passthrough(
     let live_id = trace.live_id;
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(64);
     tokio::spawn(async move {
-        let mut stream = resp.bytes_stream();
         let mut seen = 0usize;
         let mut buf = String::new();
         // 上游名 → 客户端看到的公开名，**只在首块做一次**。
         // 只改这一个字段：客户端（dsh 等）会把它显示/记进会话，露出中转站的代号很怪；
         // 但流式字节不能整体解析重拼（会拼丢 tool_calls），所以做等价的字节替换。
         let mut rewrite = rewrite_model;
-        while let Some(item) = stream.next().await {
+        while let Some(item) = stream.as_mut().next().await {
             match item {
                 Ok(b) => {
                     if b.is_empty() {
