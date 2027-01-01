@@ -124,6 +124,8 @@ fn headers(token: &str, uid: &str) -> HashMap<String, String> {
     if !uid.trim().is_empty() {
         h.insert("X-User-Id".to_string(), uid.trim().to_string());
     }
+    // CN 设备令牌：缺失时模型请求会被上游「先放行一次、随后吊销整条会话」（12153）。
+    crate::modules::workbuddy_device_token::attach_header(&mut h);
     h
 }
 
@@ -835,27 +837,23 @@ pub async fn expert_list_page(
 pub async fn chat_with_expert(acc: &Value, expert_id: &str) -> Result<(String, String), String> {
     let (token, uid) = credentials(acc)?;
     let conv = format!("wb-ts-conv-{}", chrono::Utc::now().timestamp_millis());
-    let mut h = headers(&token, &uid);
+    // ⚠️ 2026-12 起这是真正的模型请求（/v2/chat/completions），必须带官方 5.13.2 桌面头
+    // + x-device-token；旧的 web/5.5.6 头族会被上游判非官方渠道并吊销整条会话（401 / 12153）。
+    // 直接复用网关同一份官方头构造（自动附带设备令牌，取不到时回落）。
+    let mut h: HashMap<String, String> = crate::modules::gateway_wb::headers(
+        crate::modules::gateway_wb::Variant::OfficialScrub,
+        &token,
+        &uid,
+    )
+    .into_iter()
+    .collect();
     h.insert("Accept".to_string(), "text/event-stream".to_string());
-    h.insert("User-Agent".to_string(), DESKTOP_UA.to_string());
-    h.insert("X-Domain".to_string(), workbuddy_auth::API_ENDPOINT.to_string());
-    h.insert("X-Product".to_string(), "SaaS".to_string());
-    h.insert("X-Conversation-ID".to_string(), conv.clone());
-    h.insert(
-        "X-Request-ID".to_string(),
-        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0).to_string(),
-    );
-    h.insert("X-Agent-Intent".to_string(), "craft".to_string());
-    h.insert("X-Agent-Type".to_string(), "main".to_string());
-    h.insert("X-IDE-Name".to_string(), "WorkBuddy".to_string());
-    h.insert("X-IDE-Type".to_string(), "WorkBuddy".to_string());
-    h.insert("X-IDE-Version".to_string(), "5.5.6".to_string());
-    h.insert("x-codebuddy-request".to_string(), "1".to_string());
+    h.insert("x-conversation-id".to_string(), conv.clone());
     if !expert_id.trim().is_empty() {
         h.insert("X-Expert-Id".to_string(), expert_id.trim().to_string());
     }
 
-    let body = json!({
+    let mut body = json!({
         "model": "fast-model",
         "messages": [
             {"role": "system", "content": "You are a helpful assistant. 当前处于中文环境，使用简体中文回答。"},
@@ -866,6 +864,11 @@ pub async fn chat_with_expert(acc: &Value, expert_id: &str) -> Result<(String, S
         "stream": true,
         "stream_options": { "include_usage": true },
     });
+    let _ = crate::modules::gateway_wb::adapt(
+        &mut body,
+        crate::modules::gateway_wb::Variant::OfficialScrub,
+        "fast-model",
+    );
     let url = format!("{}/v2/chat/completions", workbuddy_auth::API_ENDPOINT);
     let (status, _v, text) = call(&url, "POST", Some(body), &h).await;
     if status != 200 {

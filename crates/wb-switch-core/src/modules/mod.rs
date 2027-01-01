@@ -73,6 +73,7 @@ pub mod update;
 pub mod workspace;
 pub mod workbuddy_accounts;
 pub mod workbuddy_at_rest;
+pub mod workbuddy_device_token;
 pub mod workbuddy_auth;
 pub mod workbuddy_automations;
 pub mod workbuddy_usage;

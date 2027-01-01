@@ -2172,8 +2172,14 @@ async fn forward(
     // 所以清单能拉、对话却被拦 —— 差别只在这两个头）。对话这条路径以前漏了。
     if cand.product == "workbuddy" || scope.starts_with("wb") {
         rb = rb
-            .header("user-agent", crate::modules::gateway_models::WORKBUDDY_UA)
+            .header(
+                "user-agent",
+                crate::modules::workbuddy_device_token::effective_ua(),
+            )
             .header("x-product", "SaaS");
+        if let Some(dev) = crate::modules::workbuddy_device_token::current_token() {
+            rb = rb.header("x-device-token", dev);
+        }
     }
 
     let resp = rb
@@ -3571,6 +3577,15 @@ fn trae_usage_looks_compacted(req: &Value, v: &Value) -> bool {
     let Some(pt) = v.pointer("/usage/prompt_tokens").and_then(Value::as_i64) else {
         return false;
     };
+    trae_prompt_tokens_looks_compacted(req, pt)
+}
+
+/// 「上游压缩/丢槽」判定（流式探测路径复用）：上游回报的 `prompt_tokens` 远小于
+/// 按请求规模估算的值。2027-01-01 gatt-v3 实测：trae-cn 通道对无后缀
+/// `deepseek-v4.1-flash` **间歇性**把 19k 字输入压到 ~2.6k tokens（4/14，账号无关），
+/// 模型丢 system 框架后输出英文漂移拒答（「no tools available」）。
+/// pt < 2000 的小请求不判（避免小请求误伤）。
+fn trae_prompt_tokens_looks_compacted(req: &Value, pt: i64) -> bool {
     if pt < 2000 {
         return false;
     }
@@ -6644,6 +6659,8 @@ async fn trae_v5_stream(
         let mut fin: Option<String> = None;
         let mut content_text = String::new();
         let mut tool_seen = false;
+        let mut seen_usage: Option<i64> = None;
+        let mut compacted = false;
         // 探测判定：
         // - 出现工具调用 → 立即提交；
         // - 正文超过缓冲上限 → 正常长答复，提交（不再等流结束）；
@@ -6661,6 +6678,9 @@ async fn trae_v5_stream(
                     for d in &ds {
                         if let Delta::Content(t) = d {
                             content_text.push_str(t);
+                        }
+                        if let Delta::Usage(u) = d {
+                            seen_usage = u.get("prompt_tokens").and_then(Value::as_i64);
                         }
                     }
                     pending.extend(ds);
@@ -6683,6 +6703,19 @@ async fn trae_v5_stream(
                     {
                         commit = false;
                     }
+                    // 「上游压缩/丢槽」：usage 已到且 prompt_tokens 远小于请求规模
+                    // → 上游大概率把输入压掉/丢槽（模型丢 system 框架会漂移出英文
+                    // 拒答）。attempt>0 也拦（压缩是上游状态问题，重试不解决就该
+                    // 报错让客户端换模型，而不是把漂移答复交出去）。出现工具调用时
+                    // 不拦——工具轮推进任务，压缩与否先放行。
+                    if commit && !tool_seen {
+                        if let Some(pt) = seen_usage {
+                            if trae_prompt_tokens_looks_compacted(req, pt) {
+                                commit = false;
+                                compacted = true;
+                            }
+                        }
+                    }
                     if !commit
                         && attempt > 0
                         && trae_probe_should_commit_after_retry(tool_seen, &content_text)
@@ -6693,7 +6726,7 @@ async fn trae_v5_stream(
                         break true;
                     }
                     if fin.is_some() {
-                        // 已结束但决策为不提交（意图停跑/空流）→ 重试。
+                        // 已结束但决策为不提交（意图停跑/空流/压缩可疑）→ 重试。
                         break false;
                     }
                 }
@@ -6714,23 +6747,32 @@ async fn trae_v5_stream(
         }
         last_err = Some((
             StatusCode::BAD_GATEWAY,
-            match (&probe_err, fin.as_deref()) {
-                (Some(e), _) => e.clone(),
-                (None, Some("content_filter")) => "Trae v5 回答被上游内容拦截（空流）".to_string(),
-                (None, Some(r)) if !content_text.is_empty() => format!(
-                    "Trae v5 模型只回「宣布意图」文本未调用工具就收尾（finish_reason={r}，已自动重试一次仍如此）"
-                ),
-                (None, Some(r)) => format!(
-                    "Trae v5 空流（finish_reason={r}，本账号已自动重试 {} 次仍如此）",
+            if compacted {
+                format!(
+                    "Trae v5 上游疑似压缩/丢弃输入（prompt_tokens 远小于请求规模），已自动重试 {} 次仍如此，建议换模型或稍后再试",
                     attempt
-                ),
-                (None, None) => {
-                    "Trae v5 返回了事件流，但没有正文也没有工具调用（空流）".to_string()
+                )
+            } else {
+                match (&probe_err, fin.as_deref()) {
+                    (Some(e), _) => e.clone(),
+                    (None, Some("content_filter")) => {
+                        "Trae v5 回答被上游内容拦截（空流）".to_string()
+                    }
+                    (None, Some(r)) if !content_text.is_empty() => format!(
+                        "Trae v5 模型只回「宣布意图」文本未调用工具就收尾（finish_reason={r}，已自动重试一次仍如此）"
+                    ),
+                    (None, Some(r)) => format!(
+                        "Trae v5 空流（finish_reason={r}，本账号已自动重试 {} 次仍如此）",
+                        attempt
+                    ),
+                    (None, None) => {
+                        "Trae v5 返回了事件流，但没有正文也没有工具调用（空流）".to_string()
+                    }
                 }
             },
         ));
-        // 当前失败形态的重试预算用完就退出（纯空流 4 次、其余 2 次）。
-        if attempt + 1 >= trae_v5_retry_budget(probe_err.is_some(), content_text.is_empty()) {
+        // 当前失败形态的重试预算用完就退出（纯空流/压缩可疑 4 次、其余 2 次）。
+        if attempt + 1 >= trae_v5_retry_budget(probe_err.is_some(), content_text.is_empty() || compacted) {
             break;
         }
     }
@@ -6899,6 +6941,8 @@ async fn trae_agent_stream(
         let mut fin: Option<String> = None;
         let mut content_text = String::new();
         let mut tool_seen = false;
+        let mut seen_usage: Option<i64> = None;
+        let mut compacted = false;
         let committed = loop {
             match reader.next_batch().await {
                 Ok(Some(ds)) => {
@@ -6911,6 +6955,9 @@ async fn trae_agent_stream(
                     for d in &ds {
                         if let Delta::Content(t) = d {
                             content_text.push_str(t);
+                        }
+                        if let Delta::Usage(u) = d {
+                            seen_usage = u.get("prompt_tokens").and_then(Value::as_i64);
                         }
                     }
                     pending.extend(ds);
@@ -6933,6 +6980,16 @@ async fn trae_agent_stream(
                     {
                         commit = false;
                     }
+                    // 「上游压缩/丢槽」：与 v5 流式循环同口径（attempt>0 也拦，
+                    // 出现工具调用时不拦）。
+                    if commit && !tool_seen {
+                        if let Some(pt) = seen_usage {
+                            if trae_prompt_tokens_looks_compacted(req, pt) {
+                                commit = false;
+                                compacted = true;
+                            }
+                        }
+                    }
                     if !commit
                         && attempt > 0
                         && trae_probe_should_commit_after_retry(tool_seen, &content_text)
@@ -6943,7 +7000,7 @@ async fn trae_agent_stream(
                         break true;
                     }
                     if fin.is_some() {
-                        // 已结束但决策为不提交（意图停跑/空流）→ 重试。
+                        // 已结束但决策为不提交（意图停跑/空流/压缩可疑）→ 重试。
                         break false;
                     }
                 }
@@ -6964,6 +7021,11 @@ async fn trae_agent_stream(
         }
         last = Some(match probe_err {
             Some(e) => (StatusCode::BAD_GATEWAY, e),
+            None if compacted => (
+                StatusCode::BAD_GATEWAY,
+                "Trae agent-v3 上游疑似压缩/丢弃输入（prompt_tokens 远小于请求规模），已自动重试仍如此，建议换模型或稍后再试"
+                    .to_string(),
+            ),
             None if !content_text.is_empty() => (
                 StatusCode::BAD_GATEWAY,
                 "Trae agent-v3 模型只回「宣布意图」文本未调用工具就收尾（已自动重试一次仍如此）"
@@ -7645,6 +7707,29 @@ mod tests {
         assert!(!super::wb_json_reply_is_empty(&with_tools));
         // 结构异常（无 choices）不拦，维持原透传行为。
         assert!(!super::wb_json_reply_is_empty(&serde_json::json!({"error": {"code": 500}})));
+    }
+
+    /// 压缩/丢槽判定：19k 字请求上游只回 ~2.6k tokens 必须命中（gatt-v3 13:07 实测形态）。
+    #[test]
+    fn trae_prompt_tokens_compacted_detection() {
+        let req = serde_json::json!({
+            "messages": [
+                {"role": "system", "content": "你是平台助手。".repeat(400)},
+                {"role": "user", "content": "画布排查背景。".repeat(3000)}
+            ]
+        });
+        // est：~23.8k 中文字 × 0.6 ≈ 14.3k tokens，阈值 est×0.6 ≈ 8.6k。
+        // 骤降形态（gatt-v3 13:07 实测 ~2.6k）必须命中。
+        assert!(super::trae_prompt_tokens_looks_compacted(&req, 2703));
+        assert!(super::trae_prompt_tokens_looks_compacted(&req, 2601));
+        assert!(super::trae_prompt_tokens_looks_compacted(&req, 7669));
+        // 正常轮（≥ est×0.6）不得误伤。
+        assert!(!super::trae_prompt_tokens_looks_compacted(&req, 9214));
+        assert!(!super::trae_prompt_tokens_looks_compacted(&req, 11500));
+        // 小请求不判。
+        let small = serde_json::json!({"messages": [{"role": "user", "content": "hi"}]});
+        assert!(!super::trae_prompt_tokens_looks_compacted(&small, 100));
+        assert!(!super::trae_prompt_tokens_looks_compacted(&small, 2601));
     }
 
     // -----------------------------------------------------------------

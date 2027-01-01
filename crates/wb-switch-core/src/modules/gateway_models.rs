@@ -302,14 +302,19 @@ async fn discover_workbuddy() -> (Vec<DiscoveredModel>, SourceReport) {
         }
     };
 
-    let resp = client
+    let mut rb = client
         .get("https://www.workbuddy.cn/v3/config")
         .header("authorization", format!("Bearer {token}"))
-        .header("user-agent", WORKBUDDY_UA)
+        .header(
+            "user-agent",
+            crate::modules::workbuddy_device_token::effective_ua(),
+        )
         .header("x-product", "SaaS")
-        .header("accept", "application/json")
-        .send()
-        .await;
+        .header("accept", "application/json");
+    if let Some(tok) = crate::modules::workbuddy_device_token::current_token() {
+        rb = rb.header("x-device-token", tok);
+    }
+    let resp = rb.send().await;
 
     let (found, note) = match resp {
         Ok(r) if r.status().is_success() => match r.json::<Value>().await {

@@ -47,13 +47,15 @@ use std::path::PathBuf;
 
 use crate::modules::config::{now_ms, store_dir};
 
-/// 官方客户端版本。**客户端升级后必须跟着改**（上游按版本校验，旧版会被判 12403 / 11128）。
+/// 官方客户端版本兜底（运行时优先取本机已安装客户端版本，见
+/// `workbuddy_device_token::effective_client_versions`）。**客户端升级后这里可保持不变**，
+/// 仅在本机未安装客户端 / 测试构建时生效。
 ///
 /// 取证方式：`C:\Program Files\WorkBuddy\resources\install-manifest.json` 的 `appVersion`。
 pub const CLIENT_VERSION: &str = "5.13.2";
-/// 官方客户端内置 CLI 版本（UA 第三段）。
+/// 官方客户端内置 CLI 版本（UA 第三段）兜底。
 pub const CLIENT_CLI_VERSION: &str = "2.185.0";
-/// 官方 WorkBuddy 5.13.2 桌面客户端 UA（双写 + CLI 三段）。
+/// 官方 WorkBuddy 5.13.2 桌面客户端 UA（双写 + CLI 三段）兜底。
 pub const CLIENT_UA: &str = "WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0";
 
 /// 一个伪装档位。
@@ -130,16 +132,36 @@ pub fn is_channel_block(status: u16, text: &str) -> bool {
 ///
 /// `OfficialScrub` / `SystemAsUser*` 用官方全套头；`Legacy` 保持旧行为不变。
 pub fn headers(_variant: Variant, token: &str, uid: &str) -> Vec<(String, String)> {
+    // ⚠️ 2026-12 起（issue #312）：CN 官方 5.13.2 客户端模型请求还带 `x-device-token`
+    // （本机 turing-sdk 签发、约 5 分钟轮换）。不带该头的请求会被上游「先放行一次、
+    // 随后吊销整条会话」→ 401/12153 `refresh token revoked`，连带桌面端被踢。
+    // 取不到时回落「不附带」的旧形态（不伪造）。
+    let device = crate::modules::workbuddy_device_token::current_token();
+    headers_with_device_token(_variant, token, uid, device.as_deref())
+}
+
+/// 带头构造的纯函数（便于单测断言附带/不附带两种形态）。
+fn headers_with_device_token(
+    _variant: Variant,
+    token: &str,
+    uid: &str,
+    device_token: Option<&str>,
+) -> Vec<(String, String)> {
     // ⚠️ 2026-12-24（参考 issue #345 / WorkBuddy 5.13.2 客户端抓包）：
     // 旧的 web 风格头（Origin/Referer/Accept-Language/X-CodeBuddy-Request/X-Requested-With/
     // X-Private-Data/企业头）与 `WorkBuddy/5.9.3` UA 已不是客户端目前发送的形状，
     // 上游会「先 200 后立即 401」并吊销会话。所有档位统一发官方 5.13.2 桌面头；
     // 档位只保留请求体适配差异（system 清洗/搬运），不再靠换头兜底（换回旧头 = 触发 401）。
+    //
+    // 版本段优先取本机已安装客户端（`install-manifest.json` + `cli/package.json`），
+    // 客户端升级后自动跟上；探测不到时回落编译期常量。
+    let (app_ver, cli_ver) = crate::modules::workbuddy_device_token::effective_client_versions();
+    let ua = format!("WorkBuddy/{app_ver} WorkBuddy/{app_ver} CLI/{cli_ver}");
     let mut h: Vec<(String, String)> = vec![
         ("content-type".into(), "application/json".into()),
         ("accept".into(), "application/json, text/event-stream".into()),
         ("authorization".into(), format!("Bearer {token}")),
-        ("user-agent".into(), CLIENT_UA.to_string()),
+        ("user-agent".into(), ua),
         ("x-agent-core".into(), "agent-cli".into()),
         ("x-agent-intent".into(), "craft".into()),
         ("x-agent-purpose".into(), "conversation".into()),
@@ -147,10 +169,13 @@ pub fn headers(_variant: Variant, token: &str, uid: &str) -> Vec<(String, String
         ("x-agent-type".into(), "main".into()),
         ("x-ide-name".into(), "WorkBuddy".into()),
         ("x-ide-type".into(), "WorkBuddy".into()),
-        ("x-ide-version".into(), CLIENT_VERSION.into()),
+        ("x-ide-version".into(), app_ver),
         ("x-domain".into(), "www.workbuddy.cn".into()),
         ("x-product".into(), "SaaS".into()),
     ];
+    if let Some(tok) = device_token.map(str::trim).filter(|t| !t.is_empty()) {
+        h.push(("x-device-token".into(), tok.to_string()));
+    }
     if !uid.trim().is_empty() {
         h.push(("x-user-id".into(), uid.trim().to_string()));
     }
@@ -781,5 +806,20 @@ mod tests {
         let no_uid = headers(Variant::Legacy, "tok", "");
         assert!(no_uid.iter().all(|(n, _)| n != "x-user-id" && n != "x-no-user-id"));
         assert!(no_uid.iter().any(|(n, _)| n == "x-ide-type"), "Legacy 档也发官方头，避免回落旧头触发 401");
+
+        // x-device-token：取到才附带（且不能重复），取不到保持旧 24 头形态。
+        let with_dev = headers_with_device_token(Variant::OfficialScrub, "tok", "uid-1", Some("v3:abc"));
+        assert_eq!(
+            with_dev.iter().filter(|(n, _)| n == "x-device-token").count(),
+            1,
+            "设备令牌只能出现一次"
+        );
+        assert_eq!(
+            with_dev.iter().find(|(n, _)| n == "x-device-token").map(|(_, v)| v.as_str()),
+            Some("v3:abc")
+        );
+        assert_eq!(with_dev.len(), 25, "官方头 + 设备令牌");
+        let blank_dev = headers_with_device_token(Variant::OfficialScrub, "tok", "uid-1", Some("  "));
+        assert!(blank_dev.iter().all(|(n, _)| n != "x-device-token"), "空白令牌不得写入");
     }
 }

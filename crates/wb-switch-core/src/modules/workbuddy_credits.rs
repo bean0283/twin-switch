@@ -560,6 +560,9 @@ fn build_auth_headers(account: &Value) -> HashMap<String, String> {
         "Accept".to_string(),
         "application/json, text/plain, */*".to_string(),
     );
+    // CN 设备令牌：与官方客户端一致。缺失时上游会「先放行一次、随后吊销整条会话」
+    // （401/12153 refresh token revoked）；取不到就不附带（不伪造）。
+    crate::modules::workbuddy_device_token::attach_header(&mut headers);
     headers
 }
 
@@ -592,7 +595,7 @@ fn refresh_headers(account: &Value, refresh_token: &str) -> HashMap<String, Stri
     headers.insert("X-Auth-Refresh-Source".to_string(), "plugin".to_string());
     headers.insert(
         "User-Agent".to_string(),
-        crate::modules::gateway_models::WORKBUDDY_UA.to_string(),
+        crate::modules::workbuddy_device_token::effective_ua(),
     );
     headers
 }
@@ -647,7 +650,7 @@ async fn refresh_account_token(mut account: Value) -> (Value, Option<String>) {
             return (
                 account,
                 Some(format!(
-                    "登录已失效（{label}），refresh token 已被服务端作废/吊销，这个账号需要重新登录一次 —— 不是网络或代理问题。上游原文：{}",
+                    "登录已失效（{label}），refresh token 已被服务端作废/吊销。请先退出其他持有该账号的客户端/工具（多端争用一次性 refresh token 或模型请求缺少设备令牌都会触发整族吊销），再重新登录一次 —— 不是网络或代理问题。上游原文：{}",
                     msg.chars().take(160).collect::<String>()
                 )),
             );
@@ -1969,8 +1972,9 @@ async fn query_account(account: &CreditAccount) -> Value {
              想让它长期有效，添加时请一并粘贴 refresh_token（本工具会在快到期时自动续期）"
                 .to_string()
         } else {
-            "该账号的登录会话已在别处重新登录而失效（refresh token 被作废）\
-             ⇒ 请用「扫码添加账号」重新授权（或等本工具启动时自动导入本机登录态）"
+            "该账号的登录会话已被服务端吊销（refresh token 被作废）\
+             ⇒ 请先确认该账号没有同时登录在官方客户端 / 其他电脑 / 其他工具（多端争用一次性 \
+             refresh token 或上游风控都会触发吊销），再用「扫码添加账号」重新授权（或等本工具启动时自动导入本机登录态）"
                 .to_string()
         };
         match &refresh_note {
@@ -1991,7 +1995,7 @@ async fn query_account(account: &CreditAccount) -> Value {
             Some(if no_refresh {
                 "手填的 access_token 已失效（401，且没有 refresh_token 可续期）"
             } else {
-                "登录态已被服务端作废（401，账号在别处重新登录过）"
+                "登录态已被服务端作废（401：可能被上游风控吊销或账号在别处重新登录过）"
             }),
         );
     }

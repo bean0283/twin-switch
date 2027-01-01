@@ -312,6 +312,7 @@ fn wb_headers(token: &str, uid: &str) -> HashMap<String, String> {
     if !uid.trim().is_empty() {
         h.insert("X-User-Id".to_string(), uid.trim().to_string());
     }
+    crate::modules::workbuddy_device_token::attach_header(&mut h);
     h
 }
 
