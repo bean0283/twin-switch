@@ -6505,14 +6505,49 @@ impl TraeCred {
     }
 }
 
-/// 第一次 v5 请求（非 2xx 时：404/5900000 回退回退 v3，4026 减半预算重试，其余报错）。
+/// v5 返回这些响应时，视为**该模型/该账号在 v5 上不可用**，应交回 agent-v3 兜底，
+/// 而不是直接把错误丢给客户端（也不该换号/冷却账号）。
+///
+/// 依据（2026-12-31）：
+/// - `404` / `code 5900000`：端点不存在或该模型不在 v5 agent 提供（原有规则）；
+/// - `HTTP 400 + code 4001 + invalid request/envelope/body`：issue #41——同一账号同一
+///   模型走 v5 请求体校验被拒（`{"code":4001,"message":"invalid request"}`），走 v3
+///   稳定 200；同类项目 dsh-our-free-model #1499/PR #1516 也收窄到「HTTP 400 且原文
+///   点名信封」才回退；
+/// - `HTTP 403 + code 4011/access_rejected [U002]`：dsh-connect-trae #170 实测同 token
+///   同模型 v3 可用；真正 429 或不带 U002 的 403 不回退，避免放大限流。
+fn trae_v5_should_fallback_v3(status: StatusCode, msg: &str) -> bool {
+    if status == StatusCode::NOT_FOUND || msg.contains("5900000") {
+        return true;
+    }
+    let lower = msg.to_ascii_lowercase();
+    let code_4001 = lower.contains("\"code\":4001")
+        || lower.contains("code 4001")
+        || lower.contains("code=4001")
+        || lower.contains("\"code\": 4001");
+    let invalid_envelope = lower.contains("invalid request")
+        || lower.contains("invalid envelope")
+        || lower.contains("invalid request body");
+    if status == StatusCode::BAD_REQUEST && code_4001 && invalid_envelope {
+        return true;
+    }
+    if status == StatusCode::FORBIDDEN
+        && (lower.contains("access_rejected") || lower.contains("u002"))
+        && (lower.contains("4011") || lower.contains("access_rejected"))
+    {
+        return true;
+    }
+    false
+}
+
+/// 第一次 v5 请求（非 2xx 时：404/5900000/4001/v5-U002 回退 v3，4026 减半预算重试，其余报错）。
 async fn trae_v5_first_response(
     state: &TraeV5State,
 ) -> Result<reqwest::Response, V5FlowError> {
     match trae_v5_send_json(&state.cred, &state.base_body, state.timeout_s).await {
         Ok(r) => Ok(r),
         Err((code, msg)) => {
-            if code == StatusCode::NOT_FOUND || msg.contains("5900000") {
+            if trae_v5_should_fallback_v3(code, &msg) {
                 return Err(V5FlowError::Fallback);
             }
             if msg.contains("4026") {
@@ -6731,7 +6766,7 @@ async fn trae_agent_forward(
                 || trae_usage_looks_compacted(req, &v) => {}
         Ok(v) => return Ok(v),
         Err(V5FlowError::Fail(st, msg)) => {
-            if !trae_v5_fail_should_fallback_v3(&msg) {
+            if !trae_v5_fail_should_fallback_v3(st, &msg) {
                 return Err((st, msg));
             }
         }
@@ -6828,7 +6863,7 @@ async fn trae_agent_stream(
         Ok(up) => return Ok(up),
         Err(V5FlowError::Fallback) => {}
         Err(V5FlowError::Fail(st, msg)) => {
-            if !trae_v5_fail_should_fallback_v3(&msg) {
+            if !trae_v5_fail_should_fallback_v3(st, &msg) {
                 return Err((st, msg));
             }
         }
@@ -7059,8 +7094,10 @@ fn trae_v5_retry_budget(probe_err: bool, no_content: bool) -> u8 {
 /// 是「Trae 返回了事件流，但没有正文也没有工具调用（…）」。两类都说明 v5
 /// 通道对这个 prompt 放不出内容，换通道是最后的翻盘手段（v3 通道对同一
 /// prompt 的渲染/采样路径不同，实测可解 v5 空流会话）。
-fn trae_v5_fail_should_fallback_v3(msg: &str) -> bool {
-    msg.contains("空流") || msg.contains("没有正文")
+fn trae_v5_fail_should_fallback_v3(status: StatusCode, msg: &str) -> bool {
+    trae_v5_should_fallback_v3(status, msg)
+        || msg.contains("空流")
+        || msg.contains("没有正文")
 }
 
 /// 探测期提交决策（纯函数，便于单测）：返回 true = 提交给客户端，false =
@@ -8511,15 +8548,23 @@ mod trae_agent_tests {
         assert_eq!(trae_v5_retry_budget(true, false), 2);
         assert_eq!(trae_v5_retry_budget(true, true), 2);
         // 空流类错误 → 允许回退 v3 兜底。
-        assert!(trae_v5_fail_should_fallback_v3("Trae v5 空流（finish_reason=stop）"));
         assert!(trae_v5_fail_should_fallback_v3(
+            StatusCode::BAD_GATEWAY,
+            "Trae v5 空流（finish_reason=stop）"
+        ));
+        assert!(trae_v5_fail_should_fallback_v3(
+            StatusCode::BAD_GATEWAY,
             "Trae 返回了事件流，但没有正文也没有工具调用（只可能是空回答或被拦）"
         ));
         // 意图停跑 / 上游硬错误不回退。
         assert!(!trae_v5_fail_should_fallback_v3(
+            StatusCode::BAD_GATEWAY,
             "Trae v5 模型只回「宣布意图」文本未调用工具就收尾（finish_reason=stop，已自动重试一次仍如此）"
         ));
-        assert!(!trae_v5_fail_should_fallback_v3("Trae 上游返回 HTTP 401：未授权"));
+        assert!(!trae_v5_fail_should_fallback_v3(
+            StatusCode::UNAUTHORIZED,
+            "Trae 上游返回 HTTP 401：未授权"
+        ));
     }
 
     #[test]
@@ -8813,5 +8858,47 @@ data: {"task_completion":true}
         st.data_lines = vec![r#"{"code":4026,"message":"compact"}"#.into()];
         trae_v5_handle_frame(&mut st, &mut out);
         assert_eq!(st.stream_err, Some((4026, "compact".to_string())));
+    }
+
+    #[test]
+    fn v5_fallback_selection_covers_issue41_and_u002() {
+        // issue #41：HTTP 400 + code 4001 invalid request（该账号该模型 v5 请求体校验拒绝）→ 回退 v3
+        assert!(trae_v5_should_fallback_v3(
+            StatusCode::BAD_REQUEST,
+            "Trae 上游返回 HTTP 400：{\"code\":4001,\"message\":\"invalid request\"}"
+        ));
+        // dsh #170：HTTP 403 + 4011/U002 → 回退 v3
+        assert!(trae_v5_should_fallback_v3(
+            StatusCode::FORBIDDEN,
+            "Trae 上游返回 HTTP 403：{\"code\":4011,\"message\":\"access_rejected [U002]\"}"
+        ));
+        // 原有规则：404 / 5900000
+        assert!(trae_v5_should_fallback_v3(StatusCode::NOT_FOUND, "not found"));
+        assert!(trae_v5_should_fallback_v3(
+            StatusCode::BAD_REQUEST,
+            "Trae 上游返回 HTTP 400：{\"code\":5900000,\"message\":\"model unsupported\"}"
+        ));
+        // 不回退：真正的 429、普通 403、其它 400 参数错（避免放大限流 / 掩盖请求错）
+        assert!(!trae_v5_should_fallback_v3(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Trae 上游返回 HTTP 429：{\"code\":429,\"message\":\"rate limit\"}"
+        ));
+        assert!(!trae_v5_should_fallback_v3(
+            StatusCode::FORBIDDEN,
+            "Trae 上游返回 HTTP 403：forbidden"
+        ));
+        assert!(!trae_v5_should_fallback_v3(
+            StatusCode::BAD_REQUEST,
+            "Trae 上游返回 HTTP 400：{\"code\":4001,\"message\":\"rate limit\"}"
+        ));
+        assert!(!trae_v5_should_fallback_v3(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Trae 上游返回 HTTP 500：{\"code\":4001,\"message\":\"invalid request\"}"
+        ));
+        // 空流 / 没有正文仍走原有回退分支
+        assert!(trae_v5_fail_should_fallback_v3(
+            StatusCode::BAD_GATEWAY,
+            "Trae v5 空流重试后仍失败"
+        ));
     }
 }
