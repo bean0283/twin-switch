@@ -2658,6 +2658,14 @@ export async function gatewayPool(): Promise<unknown> {
   return invoke("gateway_pool");
 }
 
+/** 开放 / 关闭账号池里的某个账号（关闭后不参与选号 / 换号 / 预览 / 额度汇总）。 */
+export async function gatewayPoolSetOpen(
+  key: string,
+  open: boolean,
+): Promise<{ ok: boolean; disabled: string[] }> {
+  return call("gateway_pool_set_open", { key, open });
+}
+
 /** 积分共享的选号策略。 */
 export type CreditPolicy = "strict" | "sticky" | "pinned" | "priority";
 

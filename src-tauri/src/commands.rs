@@ -3820,6 +3820,16 @@ pub async fn gateway_pool() -> Result<Value, String> {
     Ok(json!(gateway_pool::snapshot()))
 }
 
+/// 开放 / 关闭账号池里的某个账号。
+///
+/// 关闭后仍保留在账号池列表里（可重新开放），但不参与选号 / 换号 / 预览 / 额度汇总，
+/// 用来把不想动用的账号挡在池子外，避免整池被坏请求或异常账号拖累。
+#[tauri::command]
+pub async fn gateway_pool_set_open(key: String, open: bool) -> Result<Value, String> {
+    let disabled = off_main(move || gateway_pool::set_open(&key, open)).await??;
+    Ok(json!({ "ok": true, "disabled": disabled }))
+}
+
 /// 账号优先级顺序（用户在账号池里拖出来的）。
 #[tauri::command]
 pub async fn gateway_priority_get() -> Value {

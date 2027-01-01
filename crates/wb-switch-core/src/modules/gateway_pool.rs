@@ -16,8 +16,8 @@
 //! 1. **额度未知 ≠ 为 0**：查不到就留 `None`，不许填 0（填 0 等于把一个能用的号永久排除）。
 //! 2. **没有凭据的账号不进池**：否则选号会选到一个发不出请求的空壳。
 
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use serde::Serialize;
@@ -44,6 +44,11 @@ pub struct PoolEntry {
     /// 能不能用；不能时 `reason` 说明原因。
     pub usable: bool,
     pub reason: Option<String>,
+    /// 用户是否在「账号池」里开放了这个账号（默认开放）。
+    ///
+    /// 关闭后：仍保留在账号池列表里（可随时重新开放），但**不参与任何选号 / 预览 /
+    /// 换号 / 额度汇总**，也不会因为请求失败被冷却 —— 用来把不想动用的账号挡在池子外。
+    pub open: bool,
     /// 冷却截止（毫秒）—— 上游报错后由 [`apply_error`] 写入，`None` = 没在冷却。
     pub cooldown_until: Option<i64>,
     /// 冷却的**原因类别**（`auth_dead` / `transient` / `balance_exhausted` / `rate_limited`）。
@@ -148,6 +153,87 @@ pub fn sticky_forget(conv: &str) {
     }
 }
 
+/// 账号池「开放」设置落盘文件（只存被关闭的账号 key，默认全部开放）。
+const POOL_SETTINGS_FILE: &str = "gateway-pool-settings.json";
+
+fn pool_settings_path() -> PathBuf {
+    store_dir().join(POOL_SETTINGS_FILE)
+}
+
+/// 账号池开放状态缓存：`None` = 尚未读盘。
+static DISABLED_KEYS: OnceLock<Mutex<Option<BTreeSet<String>>>> = OnceLock::new();
+
+fn disabled_state() -> &'static Mutex<Option<BTreeSet<String>>> {
+    DISABLED_KEYS.get_or_init(|| Mutex::new(None))
+}
+
+fn load_disabled_from(path: &Path) -> BTreeSet<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| {
+            v.get("disabled").and_then(Value::as_array).map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+        })
+        .unwrap_or_default()
+}
+
+fn save_disabled_to(path: &Path, disabled: &BTreeSet<String>) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("建目录失败：{e}"))?;
+    }
+    let list: Vec<&String> = disabled.iter().collect();
+    let text = serde_json::to_string_pretty(&serde_json::json!({
+        "version": 1,
+        "disabled": list,
+    }))
+    .map_err(|e| e.to_string())?;
+    crate::modules::config::atomic_write(path, &text)
+        .map_err(|e| format!("写 {} 失败：{e}", path.display()))
+}
+
+/// 纯状态变更（便于单测）：`open=true` 从关闭表移除，`false` 加入。
+fn set_open_in(disabled: &mut BTreeSet<String>, key: &str, open: bool) {
+    if open {
+        disabled.remove(key);
+    } else {
+        disabled.insert(key.to_string());
+    }
+}
+
+fn disabled_keys() -> BTreeSet<String> {
+    let mut g = disabled_state().lock().unwrap_or_else(|e| e.into_inner());
+    if g.is_none() {
+        *g = Some(load_disabled_from(&pool_settings_path()));
+    }
+    g.as_ref().cloned().unwrap_or_default()
+}
+
+/// 这个账号当前是否对网关开放（默认开放）。
+pub fn is_open(key: &str) -> bool {
+    !disabled_keys().contains(key)
+}
+
+/// 开放 / 关闭一个账号；返回落盘后的关闭列表。
+pub fn set_open(key: &str, open: bool) -> Result<Vec<String>, String> {
+    let key = key.trim();
+    if key.is_empty() {
+        return Err("账号 key 不能为空".into());
+    }
+    let path = pool_settings_path();
+    let mut g = disabled_state().lock().unwrap_or_else(|e| e.into_inner());
+    let mut disabled = g.clone().unwrap_or_else(|| load_disabled_from(&path));
+    set_open_in(&mut disabled, key, open);
+    save_disabled_to(&path, &disabled)?;
+    *g = Some(disabled.clone());
+    Ok(disabled.into_iter().collect())
+}
+
 /// 全部账号（已排序：最紧迫在前）。
 pub fn snapshot() -> Vec<PoolEntry> {
     let mut out = Vec::new();
@@ -211,9 +297,12 @@ pub fn snapshot() -> Vec<PoolEntry> {
     with_cooldowns(out, None)
 }
 
-/// 只有可用的。
+/// 只有可用的（**且用户已开放** —— 关闭的账号绝不能被选号 / 预览 / 换号看到）。
 pub fn usable() -> Vec<PoolEntry> {
-    snapshot().into_iter().filter(|e| e.usable).collect()
+    snapshot()
+        .into_iter()
+        .filter(|e| e.usable && e.open)
+        .collect()
 }
 
 // ---------------------------------------------------------------- 积分保底
@@ -756,7 +845,9 @@ pub fn last_error() -> Option<String> {
 /// `model` = 当前要用的模型：给了就按「整号冷却 或 该模型冷却」算有效冷却，
 /// 这样「只在这个模型上被限」的号会被排到后面，而它在别的模型上仍然能用。
 fn with_cooldowns(mut entries: Vec<PoolEntry>, model: Option<&str>) -> Vec<PoolEntry> {
+    let disabled = disabled_keys();
     for e in entries.iter_mut() {
+        e.open = !disabled.contains(&e.key);
         e.cooldown_until = cooling_until(&e.key, model);
         e.cooldown_kind = cooling_kind(&e.key, model).map(str::to_string);
         e.limited_models = model_limits(&e.key);
@@ -787,6 +878,7 @@ fn qoder_entries() -> Vec<PoolEntry> {
                 remaining: a.credits,
                 expires_at: a.credits_expire_at,
                 usable,
+                open: true,
                 cooldown_until: None,
                 cooldown_kind: None,
                 limited_models: Vec::new(),
@@ -893,6 +985,7 @@ fn workbuddy_entries() -> Vec<PoolEntry> {
                 remaining,
                 expires_at,
                 usable,
+                open: true,
                 cooldown_until: None,
                 cooldown_kind: None,
                 limited_models: Vec::new(),
@@ -1129,6 +1222,7 @@ fn trae_entries() -> Vec<PoolEntry> {
             remaining,
             expires_at,
             usable: has_cred && !expired,
+            open: true,
             reason: if !has_cred {
                 Some("缺少可用登录态｜到 Trae 账号页用「扫码添加账号」重新授权这个账号".into())
             } else if expired {
@@ -1208,6 +1302,29 @@ pub fn scope_alias(scope: &str) -> &str {
     }
 }
 
+/// 明确由某一家产品**专有**的模型：归一化名 → 允许的作用域。
+///
+/// 为什么要在目录之外再钉一遍：模型目录由 GitHub 同步 + 本机扫描/手动添加，
+/// 一旦清单里被写进别家作用域，`deepseek-v4.1-flash-1214` 这种 Trae 专有模型
+/// 在 Trae 账号池失败时就会被轮询到 WorkBuddy 账号池 —— 上游必然回
+/// `11102 model not found`，既浪费请求，又可能因错误请求把正常账号拉进冷却。
+/// （2027-01-01 用户明确要求：Trae 专有模型失败后不得跨到 WorkBuddy 账号池。）
+///
+/// 只列真正跨产品不共用的模型；共用的同名模型（如 `deepseek-v4.1-flash`）不在此表，
+/// 继续按目录允许跨产品选号。
+const EXCLUSIVE_MODEL_SCOPES: &[(&str, &[&str])] = &[
+    ("deepseekv41flash1214", &["trae-cn"]),
+];
+
+/// 查模型是否被限定在固定作用域（仅归一化名精确命中；共用/未知模型返回 None）。
+fn exclusive_scopes_for(model: &str) -> Option<&'static [&'static str]> {
+    let want = normalize_model_key(model);
+    EXCLUSIVE_MODEL_SCOPES
+        .iter()
+        .find(|(name, _)| *name == want)
+        .map(|(_, scopes)| *scopes)
+}
+
 pub fn resolve_scopes(model: &str) -> Result<(String, Vec<String>), String> {
     let model = model.trim();
     if model.is_empty() {
@@ -1224,7 +1341,30 @@ pub fn resolve_scopes(model: &str) -> Result<(String, Vec<String>), String> {
                  或短别名 trae / trae-g / wb / wb-g / qoder / qoder-g）"
             ));
         }
-        return Ok((rest.trim().to_string(), vec![ns.to_string()]));
+        let bare = rest.trim().to_string();
+        // ① 专有模型硬约束：如 deepseek-v4.1-flash-1214 只能走 trae-cn，
+        //    任何别家前缀（例如 `wb:`）一律拒绝，绝不落进别家账号池。
+        if let Some(allowed) = exclusive_scopes_for(&bare) {
+            if !allowed.iter().any(|s| *s == ns) {
+                return Err(format!(
+                    "模型 {bare} 是 {} 专有模型，不能使用 {ns} 账号池（已拒绝，不会轮询到其他产品）",
+                    allowed.join(" / ")
+                ));
+            }
+        }
+        // ② 目录校验：模型确实存在于目录、但不在前缀指定的作用域里 ⇒ 拒绝。
+        //    防止「Trae 专有模型失败后，客户端/调用方改带 wb: 前缀重试」把请求送进
+        //    WorkBuddy 账号池（上游只回 11102 模型不存在，却会污染池子/冷却）。
+        //    目录里完全没有的未知模型仍放行（允许用户用 `作用域:新模型名` 试新模型）。
+        let rows = crate::modules::gateway_models::catalog_rows(None);
+        let (_canon, present) = match_scopes_in_rows(&rows, &bare);
+        if !present.is_empty() && !present.iter().any(|s| s == ns) {
+            return Err(format!(
+                "模型 {bare} 不在 {ns} 的模型清单里（仅支持 {}），已拒绝：不会改派到其他产品的账号池",
+                present.join(" / ")
+            ));
+        }
+        return Ok((bare, vec![ns.to_string()]));
     }
 
     let catalog = catalog();
@@ -1238,7 +1378,7 @@ pub fn resolve_scopes(model: &str) -> Result<(String, Vec<String>), String> {
     // 清单三元组（作用域 / 代号 / 公开名）—— 与界面分组、`/v1/models` 同一个出口。
     // Qoder 的公开名是客户端里显示的名字（`GLM-5.3`），代号 `gmodel` 不外露。
     let rows = crate::modules::gateway_models::catalog_rows(None);
-    let (canonical, scopes) = match_scopes_in_rows(&rows, model);
+    let (canonical, mut scopes) = match_scopes_in_rows(&rows, model);
     if scopes.is_empty() {
         let known = rows
             .iter()
@@ -1246,6 +1386,18 @@ pub fn resolve_scopes(model: &str) -> Result<(String, Vec<String>), String> {
             .collect::<Vec<_>>()
             .join("、");
         return Err(format!("模型 {model:?} 不在模型目录里。已知：{known}"));
+    }
+    // 专有模型硬约束：即使目录里（GitHub 同步/手动添加/本机扫描）被写进了别的作用域，
+    // 也只允许派到归属作用域（例如 1214 只认 trae-cn），失败换号也只在它自己的池子里。
+    let lookup_name = canonical.clone().unwrap_or_else(|| model.to_string());
+    if let Some(allowed) = exclusive_scopes_for(&lookup_name) {
+        scopes.retain(|s| allowed.iter().any(|a| a == s));
+        if scopes.is_empty() {
+            return Err(format!(
+                "模型 {lookup_name} 是 {} 专有模型，当前候选作用域里没有它（不会派到其他产品账号池）",
+                allowed.join(" / ")
+            ));
+        }
     }
     Ok((canonical.unwrap_or_else(|| model.to_string()), scopes))
 }
@@ -1476,6 +1628,7 @@ mod floor_tests {
             remaining,
             expires_at: None,
             usable: true,
+            open: true,
             reason: None,
             cooldown_until: None,
             cooldown_kind: None,
@@ -1599,6 +1752,7 @@ mod tests {
             remaining: Some(100.0),
             expires_at: exp,
             usable: true,
+            open: true,
             reason: None,
             cooldown_until: None,
             cooldown_kind: None,
@@ -1693,6 +1847,51 @@ mod tests {
         let (model, scopes) = resolve_scopes("trae-cn:glm-5").unwrap();
         assert_eq!(model, "glm-5");
         assert_eq!(scopes, vec!["trae-cn".to_string()]);
+    }
+
+    /// 2027-01-01 用户要求：`deepseek-v4.1-flash-1214` 是 Trae 专有模型，
+    /// 失败/重试时绝不能轮询到 WorkBuddy 账号池（`wb:` 前缀必须直接拒绝）。
+    #[test]
+    fn exclusive_trae_model_never_routes_to_workbuddy_pool() {
+        assert_eq!(
+            exclusive_scopes_for("deepseek-v4.1-flash-1214").map(|s| s.to_vec()),
+            Some(vec!["trae-cn"])
+        );
+        assert_eq!(
+            exclusive_scopes_for("DeepSeek-V4.1-Flash-1214").map(|s| s.to_vec()),
+            Some(vec!["trae-cn"])
+        );
+        // 共用的不带后缀模型不受限
+        assert!(exclusive_scopes_for("deepseek-v4.1-flash").is_none());
+        for m in [
+            "wb:deepseek-v4.1-flash-1214",
+            "wb-cn:deepseek-v4.1-flash-1214",
+            "wb-g:deepseek-v4.1-flash-1214",
+        ] {
+            let err = resolve_scopes(m).unwrap_err();
+            assert!(err.contains("专有"), "应明确说明专有模型被拒：{err}");
+        }
+        // Trae 自己仍可用，且锁在 trae-cn
+        let (bare, scopes) = resolve_scopes("trae:deepseek-v4.1-flash-1214").unwrap();
+        assert_eq!(bare, "deepseek-v4.1-flash-1214");
+        assert_eq!(scopes, vec!["trae-cn".to_string()]);
+    }
+
+    #[test]
+    fn pool_open_settings_roundtrip_and_default_open() {
+        let dir = std::env::temp_dir().join(format!("pool-open-probe-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("gateway-pool-settings.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        // 文件不存在 → 默认全部开放（空关闭表）
+        assert!(load_disabled_from(&path).is_empty());
+        let mut disabled = BTreeSet::new();
+        set_open_in(&mut disabled, "workbuddy:bad", false);
+        set_open_in(&mut disabled, "trae:good", false);
+        set_open_in(&mut disabled, "workbuddy:bad", true);
+        save_disabled_to(&path, &disabled).unwrap();
+        let back = load_disabled_from(&path);
+        assert_eq!(back, BTreeSet::from(["trae:good".to_string()]));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// issue #37：`GLM-5.3`（Qoder 公开名）在 Trae / WorkBuddy 的代号是 `glm-5.3`。
@@ -1909,7 +2108,7 @@ mod tests {
     fn urgency_sorts_missing_expiry_last() {
         let mk = |expires_at: Option<i64>| PoolEntry {
             key: "k".into(), product: "p".into(), scope: "s".into(), label: "l".into(),
-            remaining: None, expires_at, usable: true, reason: None, cooldown_until: None, cooldown_kind: None,
+            remaining: None, expires_at, usable: true, open: true, reason: None, cooldown_until: None, cooldown_kind: None,
             limited_models: Vec::new(),
         };
         assert!(mk(Some(100)).urgency() < mk(Some(200)).urgency());

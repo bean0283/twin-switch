@@ -795,8 +795,12 @@ async fn healthz(
     if let Some(obj) = body.as_object_mut() {
         obj.insert("pool_total".into(), json!(pool.len()));
         obj.insert(
+            "pool_open".into(),
+            json!(pool.iter().filter(|e| e.open).count()),
+        );
+        obj.insert(
             "pool_usable".into(),
-            json!(pool.iter().filter(|e| e.usable).count()),
+            json!(pool.iter().filter(|e| e.usable && e.open).count()),
         );
         // 前三条（已按「最紧迫」排序）——用于自查「池子到底读到额度没有」。
         let head: Vec<Value> = pool
@@ -809,6 +813,7 @@ async fn healthz(
                     "remaining": e.remaining,
                     "expires_at": e.expires_at,
                     "usable": e.usable,
+                    "open": e.open,
                 })
             })
             .collect();
@@ -832,8 +837,10 @@ async fn balance(headers: HeaderMap) -> axum::response::Response {
     let key = bearer(&headers).and_then(|t| gateway_keys::find_by_token(&t).ok().flatten());
 
     let pool = gateway_pool::snapshot();
-    let pool_remaining: f64 = pool.iter().filter_map(|e| e.remaining).sum();
-    let pool_accounts = pool.len();
+    // 只统计**已开放**的账号：关闭的账号不会被选号/消耗，不应算进可用额度。
+    let open_pool: Vec<&gateway_pool::PoolEntry> = pool.iter().filter(|e| e.open).collect();
+    let pool_remaining: f64 = open_pool.iter().filter_map(|e| e.remaining).sum();
+    let pool_accounts = open_pool.len();
 
     // 口径开关：默认按 token 预算折算金额；`TWIN_TS_BALANCE_MODE=pool` 强制报账号池。
     let want_pool = std::env::var("TWIN_TS_BALANCE_MODE")

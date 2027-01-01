@@ -21,6 +21,7 @@ import {
   gatewayPricing,
   gatewayModelsDiscover,
   gatewayPool,
+  gatewayPoolSetOpen,
   gatewayPrioritySet,
   gatewayPriorityGet,
   gatewayPreview,
@@ -54,6 +55,8 @@ type PoolEntry = {
   expires_at: number | null;
   usable: boolean;
   reason: string | null;
+  /** 用户是否在账号池里开放了这个账号（关闭后不参与选号 / 换号 / 预览 / 额度汇总）。 */
+  open: boolean;
   /** 冷却原因类别（auth_dead / transient / balance_exhausted / rate_limited）。 */
   cooldown_kind?: string | null;
   cooldown_until: number | null;
@@ -458,6 +461,31 @@ export default function GatewayPage() {
 
   /** 账号池按产品折叠（与清理页的分类块一致）：默认收起，点「展开」看明细。 */
   const [poolCollapsed, setPoolCollapsed] = useState<Set<string>>(new Set());
+  /** 正在切换「开放」开关的账号 key（避免同一行连点）。 */
+  const [poolToggleBusy, setPoolToggleBusy] = useState<string | null>(null);
+  /**
+   * 切换某个账号是否对网关开放。
+   *
+   * 关闭后账号仍留在列表里（可随时重新开放），但不参与选号 / 换号 / 预览 / 额度汇总，
+   * 也不会因请求失败被冷却 —— 用来把坏号、不想动用的号挡在池子外。
+   */
+  const togglePoolOpen = useCallback(async (key: string, open: boolean) => {
+    setPoolToggleBusy(key);
+    try {
+      await gatewayPoolSetOpen(key, open);
+      const rows = await gatewayPool();
+      if (Array.isArray(rows)) setPool(rows as PoolEntry[]);
+      toast.success(open ? "已开放账号" : "已关闭账号", {
+        description: open
+          ? "该账号重新参与选号、换号与额度汇总。"
+          : "该账号不再参与选号、换号与预览，也不会被请求失败冷却。",
+      });
+    } catch (e) {
+      toast.error("切换账号开放状态失败", { description: asError(e).split("\n")[0] });
+    } finally {
+      setPoolToggleBusy(null);
+    }
+  }, []);
   /** 优先级模式下正在拖的账号 key（null = 没在拖）。 */
   const [dragKey, setDragKey] = useState<string | null>(null);
   /** 优先级排序弹窗：打开时列出**全部账号**（跨产品一条队列）。 */
@@ -1714,7 +1742,7 @@ export default function GatewayPage() {
                           调整账号顺序…
                         </Button>
                         <span className="text-[11px] text-muted-foreground">
-                          共 {pool.length} 个账号，当前按你排的顺序派单
+                          共 {pool.filter((e) => e.open).length} 个已开放账号，当前按你排的顺序派单
                         </span>
                       </div>
                     ) : null}
@@ -1731,7 +1759,11 @@ export default function GatewayPage() {
                           {pool.map((e) => (
                             <option key={e.key} value={e.key}>
                               {PRODUCTS[e.product] ?? e.product} · {e.label}
-                              {e.usable ? "" : `（当前不可用：${e.reason ?? "未知原因"}）`}
+                              {!e.open
+                                ? "（已关闭）"
+                                : e.usable
+                                  ? ""
+                                  : `（当前不可用：${e.reason ?? "未知原因"}）`}
                             </option>
                           ))}
                         </select>
@@ -1762,9 +1794,10 @@ export default function GatewayPage() {
         {...fold("pool")}
         title="账号池"
         desc={
-          routing?.policy === "priority"
+          (routing?.policy === "priority"
             ? "按你拖出来的优先级排序（从上到下依次使用，余额低于 100 积分自动跳到下一个）。通用模型按全局顺序；trae: 这类特定模型只在该产品内部按这个顺序。"
-            : "按积分最早过期排序 —— 它决定「新对话」用谁；已在进行的对话是否沿用同一个号，看上面的策略"
+            : "按积分最早过期排序 —— 它决定「新对话」用谁；已在进行的对话是否沿用同一个号，看上面的策略") +
+          " 可用「开放」开关只放开选定账号：关闭的账号不参与选号 / 换号 / 预览 / 额度汇总，也不会被失败冷却。"
         }
       >
         {pool.length === 0 ? (
@@ -1778,7 +1811,9 @@ export default function GatewayPage() {
               // 以前这里只数 `usable`，于是块头写「2/2 可用」、下面两行却都在冷却 ——
               // 用户看到自相矛盾的数字，就不知道该信哪个（issue #15）。
               const nowMs = Date.now();
-              const on = rows.filter(
+              const openRows = rows.filter((r) => r.open);
+              const closedCount = rows.length - openRows.length;
+              const on = openRows.filter(
                 (r) => r.usable && !(r.cooldown_until && r.cooldown_until > nowMs),
               ).length;
               const collapsed = poolCollapsed.has(product);
@@ -1793,14 +1828,17 @@ export default function GatewayPage() {
                       <span
                         className={cn(
                           "rounded px-1 text-[10px] tabular-nums",
-                          on === rows.length
-                            ? "bg-emerald-500/10 text-emerald-600"
-                            : on === 0
-                              ? "bg-destructive/10 text-destructive"
-                              : "bg-amber-500/10 text-amber-600",
+                          openRows.length === 0
+                            ? "bg-muted text-muted-foreground"
+                            : on === openRows.length
+                              ? "bg-emerald-500/10 text-emerald-600"
+                              : on === 0
+                                ? "bg-destructive/10 text-destructive"
+                                : "bg-amber-500/10 text-amber-600",
                         )}
                       >
-                        {on}/{rows.length} 可用
+                        {on}/{openRows.length} 可用
+                        {closedCount > 0 ? ` · ${closedCount} 已关闭` : ""}
                       </span>
                     </div>
                     <button
@@ -1825,6 +1863,7 @@ export default function GatewayPage() {
                         <thead className="bg-muted/40 text-muted-foreground">
                           <tr>
                             <th className="px-3 py-2 text-left font-medium">账号</th>
+                            <th className="px-3 py-2 text-left font-medium">开放</th>
                             <th className="px-3 py-2 text-left font-medium">作用域</th>
                             <th className="px-3 py-2 text-right font-medium">剩余</th>
                             <th className="px-3 py-2 text-left font-medium">到期</th>
@@ -1854,7 +1893,8 @@ export default function GatewayPage() {
                               onDragEnd={() => setDragKey(null)}
                               className={cn(
                                 "border-t border-border/60",
-                                !r.usable && "bg-destructive/[0.03]",
+                                !r.open && "bg-muted/40 opacity-75",
+                                r.open && !r.usable && "bg-destructive/[0.03]",
                                 draggable && "cursor-grab active:cursor-grabbing",
                                 dragKey === r.key && "opacity-40",
                               )}
@@ -1870,6 +1910,19 @@ export default function GatewayPage() {
                                 ) : null}
                                 {r.label}
                               </td>
+                              <td className="px-3 py-2">
+                                <Switch
+                                  checked={r.open}
+                                  disabled={poolToggleBusy === r.key}
+                                  onCheckedChange={(v) => void togglePoolOpen(r.key, v)}
+                                  title={
+                                    r.open
+                                      ? "已开放：参与选号 / 换号 / 预览 / 额度汇总；点一下关闭"
+                                      : "已关闭：不参与选号 / 换号 / 预览 / 额度汇总；点一下开放"
+                                  }
+                                  aria-label={`${r.label} 是否对账号池开放`}
+                                />
+                              </td>
                               <td className="px-3 py-2 font-mono">{r.scope}</td>
                               <td className="px-3 py-2 text-right font-mono">
                                 {r.remaining == null ? (
@@ -1880,7 +1933,19 @@ export default function GatewayPage() {
                               </td>
                               <td className="px-3 py-2">{fmtExpiry(r.expires_at)}</td>
                               <td className="px-3 py-2">
-                                {r.cooldown_until && r.cooldown_until > Date.now() ? (
+                                {!r.open ? (
+                                  /* 手动关闭：优先于冷却/限额状态显示 —— 用户只需知道「不会用它」。
+                                     账号仍保留在列表里，打开「开放」开关即可恢复参与。 */
+                                  <span
+                                    className="block cursor-help text-muted-foreground"
+                                    title="已在本页「开放」开关里关闭：不参与选号、换号、预览与额度汇总，也不会被失败冷却"
+                                  >
+                                    已关闭
+                                    <span className="mt-0.5 block max-w-[16rem] text-[10px] leading-tight font-normal">
+                                      不参与选号 / 换号 / 预览 / 额度汇总
+                                    </span>
+                                  </span>
+                                ) : r.cooldown_until && r.cooldown_until > Date.now() ? (
                                   /* 整号冷却：上游明确拒绝了这个账号（凭据死 / 传输炸）。
                                      ⚠️ 只说「几分钟后恢复」不够 —— 用户判断不了该不该去重新登录，
                                      所以把冷却**类别**一起显示出来。 */

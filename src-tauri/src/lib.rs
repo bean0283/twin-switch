@@ -436,6 +436,7 @@ pub fn run() {
             commands::sessions_overview,
             commands::gateway_set_lan,
             commands::gateway_pool,
+            commands::gateway_pool_set_open,
             commands::gateway_priority_get,
             commands::gateway_priority_set,
             commands::gateway_routing,
