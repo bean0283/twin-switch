@@ -1496,6 +1496,18 @@ async fn chat_inner(
     let mut last_err: Option<(StatusCode, String)> = None;
     let mut tried = 0usize;
     for cand in cands.iter().take(MAX_FAILOVER) {
+        // WorkBuddy 国内池熔断中：暂停派发，一个号都不送上去（防成批吊销扩散）。
+        let breaker_left = gateway_pool::wb_breaker_remaining(&cand.scope, gateway_pool::now_ms_pub());
+        if breaker_left > 0 {
+            last_err = Some((
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!(
+                    "WorkBuddy 国内池熔断中（近期多账号连续被吊销，已暂停派发以防扩散；不影响手动管理，剩余约 {} 秒后自动恢复）",
+                    breaker_left / 1000 + 1
+                ),
+            ));
+            continue;
+        }
         tried += 1;
         let mut t = trace.clone();
         t.hit(&cand.scope, &cand.key);
@@ -1560,6 +1572,21 @@ async fn chat_inner(
                     let left = (until - gateway_pool::now_ms_pub()).max(0) / 1000;
                     let _ = gateway_pool::mark_last_error(&cand.key, &msg, kind, left);
                 }
+                // 确定性吊销（12153 / Offline user session / www-authenticate 信号）进
+                // 池级熔断统计：60 秒内 2 个不同账号 ⇒ 暂停国内派发 120 秒（只 CN）。
+                if gateway_pool::is_deterministic_session_revocation(&msg) {
+                    let just_opened = gateway_pool::record_wb_deterministic_revocation(
+                        &cand.scope,
+                        &cand.key,
+                        gateway_pool::now_ms_pub(),
+                    );
+                    if just_opened {
+                        crate::modules::diag_log::warn(
+                            "gateway",
+                            "WorkBuddy 国内池熔断开启：60 秒内 2 个账号出现确定性吊销（12153/会话已吊销），暂停国内派发 120 秒以防扩散",
+                        );
+                    }
+                }
                 if gateway_pool::is_queued_hint(&msg) {
                     trace.note_queued();
                 }
@@ -1601,9 +1628,14 @@ async fn chat_inner(
     }
     trace.finish(false, code.as_u16(), &msg);
     let endpoint_rejected = gateway_pool::is_endpoint_rejected(&msg);
+    let risk_blocked = gateway_pool::is_risk_blocked(&msg);
     let shown = if endpoint_rejected {
         format!(
             "Trae 上游拒绝了该端点/请求形状（不是凭据失效，刷新或重新登录不会恢复，已停止换号以免误伤账号）：{msg}"
+        )
+    } else if risk_blocked {
+        format!(
+            "WorkBuddy 上游风控拒绝（不是凭据失效，重新登录不会恢复；已停止换号以免把风控扩散到其它账号，该账号已冷却，可稍后重试）：{msg}"
         )
     } else if tried > 1 {
         format!("{msg}（已按积分池顺序换了 {tried} 个账号，全部失败）")
@@ -1659,8 +1691,21 @@ fn log_failover(model: &str, key: &str, status: u16, msg: &str, failover: bool) 
     }
 }
 
-/// 这次失败该不该**换下一个号**继续（而不是把错误抛回客户端）。
+/// 裸 401 的会话吊销信号（NextAgentX #351 实测）：body 只有一张 APISIX HTML
+/// （`401 Authorization Required`），真正的信号在 `www-authenticate` 响应头里 ——
+/// `Bearer realm="copilot", error="invalid_token", error_description="Session has been revoked…"`.
 ///
+/// 只把信号折进 message 用于**归因、台账与池熔断判定**；刻意不据此把号判死 ——
+/// 同账号其它请求仍可能 200（边缘执行不一致），一条边缘 401 不构成终态。
+/// `www_revoked` 在消费 body 前从响应头取好（`Response::text()` 会拿走所有权）。
+fn annotate_session_revoked_header(www_revoked: bool, msg: String) -> String {
+    if www_revoked && !msg.to_ascii_lowercase().contains("session has been revoked") {
+        return format!("[www-authenticate: Session has been revoked] {msg}");
+    }
+    msg
+}
+
+/// 这次失败该不该**换下一个号**继续（而不是把错误抛回客户端）。///
 /// 只认两类：
 /// - **账号自身的问题**：`401/403`（凭据死）、`402/429`（额度 / 频率）、`5xx`、传输层 `-1`；
 /// - **上游用业务码说「这个号现在用不了」**：Trae 的 `6804`，以及文案里的
@@ -1680,6 +1725,11 @@ fn should_failover(status: u16, msg: &str) -> bool {
     // 同一类还有「请求形状不对 / 被内容策略拦」（见 `is_request_fault`）——
     // 判据只有一处，别再这里单独列关键字。
     if crate::modules::gateway_pool::is_request_fault(msg) {
+        return false;
+    }
+    // WorkBuddy 风控拒绝（11140/11141）：换号只会把风控观察扩散到池里其它健康账号
+    // （dsh-xdpool 口径：risk_blocked 不换号）。冷却照记（12h），但不往下试。
+    if gateway_pool::is_risk_blocked(msg) {
         return false;
     }
     let m = msg.to_ascii_lowercase();
@@ -2335,7 +2385,15 @@ async fn wb_forward(
     let mut tried: Vec<&'static str> = Vec::new();
     let mut last: Option<(StatusCode, String)> = None;
     // 官方会话头每轮生成一次（X-Conversation-ID=UUIDv4），轮内换档重试复用同一个会话 id。
-    let official_headers = gateway_wb::headers(Variant::OfficialScrub, token, uid);
+    let mut official_headers = gateway_wb::headers(Variant::OfficialScrub, token, uid);
+    // 会话级稳定会话头：同一段对话（同账号/模型/首条消息）跨请求保持同一个
+    // X-Conversation-ID（官方客户端形状），不再每请求随机换新会话。
+    let conv = gateway_wb::stable_conversation_id(uid, upstream_model, req);
+    for (k, v) in official_headers.iter_mut() {
+        if k == "x-conversation-id" {
+            *v = conv.clone();
+        }
+    }
 
     for v in order {
         let mut body = req.clone();
@@ -2370,6 +2428,16 @@ async fn wb_forward(
         };
 
         let status = resp.status();
+        // 裸 401 的吊销信号在响应头里 —— 必须在消费 body（text()）前取走。
+        let www_revoked = status.as_u16() == 401
+            && resp.headers().iter().any(|(name, value)| {
+                name.as_str().eq_ignore_ascii_case("www-authenticate")
+                    && value
+                        .to_str()
+                        .unwrap_or("")
+                        .to_ascii_lowercase()
+                        .contains("session has been revoked")
+            });
         if status.is_success() {
             if sticky != Some(v) {
                 gateway_wb::sticky_ok(scope, upstream_model, v);
@@ -2462,6 +2530,11 @@ async fn wb_forward(
         }
 
         let text = resp.text().await.unwrap_or_default();
+        // 裸 401（边缘网关 HTML）唯一的吊销信号在响应头里，body 看不见 —— 折进
+        // message 供台账归因与池熔断判定（不判死账号，见函数注释）。
+        // 裸 401（边缘网关 HTML）唯一的吊销信号在响应头里，body 看不见 —— 折进
+        // message 供台账归因与池熔断判定（不判死账号，见函数注释）。
+        let text = annotate_session_revoked_header(www_revoked, text);
         if gateway_wb::is_channel_block(status.as_u16(), &text) {
             crate::modules::diag_log::error(
                 "gateway",
@@ -6723,12 +6796,13 @@ async fn trae_v5_stream(
                             }
                         }
                     }
-                    if !commit
-                        && attempt > 0
-                        && trae_probe_should_commit_after_retry(tool_seen, &content_text)
-                    {
-                        commit = true;
-                    }
+                    commit = trae_probe_final_commit(
+                        commit,
+                        compacted,
+                        attempt,
+                        tool_seen,
+                        &content_text,
+                    );
                     if commit {
                         break true;
                     }
@@ -6737,7 +6811,15 @@ async fn trae_v5_stream(
                         break false;
                     }
                 }
-                Ok(None) => break !content_text.is_empty(),
+                Ok(None) => {
+                    break trae_probe_final_commit(
+                        !content_text.is_empty(),
+                        compacted,
+                        attempt,
+                        tool_seen,
+                        &content_text,
+                    );
+                }
                 Err(e) => {
                     probe_err = Some(e);
                     break false;
@@ -6997,12 +7079,13 @@ async fn trae_agent_stream(
                             }
                         }
                     }
-                    if !commit
-                        && attempt > 0
-                        && trae_probe_should_commit_after_retry(tool_seen, &content_text)
-                    {
-                        commit = true;
-                    }
+                    commit = trae_probe_final_commit(
+                        commit,
+                        compacted,
+                        attempt,
+                        tool_seen,
+                        &content_text,
+                    );
                     if commit {
                         break true;
                     }
@@ -7011,7 +7094,15 @@ async fn trae_agent_stream(
                         break false;
                     }
                 }
-                Ok(None) => break !content_text.is_empty(),
+                Ok(None) => {
+                    break trae_probe_final_commit(
+                        !content_text.is_empty(),
+                        compacted,
+                        attempt,
+                        tool_seen,
+                        &content_text,
+                    );
+                }
                 Err(e) => {
                     probe_err = Some(e);
                     break false;
@@ -7209,6 +7300,31 @@ fn trae_probe_should_commit(
 /// 零正文零工具的空流仍不提交（走空流重试预算）。
 fn trae_probe_should_commit_after_retry(tool_seen: bool, content_text: &str) -> bool {
     tool_seen || !content_text.is_empty()
+}
+
+/// 一批数据后的**最终**提交决策（纯函数，便于单测）。
+///
+/// ⚠️ `compacted` 一旦命中，**任何 attempt 都不能被 `after_retry` 放宽翻案**：
+/// 上游把输入压掉/丢槽是上游状态问题，重试后照样漂移出拒答，交出去等于把
+/// 坏答案伪装成成功（2027-01-01 审查 #30：重试分支曾把 `compacted=false` 覆盖回 true）。
+/// 出现工具调用时不拦——工具轮推进任务。
+fn trae_probe_final_commit(
+    commit: bool,
+    compacted: bool,
+    attempt: u8,
+    tool_seen: bool,
+    content_text: &str,
+) -> bool {
+    if tool_seen {
+        return true;
+    }
+    if compacted {
+        return false;
+    }
+    if commit {
+        return true;
+    }
+    attempt > 0 && trae_probe_should_commit_after_retry(tool_seen, content_text)
 }
 
 /// `messages[].content` 字符串 → `[{ "type": "text", "text": … }]`。
@@ -7987,6 +8103,38 @@ mod tests {
         ));
     }
 
+    /// WorkBuddy 风控拒绝（11140/11141）**必须不换号**：换号只会把风控观察
+    /// 扩散到池里其它健康账号（dsh-xdpool 口径：risk_blocked 只冷却不扩散）。
+    #[test]
+    fn workbuddy_risk_blocked_never_fails_over() {
+        assert!(!should_failover(
+            403,
+            r#"{"code":"11140","msg":"request blocked by risk control"}"#
+        ));
+        assert!(!should_failover(403, "code 11141: risk blocked"));
+        // hex 片段里的子串不算风控码，不影响正常 403 的换号语义
+        assert!(should_failover(403, "forbidden (trace 511140f2)"));
+    }
+
+    /// 裸 401 的吊销信号（在消费 body 前从 `www-authenticate` 响应头取好）折进
+    /// message 供归因与池熔断判定，但不重复注入、信号为假不注入。
+    #[test]
+    fn session_revoked_header_signal_is_annotated() {
+        let msg = "上游 HTTP 401：401 Authorization Required".to_string();
+        let out = annotate_session_revoked_header(true, msg.clone());
+        assert!(out.to_lowercase().contains("session has been revoked"));
+        // 已含信号的 message 不重复注入
+        let again = annotate_session_revoked_header(true, out.clone());
+        assert_eq!(out, again);
+        // 信号为假不注入
+        assert_eq!(
+            annotate_session_revoked_header(false, "plain 401".to_string()),
+            "plain 401"
+        );
+        // 注记文本可被池熔断判据识别（确定性吊销）
+        assert!(gateway_pool::is_deterministic_session_revocation(&out));
+    }
+
     /// 「临时故障」与「参数错」必须分开：前者重试一次有用，后者重试是白等。
     #[test]
     fn transient_only_covers_upstream_side() {
@@ -8629,6 +8777,25 @@ mod trae_agent_tests {
         assert!(trae_probe_should_commit_after_retry(true, ""));
         assert!(trae_probe_should_commit_after_retry(false, "好的，任务完成。"));
         assert!(!trae_probe_should_commit_after_retry(false, ""));
+    }
+
+    /// #30：`compacted` 命中后，无论第几次 attempt，`after_retry` 都不得翻案提交。
+    #[test]
+    fn compacted_probe_never_commits_after_retry() {
+        for attempt in [0u8, 1, 2, 3] {
+            assert!(
+                !trae_probe_final_commit(false, true, attempt, false, "好的，任务完成。"),
+                "attempt={attempt} 压缩可疑答复不许被 after_retry 翻案"
+            );
+            // 有工具调用才放行（工具轮推进任务）
+            assert!(trae_probe_final_commit(false, true, attempt, true, ""));
+        }
+        // 未命中压缩时：首次不提交维持原判，重试后有产出才放宽
+        assert!(!trae_probe_final_commit(false, false, 0, false, "已经完成了。"));
+        assert!(trae_probe_final_commit(false, false, 1, false, "已经完成了。"));
+        assert!(!trae_probe_final_commit(false, false, 1, false, ""));
+        // 基础判定已是提交：直接放行
+        assert!(trae_probe_final_commit(true, false, 0, false, "长答复"));
     }
 
     #[test]

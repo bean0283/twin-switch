@@ -837,22 +837,6 @@ pub async fn expert_list_page(
 pub async fn chat_with_expert(acc: &Value, expert_id: &str) -> Result<(String, String), String> {
     let (token, uid) = credentials(acc)?;
     let conv = format!("wb-ts-conv-{}", chrono::Utc::now().timestamp_millis());
-    // ⚠️ 2026-12 起这是真正的模型请求（/v2/chat/completions），必须带官方 5.13.2 桌面头
-    // + x-device-token；旧的 web/5.5.6 头族会被上游判非官方渠道并吊销整条会话（401 / 12153）。
-    // 直接复用网关同一份官方头构造（自动附带设备令牌，取不到时回落）。
-    let mut h: HashMap<String, String> = crate::modules::gateway_wb::headers(
-        crate::modules::gateway_wb::Variant::OfficialScrub,
-        &token,
-        &uid,
-    )
-    .into_iter()
-    .collect();
-    h.insert("Accept".to_string(), "text/event-stream".to_string());
-    h.insert("x-conversation-id".to_string(), conv.clone());
-    if !expert_id.trim().is_empty() {
-        h.insert("X-Expert-Id".to_string(), expert_id.trim().to_string());
-    }
-
     let mut body = json!({
         "model": "fast-model",
         "messages": [
@@ -869,7 +853,7 @@ pub async fn chat_with_expert(acc: &Value, expert_id: &str) -> Result<(String, S
         crate::modules::gateway_wb::Variant::OfficialScrub,
         "fast-model",
     );
-    let url = format!("{}/v2/chat/completions", workbuddy_auth::API_ENDPOINT);
+    let (url, h) = chat_expert_request(&token, &uid, &conv, expert_id);
     let (status, _v, text) = call(&url, "POST", Some(body), &h).await;
     if status != 200 {
         return Err(format!(
@@ -880,6 +864,37 @@ pub async fn chat_with_expert(acc: &Value, expert_id: &str) -> Result<(String, S
     let id = extract_server_id(&text)
         .ok_or_else(|| "对话流里没找到服务端 requestId（上游可能改了响应形状）".to_string())?;
     Ok((conv, id))
+}
+
+/// 成长中心「真实对话」的 URL 与请求头（纯函数，便于单测钉死域名与
+/// Accept 单值）。
+///
+/// ⚠️ 2026-12 起这是真正的模型请求（`/v2/chat/completions`），必须带官方 5.13.2
+/// 桌面头 + `x-device-token`；旧的 web/5.5.6 头族会被上游判非官方渠道并吊销整条会话。
+/// 直接复用网关同一份官方头构造（自动附带设备令牌，取不到时回落）。
+/// - 端点用 `www.workbuddy.cn`（与网关 `wb-cn` 同源），旧的 `codebuddy.cn`
+///   形状会先 200 后 401/12153（2027-01-01 审查 #33）。
+/// - `accept` / `x-conversation-id` / `x-expert-id` 统一小写键覆盖，避免 HashMap
+///   里同头大小写两份、发送顺序不定。
+fn chat_expert_request(
+    token: &str,
+    uid: &str,
+    conv: &str,
+    expert_id: &str,
+) -> (String, HashMap<String, String>) {
+    let mut h: HashMap<String, String> = crate::modules::gateway_wb::headers(
+        crate::modules::gateway_wb::Variant::OfficialScrub,
+        token,
+        uid,
+    )
+    .into_iter()
+    .collect();
+    h.insert("accept".to_string(), "text/event-stream".to_string());
+    h.insert("x-conversation-id".to_string(), conv.to_string());
+    if !expert_id.trim().is_empty() {
+        h.insert("x-expert-id".to_string(), expert_id.trim().to_string());
+    }
+    (format!("{WEB_BASE}/v2/chat/completions"), h)
 }
 
 /// 「召唤专家」三连事件（web_element_click → summon_click → summoned）。
@@ -1427,6 +1442,29 @@ mod tests {
         for k in ["mode", "inputLength", "presentAt", "agentName", "agentType"] {
             assert!(e.get(k).is_some(), "缺少字段 {k}");
         }
+    }
+
+    /// #33：成长中心真实对话走 `www.workbuddy.cn`，Accept 只有一个（小写键覆盖）。
+    #[test]
+    fn chat_expert_request_uses_workbuddy_host_and_single_accept() {
+        let (url, h) = chat_expert_request("tok", "u1", "wb-ts-conv-1", "ex_abc");
+        assert_eq!(url, "https://www.workbuddy.cn/v2/chat/completions");
+        assert!(!url.contains("codebuddy.cn"), "不能再走旧 codebuddy.cn 域名");
+        let accept_keys: Vec<&String> =
+            h.keys().filter(|k| k.eq_ignore_ascii_case("accept")).collect();
+        assert_eq!(accept_keys.len(), 1, "Accept 只允许一项：{accept_keys:?}");
+        assert_eq!(
+            h.get("accept").map(String::as_str),
+            Some("text/event-stream")
+        );
+        assert_eq!(
+            h.get("x-conversation-id").map(String::as_str),
+            Some("wb-ts-conv-1")
+        );
+        assert_eq!(h.get("x-expert-id").map(String::as_str), Some("ex_abc"));
+        // 空专家 id 不写空头
+        let (_, h2) = chat_expert_request("tok", "u1", "c", "  ");
+        assert!(!h2.keys().any(|k| k.eq_ignore_ascii_case("x-expert-id")));
     }
 }
 

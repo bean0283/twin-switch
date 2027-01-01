@@ -16,7 +16,7 @@
 //! 1. **额度未知 ≠ 为 0**：查不到就留 `None`，不许填 0（填 0 等于把一个能用的号永久排除）。
 //! 2. **没有凭据的账号不进池**：否则选号会选到一个发不出请求的空壳。
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -596,6 +596,22 @@ pub fn apply_error(
     body_hint: &str,
     model: Option<&str>,
 ) -> Option<(i64, &'static str)> {
+    // 已关闭的账号本来就不参与网关派单，失败也不该记冷却：否则重新打开时会带着
+    // 一段「本不该发生」的冷却期被拦住（2027-01-01 审查 #31）。
+    let open = is_open(key);
+    apply_error_with(open, key, http_status, body_hint, model)
+}
+
+fn apply_error_with(
+    open: bool,
+    key: &str,
+    http_status: u16,
+    body_hint: &str,
+    model: Option<&str>,
+) -> Option<(i64, &'static str)> {
+    if !open {
+        return None;
+    }
     let (until, kind) = classify(http_status, body_hint, now_ms())?;
     let scoped_model = cooldown_scope(kind, model);
     if let Ok(mut m) = cooldowns().lock() {
@@ -638,6 +654,126 @@ pub fn is_endpoint_rejected(text: &str) -> bool {
         || m.contains("\"code\":4011")
         || m.contains("code 4011")
         || (m.contains("4011") && m.contains("403"))
+}
+
+/// 「WorkBuddy 风控拒绝」的唯一判据（业务码 `11140` / `11141`）。///
+/// 同类项目实测（dsh-xdpool `workbuddy-auth-policy.ts`）：`11140/11141` 是上游
+/// 按**身份/设备/行为**给出的风控信号，不是凭据失效也不是限流。正确处理是
+/// **不换号、不扩散**（换号会把观察信号带到池里其它健康账号），只冷却这个号。
+pub fn is_risk_blocked(text: &str) -> bool {
+    wb_code_present(text, "11140") || wb_code_present(text, "11141")
+}
+
+/// 风控拒绝的冷却时长（同类项目口径 12h）。
+const RISK_BLOCK_COOLDOWN_MS: i64 = 12 * 60 * 60_000;
+
+/// 在**宽松文本**里找一个业务码：必须带「code 上下文」或被引号包住。
+///
+/// ⚠️ 上游错误尾部常带 `01a16cf7…/71e874b5-…` 这类 hex id，裸 `contains("11140")`
+/// 会把 UUID 子串误当风控码。这里要求码的前一个字符是引号/冒号/空白/`e`（code），
+/// 后一个字符不是字母数字（排除 `111401` 这类更长数字与 hex 片段）。
+fn wb_code_present(hint: &str, code: &str) -> bool {
+    let bytes = hint.as_bytes();
+    let mut start = 0usize;
+    while let Some(off) = hint[start..].find(code) {
+        let i = start + off;
+        let end = i + code.len();
+        let before_ok = i == 0
+            || matches!(
+                bytes[i - 1],
+                b'"' | b'\'' | b':' | b' ' | b'\t' | b'e' | b'E'
+            );
+        let after_ok = end >= bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = end;
+    }
+    false
+}
+
+/// 「确定性会话吊销」判据：上游明确说这枚会话/令牌族已作废。
+///
+/// 三种来源（对齐 dsh-xdpool `isRiskChatSessionRefusal` 与 NextAgentX #351）：
+/// - 业务码 `12153`（`refresh token revoked`，HTTP 200/401 都可能出现）；
+/// - 文案 `Offline user session not found`；
+/// - 401 响应头 `www-authenticate` 的 `Session has been revoked`
+///   （body 只有一张边缘网关 HTML 时唯一的信号，由 `annotate` 折进 message）。
+///
+/// ⚠️ `12153` 用带边界的码匹配（[`wb_code_present`]），裸 `contains` 会把
+/// 请求 id hex 里的子串误当吊销。
+pub fn is_deterministic_session_revocation(text: &str) -> bool {
+    let m = text.to_ascii_lowercase();
+    wb_code_present(text, "12153")
+        || m.contains("offline user session not found")
+        || m.contains("session has been revoked")
+}
+
+// ---------------------------------------------------------------------------
+// WorkBuddy CN 池级熔断（对齐 dsh-xdpool `workbuddy-risk-circuit` 12-31 强化版）
+// ---------------------------------------------------------------------------
+//
+// 60 秒窗口内 **≥2 个不同账号** 出现确定性吊销（12153 / Offline user session /
+// www-authenticate 吊销信号）⇒ 上游正在成批作废会话，此时继续派发只会一个号接一个
+// 号地送上去被吊。熔断：暂停 CN 派发 120 秒，到期惰性恢复。只记录在内存里：
+// 不落盘、不跨进程连坐、不影响手动卡片管理与其它渠道。
+
+const WB_BREAKER_WINDOW_MS: i64 = 60_000;
+const WB_BREAKER_HOLD_MS: i64 = 120_000;
+
+fn wb_breaker_state() -> &'static Mutex<(BTreeMap<String, i64>, BTreeMap<String, i64>)> {
+    static CELL: OnceLock<Mutex<(BTreeMap<String, i64>, BTreeMap<String, i64>)>> = OnceLock::new();
+    CELL.get_or_init(|| Mutex::new((BTreeMap::new(), BTreeMap::new())))
+}
+
+/// 熔断纯逻辑（便于单测）：返回「这次调用**刚触发**了熔断」。
+/// 同一账号窗口内重复命中只算 1 个号；触发后清空窗口重新计。
+fn wb_breaker_record(
+    hits: &mut BTreeMap<String, i64>,
+    until: &mut BTreeMap<String, i64>,
+    account: &str,
+    now: i64,
+) -> bool {
+    if until.get("cn").copied().unwrap_or(0) > now {
+        return false; // 已在熔断中：不计数、不延长
+    }
+    hits.retain(|_, at| now - *at < WB_BREAKER_WINDOW_MS);
+    hits.insert(account.to_string(), now);
+    if hits.len() >= 2 {
+        hits.clear();
+        until.insert("cn".to_string(), now + WB_BREAKER_HOLD_MS);
+        return true;
+    }
+    false
+}
+
+/// CN 池熔断剩余毫秒数（0 = 未熔断）。只作用于 WorkBuddy 国内作用域。
+pub fn wb_breaker_remaining(scope: &str, now: i64) -> i64 {
+    if scope_alias(scope) != "wb-cn" {
+        return 0;
+    }
+    let Ok(state) = wb_breaker_state().lock() else {
+        return 0;
+    };
+    let u = state.1.get("cn").copied().unwrap_or(0);
+    if u <= now {
+        0
+    } else {
+        u - now
+    }
+}
+
+/// 记录一次国内账号的确定性吊销；返回「这次**刚触发**了池熔断」（调用方据此告警一次）。
+pub fn record_wb_deterministic_revocation(scope: &str, account: &str, now: i64) -> bool {
+    if scope_alias(scope) != "wb-cn" {
+        return false;
+    }
+    let Ok(mut state) = wb_breaker_state().lock() else {
+        return false;
+    };
+    // 借模式：对元组的两个字段同时可变借用必须先拆开。
+    let (hits, until_map) = &mut *state;
+    wb_breaker_record(hits, until_map, account, now)
 }
 
 /// 上游说「上下文太长」——**与账号无关**，换号 / 重试都不会变好。
@@ -728,6 +864,15 @@ fn classify(http_status: u16, body_hint: &str, now: i64) -> Option<(i64, &'stati
     // 一次长锁会把本来好好的号封半小时；10 分钟足够躲过一轮，也不会长期误伤。
     if hint.contains("11128") || hint.contains("unapproved channel") {
         return Some((now + 10 * 60_000, "auth_dead"));
+    }
+
+    // ★ WorkBuddy 风控拒绝（11140 / 11141）：上游按**身份/设备/行为**判定请求异常，
+    // 它和 11128 的本质区别是 —— 11128 换个号就正常，风控拒绝**换号也救不了**，
+    // 而且换号只会把「上游正在观察哪些请求可疑」的信号扩散到池里其它健康账号
+    // （同类项目 dsh-xdpool 的口径：`11140/11141 → risk_blocked` 冷却 12h、
+    // 不换号、不记 credentialDead）。冷却记录的是这个号暂时别去撞。
+    if is_risk_blocked(body_hint) {
+        return Some((now + RISK_BLOCK_COOLDOWN_MS, "risk_blocked"));
     }
 
     match http_status {
@@ -1894,6 +2039,24 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// #31：已关闭的账号不参与失败冷却（也不写全局冷却表）。
+    #[test]
+    fn closed_account_skips_failure_cooldown() {
+        let key = format!("trae:closed-probe-{}", uuid::Uuid::new_v4());
+        // 关闭账号：401 也不记账，冷却表里查不到
+        assert_eq!(
+            apply_error_with(false, &key, 401, "invalid token", Some("m")),
+            None
+        );
+        assert!(cooling_until(&key, None).is_none());
+        assert!(cooling_until(&key, Some("m")).is_none());
+        // 同一组参数对开放账号的归类口径没被改坏（只验纯函数 classify，不写盘）
+        assert_eq!(
+            classify(401, "invalid token", now_ms()).map(|(_, k)| k),
+            Some("auth_dead")
+        );
+    }
+
     /// issue #37：`GLM-5.3`（Qoder 公开名）在 Trae / WorkBuddy 的代号是 `glm-5.3`。
     /// 裸名必须把三家作用域都列为候选，不能只锁在 qoder-cn。
     #[test]
@@ -2076,6 +2239,96 @@ mod tests {
         let (until, kind) = classify(403, "额度不足", now).unwrap();
         assert_eq!(kind, "balance_exhausted");
         assert!((until - now - 3_600_000).abs() < 2_000);
+    }
+
+    /// WorkBuddy 风控拒绝（11140/11141）→ 12h 整号冷却、risk_blocked 类型；
+    /// 且 UUID/hex 片段里的 `11140` 子串不得误判（错误尾部常带请求 id）。
+    #[test]
+    fn wb_risk_codes_classify_and_reject_spurious_hex() {
+        let now = now_ms();
+        // 真实形状：JSON code 字符串
+        let body = r#"{"code":"11140","msg":"request blocked by risk control"}"#;
+        let (until, kind) = classify(403, body, now).expect("11140 必须被识别");
+        assert_eq!(kind, "risk_blocked");
+        assert!((until - now - RISK_BLOCK_COOLDOWN_MS).abs() < 2_000);
+        // 数字 code 形态
+        assert!(classify(403, r#"{"code":11141,"message":"risk"}"#, now).is_some());
+        // 文案形态
+        assert!(classify(403, "code 11140: request rejected", now).is_some());
+        // ⚠️ 误报防线：hex id / UUID 里的子串不算
+        assert!(!is_risk_blocked(
+            "HTTP 403：{\"code\":\"-1\"}（01a16cf711140abc…/71e874b5-…）"
+        ));
+        assert!(!is_risk_blocked("id=111401 trace=511140f2"));
+        assert!(!is_risk_blocked(""));
+    }
+
+    /// `wb_code_present` 的边界：带 code 上下文才算，裸数字串不算。
+    #[test]
+    fn wb_code_present_requires_code_context() {
+        assert!(wb_code_present(r#""code":"11140""#, "11140"));
+        assert!(wb_code_present("code:11141", "11141"));
+        assert!(wb_code_present("code 11140", "11140"));
+        assert!(wb_code_present("CODE11140", "11140"));
+        // hex 片段前后都是字母数字 → 不算
+        assert!(!wb_code_present("abc11140def", "11140"));
+        assert!(!wb_code_present("x11140y", "11140"));
+        // 更长数字 111401 → 不算
+        assert!(!wb_code_present("value 111401", "11140"));
+        // 码结尾在串尾或标点前 → 算
+        assert!(wb_code_present("...code 11140", "11140"));
+        assert!(wb_code_present("code 11140,", "11140"));
+    }
+
+    /// 池级熔断纯逻辑：60 秒窗口 2 个不同账号触发、同账号重复只算 1 个、
+    /// 熔断中不延长、到期后重新计。
+    #[test]
+    fn wb_breaker_trips_on_two_accounts_in_window() {
+        let mut hits = BTreeMap::new();
+        let mut until = BTreeMap::new();
+        let t0 = now_ms();
+        // 第 1 个号：不触发
+        assert!(!wb_breaker_record(&mut hits, &mut until, "wb:acc-a", t0));
+        // 同一账号窗口内重复：仍只算 1 个号，不触发
+        assert!(!wb_breaker_record(&mut hits, &mut until, "wb:acc-a", t0 + 30_000));
+        // 第 2 个不同账号：触发
+        assert!(wb_breaker_record(&mut hits, &mut until, "wb:acc-b", t0 + 40_000));
+        // 熔断中：不计数、不延长
+        assert!(!wb_breaker_record(&mut hits, &mut until, "wb:acc-c", t0 + 60_000));
+        assert!(!until.contains_key("acc-c"));
+        // 到期后：窗口已清空，重新计（熔断在 t0+40s 触发，到期 = 触发时刻 + 120s）
+        let t1 = t0 + 40_000 + WB_BREAKER_HOLD_MS + 1_000;
+        assert!(!wb_breaker_record(&mut hits, &mut until, "wb:acc-d", t1));
+        assert!(wb_breaker_record(&mut hits, &mut until, "wb:acc-e", t1 + 1_000));
+        // 60 秒外的旧命中过期：隔 61 秒的第二不触发
+        let mut hits2 = BTreeMap::new();
+        let mut until2 = BTreeMap::new();
+        assert!(!wb_breaker_record(&mut hits2, &mut until2, "wb:acc-x", t0));
+        assert!(!wb_breaker_record(&mut hits2, &mut until2, "wb:acc-y", t0 + 61_000));
+    }
+
+    /// 确定性吊销判据：12153 带边界匹配（hex 子串不算）、两种文案、
+    /// www-authenticate 注记信号都算；普通 401/11128 不算。
+    #[test]
+    fn deterministic_revocation_matches_codes_with_boundary() {
+        assert!(is_deterministic_session_revocation(
+            r#"{"code":12153,"message":"refresh token revoked"}"#
+        ));
+        assert!(is_deterministic_session_revocation(
+            "[www-authenticate: Session has been revoked] 401 Authorization Required"
+        ));
+        assert!(is_deterministic_session_revocation(
+            "上游 HTTP 401：Offline user session not found"
+        ));
+        // hex 片段里的 12153 子串不算
+        assert!(!is_deterministic_session_revocation("trace 512153f4"));
+        assert!(!is_deterministic_session_revocation("id=1215310"));
+        // 普通失败不算
+        assert!(!is_deterministic_session_revocation("HTTP 401: unauthorized"));
+        assert!(!is_deterministic_session_revocation(
+            r#"{"code":"11128","msg":"Illegal API invocation"}"#
+        ));
+        assert!(!is_deterministic_session_revocation(""));
     }
 
     /// 「上下文超长」必须能被认出来：它决定要不要换号、要不要冷却账号。

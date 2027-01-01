@@ -184,6 +184,7 @@ const COOLDOWN_CAUSE: Record<string, string> = {
   transient: "上游抖动，等它自己恢复",
   balance_exhausted: "额度用完，等重置",
   rate_limited: "触发频率限制，稍后自动恢复",
+  risk_blocked: "上游风控拒绝，冷却中（已停止换号保护其它账号）",
 };
 
 const PRODUCTS: Record<string, string> = { trae: "Trae", workbuddy: "WorkBuddy", qoder: "Qoder" };

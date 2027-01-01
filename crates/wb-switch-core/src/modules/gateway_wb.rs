@@ -43,6 +43,7 @@
 //! 该方案连续失败 3 次 ⇒ 自动作废重新探测（上游判据变了也能自己恢复）。
 
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
 use crate::modules::config::{now_ms, store_dir};
@@ -169,24 +170,48 @@ fn headers_with_device_token(
         ("x-agent-type".into(), "main".into()),
         ("x-ide-name".into(), "WorkBuddy".into()),
         ("x-ide-type".into(), "WorkBuddy".into()),
-        ("x-ide-version".into(), app_ver),
+        ("x-ide-version".into(), app_ver.clone()),
         ("x-domain".into(), "www.workbuddy.cn".into()),
         ("x-product".into(), "SaaS".into()),
+        // —— 2027-01-01 借鉴 dsh-xdpool 实测的 5.13.2 CN 聊天头契约 ——
+        // （contract 源：Ianzhyh/workbuddy-to-dsh v1.31.3 `buildChatHeaders`；
+        //   xdpool 12-31「align CN 5.13.2 chat headers」提交实测边界：429 = 放行、
+        //   400/11128 = 拦截。）官方聊天还带：X-Client-*（桌面身份三件套）、
+        //   OpenAI Node SDK 7.39.0 的 X-Stainless-*（Electron 37.10.3 内置 Node
+        //   v22.21.1）、X-Feature-Module。缺项越多越像「非官方渠道」。
+        ("x-client-version".into(), app_ver.clone()),
+        ("x-client-platform".into(), client_platform().into()),
+        ("x-client-product".into(), "WorkBuddy".into()),
+        ("x-feature-module".into(), String::new()),
+        ("x-stainless-retry-count".into(), "0".into()),
+        ("x-stainless-timeout".into(), "1200".into()),
+        ("x-stainless-lang".into(), "js".into()),
+        ("x-stainless-package-version".into(), "7.39.0".into()),
+        ("x-stainless-os".into(), stainless_os().into()),
+        ("x-stainless-arch".into(), stainless_arch().into()),
+        ("x-stainless-runtime".into(), "node".into()),
+        ("x-stainless-runtime-version".into(), "v22.21.1".into()),
     ];
     if let Some(tok) = device_token.map(str::trim).filter(|t| !t.is_empty()) {
         h.push(("x-device-token".into(), tok.to_string()));
     }
     if !uid.trim().is_empty() {
         h.push(("x-user-id".into(), uid.trim().to_string()));
+        // X-Auth-Method/X-Userinfo：官方对 bearer 登录态成对发送（base64(JSON)）。
+        h.push(("x-auth-method".into(), "bearer".into()));
+        h.push(("x-userinfo".into(), chat_userinfo_header(uid.trim())));
     }
-    // 会话头：X-Conversation-ID 用 UUIDv4（每轮重新生成），消息/请求/追踪 id 保持官方
-    // 关系：X-Request-ID = X-Conversation-Message-ID（32 hex），
-    // X-Root-Request-ID = X-Conversation-Request-ID，X-B3-SpanId = 消息 id 前 16 位。
+    // 会话头：X-Conversation-ID 由调用方按会话固定（见 `stable_conversation_id`），
+    // 消息/请求/追踪 id 保持官方关系：X-Request-ID = X-Conversation-Message-ID（32 hex）、
+    // X-Root-Request-ID = X-Conversation-Request-ID；trace 三元组同源 ——
+    // traceId 32hex，span = 前 16 位，parent = 后 16 位（xdpool 实测官方形状）。
     let conv = uuid::Uuid::new_v4().to_string();
     let msg_id = uuid::Uuid::new_v4().simple().to_string();
     let req_id = uuid::Uuid::new_v4().simple().to_string();
     let trace = uuid::Uuid::new_v4().simple().to_string();
-    let span = msg_id[..16].to_string();
+    let span = &trace[..16];
+    let parent = &trace[16..];
+    let baggage = chat_baggage(&conv, &req_id, now_ms());
     h.extend([
         ("x-conversation-id".into(), conv),
         ("x-conversation-message-id".into(), msg_id.clone()),
@@ -194,11 +219,134 @@ fn headers_with_device_token(
         ("x-request-id".into(), msg_id),
         ("x-root-request-id".into(), req_id),
         ("x-trace-id".into(), trace.clone()),
-        ("x-b3-traceid".into(), trace),
-        ("x-b3-spanid".into(), span),
+        ("traceparent".into(), format!("00-{trace}-{span}-01")),
+        ("b3".into(), format!("{trace}-{span}-1-{parent}")),
+        ("x-b3-traceid".into(), trace.clone()),
+        ("x-b3-parentspanid".into(), parent.to_string()),
+        ("x-b3-spanid".into(), span.to_string()),
         ("x-b3-sampled".into(), "1".into()),
+        ("baggage".into(), baggage),
     ]);
     h
+}
+
+/// 官方 `X-Userinfo`：`base64(JSON{uin, token_source})`（无 uid 时不发）。
+fn chat_userinfo_header(uid: &str) -> String {
+    use base64::Engine as _;
+    let payload = json!({ "uin": uid, "token_source": "bearer" });
+    base64::engine::general_purpose::STANDARD.encode(payload.to_string())
+}
+
+/// 官方 `main/client-identity.js` 的平台拼写（不是 Node 的 `win32`）。
+fn client_platform() -> &'static str {
+    match std::env::consts::OS {
+        "windows" => "windows",
+        "macos" => "macos",
+        "linux" => "linux",
+        _ => "unknown",
+    }
+}
+
+/// OpenAI Node SDK `X-Stainless-OS` 的取值。
+fn stainless_os() -> &'static str {
+    match std::env::consts::OS {
+        "windows" => "Windows",
+        "macos" => "MacOS",
+        "linux" => "Linux",
+        _ => "Other",
+    }
+}
+
+/// OpenAI Node SDK `X-Stainless-Arch` 的取值。
+fn stainless_arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        "x86" => "ia32",
+        other => other,
+    }
+}
+
+/// W3C `baggage`，对齐官方 5.13.2 内置 CLI 聊天形状（xdpool `chatBaggage`）。
+/// 超过 8192 字节时发空串（官方行为）。值段做 `encodeURIComponent` 等价转义。
+fn chat_baggage(conv: &str, req_id: &str, send_ms: i64) -> String {
+    let value = format!(
+        "buddyId=,buddyName=,workbuddy.prompt_request_id={},workbuddy.client_send_time={},codebuddy.session_id={},workbuddy.client_platform=pc,codebuddy.conversation_request_id={},x-agent-intent=craft",
+        encode_uri_component(req_id),
+        encode_uri_component(&send_ms.to_string()),
+        encode_uri_component(conv),
+        encode_uri_component(req_id),
+    );
+    if value.len() <= 8192 {
+        value
+    } else {
+        String::new()
+    }
+}
+
+/// `encodeURIComponent` 等价的最小实现：保留 RFC 3986 unreserved 字符，其余按 UTF-8 百分号转义。
+fn encode_uri_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'*' | b'!' | b'\'' | b'(' | b')' => {
+                out.push(b as char);
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// 会话级稳定的 `X-Conversation-ID`（UUIDv4 形状的确定性派生）。
+///
+/// 官方客户端**整段对话共用一个** X-Conversation-ID，每条消息只换
+/// message/request/trace id；网关此前每请求随机生成会话 id 等于
+/// 「每条消息都是一个全新会话」—— 多个账号高频出现「一次性会话」本身就是
+/// 聚合风控特征（dsh-xdpool 实测口径：X-Conversation-ID 按会话保持稳定）。
+///
+/// 按 `(uid, 模型, 首条 user 消息指纹)` 确定性派生：同一段对话跨请求、
+/// 跨网关重启拿到同一个 id；不同对话 / 不同账号互不串。无状态、无缓存表。
+pub fn stable_conversation_id(uid: &str, model: &str, req: &Value) -> String {
+    let first = first_user_fingerprint(req);
+    uuid_from_seed(&format!("wb-conv|{uid}|{model}|{first}"))
+}
+
+/// 首条 user 消息的指纹（sha256 hex）。对话的「开场白」是会话身份最稳的锚点：
+/// 同一对话的多轮请求首条消息不变，开场白一变就是新对话。
+fn first_user_fingerprint(req: &Value) -> String {
+    let mut hasher = Sha256::new();
+    if let Some(msgs) = req.get("messages").and_then(Value::as_array) {
+        let pick = msgs
+            .iter()
+            .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+            .or_else(|| msgs.first());
+        if let Some(m) = pick {
+            hasher.update(m.get("role").and_then(Value::as_str).unwrap_or("").as_bytes());
+            match m.get("content") {
+                Some(Value::String(s)) => hasher.update(s.as_bytes()),
+                Some(Value::Array(parts)) => {
+                    for p in parts {
+                        hasher.update(p.to_string().as_bytes());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+/// sha256 种子 → UUIDv4 形状字符串（版本位 4、变体位 10xx），确定性且不像非随机 id。
+fn uuid_from_seed(seed: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(seed.as_bytes());
+    let d = h.finalize();
+    let mut b = [0u8; 16];
+    b.copy_from_slice(&d[..16]);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    uuid::Uuid::from_bytes(b).to_string()
 }
 
 /// 请求体适配的实测结果（日志/报错里要用「动了几处」，不写空话）。
@@ -774,6 +922,8 @@ mod tests {
 
     /// 2026-12-24（参考 #345）：对齐 WorkBuddy 5.13.2 官方客户端 chat 请求头。
     /// 旧头族会被上游「先 200 后 401」并吊销账号会话，所以所有档位统一发官方头。
+    /// 2027-01-01 起头集合对齐 dsh-xdpool 实测的 5.13.2 CN 聊天契约（X-Client-*、
+    /// X-Stainless-*、X-Auth-Method/X-Userinfo、traceparent/b3/baggage）。
     #[test]
     fn official_headers_match_workbuddy_5132_shape() {
         let h = headers(Variant::SystemAsUser, "tok", "uid-1");
@@ -785,29 +935,73 @@ mod tests {
             "x-user-id", "x-conversation-id", "x-conversation-message-id",
             "x-conversation-request-id", "x-request-id", "x-root-request-id",
             "x-trace-id", "x-b3-traceid", "x-b3-spanid", "x-b3-sampled",
+            "x-client-version", "x-client-platform", "x-client-product",
+            "x-stainless-retry-count", "x-stainless-timeout", "x-stainless-lang",
+            "x-stainless-package-version", "x-stainless-os", "x-stainless-arch",
+            "x-stainless-runtime", "x-stainless-runtime-version",
+            "x-auth-method", "x-userinfo", "traceparent", "b3",
+            "x-b3-parentspanid", "baggage",
         ] {
-            assert!(get(k).is_some_and(|v| !v.is_empty()), "缺头 {k}");
+            assert!(get(k).is_some(), "缺头 {k}");
         }
-        assert_eq!(h.len(), 24, "官方 5.13.2 聊天请求头共 24 个（含 uid）: {:?}", h.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>());
+        // x-feature-module 官方发空串，单独断言存在即可。
+        assert!(get("x-feature-module").is_some());
+        assert_eq!(h.len(), 42, "官方头共 42 个（含 uid 与设备令牌缺省形态）: {:?}", h.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>());
         assert_eq!(get("user-agent").unwrap(), CLIENT_UA);
         assert_eq!(get("x-domain").unwrap(), "www.workbuddy.cn");
         assert_eq!(get("x-ide-version").unwrap(), CLIENT_VERSION);
+        assert_eq!(get("x-client-version").unwrap(), CLIENT_VERSION);
+        assert_eq!(get("x-client-product").unwrap(), "WorkBuddy");
+        assert_eq!(get("x-stainless-lang").unwrap(), "js");
+        assert_eq!(get("x-stainless-package-version").unwrap(), "7.39.0");
+        assert_eq!(get("x-stainless-runtime").unwrap(), "node");
+        assert_eq!(get("x-stainless-runtime-version").unwrap(), "v22.21.1");
+        assert_eq!(get("x-stainless-retry-count").unwrap(), "0");
+        assert_eq!(get("x-auth-method").unwrap(), "bearer");
+        // X-Userinfo = base64(JSON{uin, token_source})
+        use base64::Engine as _;
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(get("x-userinfo").unwrap().as_bytes())
+            .unwrap();
+        let info: Value = serde_json::from_slice(&decoded).unwrap();
+        assert_eq!(info["uin"], "uid-1");
+        assert_eq!(info["token_source"], "bearer");
+        // 追踪三元组同源：traceId 32hex，span = 前 16，parent = 后 16。
+        let trace = get("x-trace-id").unwrap();
+        assert_eq!(trace.len(), 32);
+        assert_eq!(get("x-b3-spanid").unwrap(), &trace[..16]);
+        assert_eq!(get("x-b3-parentspanid").unwrap(), &trace[16..]);
+        assert_eq!(get("traceparent").unwrap(), format!("00-{trace}-{}-01", &trace[..16]));
+        assert_eq!(
+            get("b3").unwrap(),
+            format!("{}-{}-1-{}", trace, &trace[..16], &trace[16..])
+        );
         assert_eq!(get("x-request-id"), get("x-conversation-message-id"));
         assert_eq!(get("x-root-request-id"), get("x-conversation-request-id"));
-        assert_eq!(get("x-b3-spanid").unwrap(), get("x-conversation-message-id").unwrap()[..16].to_string());
+        // baggage 对齐官方形状（session/conversation_request_id 与会话头一致）。
+        let baggage = get("baggage").unwrap();
+        assert!(baggage.contains("workbuddy.client_platform=pc"));
+        assert!(baggage.contains("x-agent-intent=craft"));
+        assert!(baggage.contains(&format!(
+            "codebuddy.session_id={}",
+            get("x-conversation-id").unwrap()
+        )));
+        // 不应发送旧 web 头 / 企业头 / 计费头（traceparent/b3/x-b3-parentspanid 现已
+        // 纳入官方契约，见上方存在性断言）。
         for k in [
             "origin", "referer", "accept-language", "x-codebuddy-request",
-            "x-requested-with", "x-private-data", "x-enterprise-id",
+            "x-requested-with", "x-enterprise-id", "x-tenant-id",
             "x-no-enterprise-id", "x-no-department-info", "acp-connection-id",
-            "traceparent", "b3", "x-b3-parentspanid",
         ] {
             assert!(get(k).is_none(), "不应发送旧头 {k}");
         }
         let no_uid = headers(Variant::Legacy, "tok", "");
         assert!(no_uid.iter().all(|(n, _)| n != "x-user-id" && n != "x-no-user-id"));
+        assert!(no_uid.iter().all(|(n, _)| n != "x-auth-method" && n != "x-userinfo"), "无 uid 不得发 X-Auth-Method/X-Userinfo");
+        assert_eq!(no_uid.len(), 39, "无 uid：42 - x-user-id - x-auth-method - x-userinfo");
         assert!(no_uid.iter().any(|(n, _)| n == "x-ide-type"), "Legacy 档也发官方头，避免回落旧头触发 401");
 
-        // x-device-token：取到才附带（且不能重复），取不到保持旧 24 头形态。
+        // x-device-token：取到才附带（且不能重复），取不到保持官方形态。
         let with_dev = headers_with_device_token(Variant::OfficialScrub, "tok", "uid-1", Some("v3:abc"));
         assert_eq!(
             with_dev.iter().filter(|(n, _)| n == "x-device-token").count(),
@@ -818,8 +1012,56 @@ mod tests {
             with_dev.iter().find(|(n, _)| n == "x-device-token").map(|(_, v)| v.as_str()),
             Some("v3:abc")
         );
-        assert_eq!(with_dev.len(), 25, "官方头 + 设备令牌");
+        assert_eq!(with_dev.len(), 43, "官方头 + 设备令牌");
         let blank_dev = headers_with_device_token(Variant::OfficialScrub, "tok", "uid-1", Some("  "));
         assert!(blank_dev.iter().all(|(n, _)| n != "x-device-token"), "空白令牌不得写入");
+    }
+
+    /// 会话级稳定 `X-Conversation-ID`：同一段对话跨请求不变（官方客户端形状），
+    /// 换对话/换账号/换模型才变；形状必须是合法的 UUIDv4。
+    #[test]
+    fn stable_conversation_id_follows_conversation_identity() {
+        let conv_a = json!({"messages": [
+            {"role": "system", "content": "You are helpful."},
+            {"role": "user", "content": "帮我写个冒泡排序"},
+        ]});
+        // 同一段对话的第二轮（历史追加，首条 user 不变）→ 同一个会话 id
+        let conv_a_turn2 = json!({"messages": [
+            {"role": "system", "content": "You are helpful."},
+            {"role": "user", "content": "帮我写个冒泡排序"},
+            {"role": "assistant", "content": "好的，代码如下…"},
+            {"role": "user", "content": "改成快排"},
+        ]});
+        let id1 = stable_conversation_id("uid-1", "glm-5", &conv_a);
+        let id2 = stable_conversation_id("uid-1", "glm-5", &conv_a_turn2);
+        assert_eq!(id1, id2, "同一对话多轮必须拿到同一个会话 id");
+        assert!(uuid::Uuid::parse_str(&id1).is_ok(), "必须是合法 UUID");
+        let parsed = uuid::Uuid::parse_str(&id1).unwrap();
+        assert_eq!(parsed.get_version_num(), 4, "必须保持 UUIDv4 形状");
+
+        // 开场白变了 → 新会话
+        let conv_b = json!({"messages": [
+            {"role": "system", "content": "You are helpful."},
+            {"role": "user", "content": "翻译这句话"},
+        ]});
+        assert_ne!(
+            id1,
+            stable_conversation_id("uid-1", "glm-5", &conv_b),
+            "不同对话不得共用会话 id"
+        );
+        // 换账号 / 换模型 → 不同会话
+        assert_ne!(id1, stable_conversation_id("uid-2", "glm-5", &conv_a));
+        assert_ne!(id1, stable_conversation_id("uid-1", "kimi-k2", &conv_a));
+
+        // content 是数组（多模态 parts）也要稳定
+        let conv_c = json!({"messages": [
+            {"role": "user", "content": [{"type": "text", "text": "看这张图"}, {"type": "image_url"}]},
+        ]});
+        let c1 = stable_conversation_id("uid-1", "glm-5", &conv_c);
+        assert_eq!(c1, stable_conversation_id("uid-1", "glm-5", &conv_c));
+        assert_ne!(c1, id1);
+        // 空 messages 也要能给出确定值（不 panic）
+        let empty = stable_conversation_id("uid-1", "glm-5", &json!({}));
+        assert_eq!(empty, stable_conversation_id("uid-1", "glm-5", &json!({})));
     }
 }

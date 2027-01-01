@@ -634,31 +634,42 @@ async fn refresh_account_token(mut account: Value) -> (Value, Option<String>) {
         //
         // WorkBuddy 吊销 refresh token 的业务码是 **12153**（`refresh token revoked`），
         // HTTP 状态码仍是 200/401 都可能出现 —— 不能只认 code==401/403。
-        let lower = msg.to_lowercase();
-        let revoked = code == 12153
-            || code == 401
-            || code == 403
-            || lower.contains("revoked")
-            || lower.contains("invalid_grant")
-            || lower.contains("refresh token failed");
-        if revoked {
-            let label = if code == 401 || code == 403 {
-                format!("HTTP {code}")
-            } else {
-                format!("code={code}")
-            };
-            return (
-                account,
-                Some(format!(
-                    "登录已失效（{label}），refresh token 已被服务端作废/吊销。请先退出其他持有该账号的客户端/工具（多端争用一次性 refresh token 或模型请求缺少设备令牌都会触发整族吊销），再重新登录一次 —— 不是网络或代理问题。上游原文：{}",
-                    msg.chars().take(160).collect::<String>()
-                )),
-            );
+        //
+        // ⚠️ 但**裸 401/403**（body 是边缘网关 HTML / 空体、没有任何吊销措辞）不是吊销：
+        // dsh-xdpool 口径 —— 同账号其它请求仍可能 200（边缘执行不一致），凭一条边缘 401
+        // 把号判死、写 6 小时吊销退避，会把健康号白关半天。只做短防抖。
+        match classify_refresh_rejection(code, &msg) {
+            RefreshRejection::BareHttpAuth => {
+                return (
+                    account,
+                    Some(format!(
+                        "疑似边缘网关裸 {code}（响应体未带任何吊销措辞，同账号其它请求可能仍正常）：\
+                         不判凭据死亡，短暂防抖后可重试。上游原文：{}",
+                        msg.chars().take(160).collect::<String>()
+                    )),
+                );
+            }
+            RefreshRejection::Revoked => {
+                let label = if code == 401 || code == 403 {
+                    format!("HTTP {code}")
+                } else {
+                    format!("code={code}")
+                };
+                return (
+                    account,
+                    Some(format!(
+                        "登录已失效（{label}），refresh token 已被服务端作废/吊销。请先退出其他持有该账号的客户端/工具（多端争用一次性 refresh token 或模型请求缺少设备令牌都会触发整族吊销），再重新登录一次 —— 不是网络或代理问题。上游原文：{}",
+                        msg.chars().take(160).collect::<String>()
+                    )),
+                );
+            }
+            RefreshRejection::Business => {
+                return (
+                    account,
+                    Some(format!("服务端拒绝（POST {url} → code={code}）：{msg}")),
+                );
+            }
         }
-        return (
-            account,
-            Some(format!("服务端拒绝（POST {url} → code={code}）：{msg}")),
-        );
     }
     let data = resp.get("data").cloned().unwrap_or_else(|| json!({}));
     let Some(new_at) = data
@@ -678,6 +689,7 @@ async fn refresh_account_token(mut account: Value) -> (Value, Option<String>) {
             account,
             Some(format!(
                 "服务端回了成功码（code={code}）但响应里没有新的 accessToken。\
+                 请求已发出、结果不确定（服务端可能已轮换令牌，重复提交会判令牌复用）。\
                  响应外层字段：[{}]；data 字段：[{}]。",
                 fields(&resp),
                 fields(&data)
@@ -929,12 +941,59 @@ pub fn account_token_info(account_id: &str) -> Result<Value, String> {
 /// 令牌复用判定。退避期内不再发刷新请求；令牌换掉（重新登录 / 回捕新代）后自然放行。
 const REVOCATION_BACKOFF_MS: i64 = 6 * 3600 * 1000;
 
+/// 裸 HTTP 401/403（无吊销措辞）的短防抖：10 分钟。
+const BARE_HTTP_HOLD_MS: i64 = 10 * 60 * 1000;
+
 /// 传输失败的退避时长：5 分钟。
 ///
 /// 请求可能已到服务端并完成轮换、只是响应丢了（超时 / 断连）。此时账号库还留着旧 RT，
 /// 立刻拿它重试就会被判「令牌复用」；短退避让后续自动查询不马上去撞，等用户手动重试前
 /// 也有一道提示。
 const TRANSPORT_BACKOFF_MS: i64 = 5 * 60 * 1000;
+
+/// 「确定没发出去」的传输失败（纯建连失败：DNS / 连接被拒 / 代理死）防抖：60 秒。
+///
+/// 请求根本没离开本机 ⇒ refresh token 绝不可能被服务端消费，无需 5 分钟防重放；
+/// 只留 60 秒防抖，避免自动流程对死网络连续撞门（对齐 xdpool 刷新三分类的 NotSent 档）。
+const TRANSPORT_NOTSENT_HOLD_MS: i64 = 60 * 1000;
+
+/// 刷新端点拒绝的归类（纯函数；对齐 xdpool 刷新三分类的 business 细分）。
+enum RefreshRejection {
+    /// 明确吊销措辞（12153 / revoked / invalid_grant / refresh token failed）。
+    Revoked,
+    /// HTTP 401/403 但 body **没有任何吊销措辞**（边缘网关 HTML / 空体）——
+    /// 不判凭据死亡，只做短防抖。
+    BareHttpAuth,
+    /// 其它业务拒绝。
+    Business,
+}
+
+fn classify_refresh_rejection(code: i64, msg: &str) -> RefreshRejection {
+    let lower = msg.to_ascii_lowercase();
+    let explicit_revoked = code == 12153
+        || lower.contains("revoked")
+        || lower.contains("invalid_grant")
+        || lower.contains("refresh token failed");
+    if explicit_revoked {
+        RefreshRejection::Revoked
+    } else if code == 401 || code == 403 {
+        RefreshRejection::BareHttpAuth
+    } else {
+        RefreshRejection::Business
+    }
+}
+
+/// 传输失败细分（纯函数）：超时/断连/残缺 = **结果不确定**（请求可能已到服务端并轮换，
+/// ⇒ 全额 RT 防重放退避）；纯建连失败（DNS / 连接被拒 / 代理死）= 没发出去 ⇒ RT 安全。
+///
+/// 信封 `{"code":-1,"message":<reqwest 错误原文>}` 保留了错误文本，按文本嗅探。
+fn transport_outcome_uncertain(err_text: &str) -> bool {
+    let m = err_text.to_ascii_lowercase();
+    ["timed out", "timeout", "connection closed", "connection reset", "broken pipe",
+     "incomplete", "unexpected eof", "end of file"]
+        .iter()
+        .any(|k| m.contains(k))
+}
 
 /// 退避台账文件名（`store_dir()` 下）。只存令牌指纹与截止时刻，不存令牌原文。
 const BACKOFF_STORE_FILE: &str = "workbuddy-refresh-backoff.json";
@@ -1041,6 +1100,10 @@ fn refresh_backoff_message(until: i64, kind: &str) -> String {
         "transport" => {
             "上次刷新请求可能已到服务端但响应丢失，为避免拿旧令牌重试被判复用，暂停刷新"
         }
+        "transport_not_sent" => {
+            "上次刷新没发出去（建连失败，refresh token 未被消费），短暂防抖暂停刷新"
+        }
+        "bare_http" => "上次刷新被边缘网关裸 401 拒绝（未判吊销），短暂防抖暂停刷新",
         "persist_lost" => "上次刷新已成功但新凭据未能写回账号库，旧令牌不能再用，暂停刷新",
         _ => "凭据已被服务端吊销，暂停刷新",
     };
@@ -1071,6 +1134,13 @@ fn is_revoked_refresh_failure(why: &str) -> bool {
 /// 传输层失败（请求没能完成交互）：服务端可能已轮换，需要短退避。
 fn is_transport_refresh_failure(why: &str) -> bool {
     why.contains("请求没能与服务端完成交互")
+        // 成功码却缺 token：请求已发出、结果不确定（服务端可能已轮换）⇒ 同走防重放退避。
+        || why.contains("结果不确定")
+}
+
+/// 裸 HTTP 401/403（无吊销措辞）：不判吊销、不写吊销退避，只短防抖。
+fn is_bare_http_auth_refresh_failure(why: &str) -> bool {
+    why.contains("边缘网关裸 4")
 }
 
 /// 刷新前回捕本机 WorkBuddy 登录态里**同 uid 且更新一代**的凭据。
@@ -1276,10 +1346,28 @@ async fn refresh_account_locked_seen(
         mark_refresh_backoff(&latest, &rt_before, now_ms(), "revoked", REVOCATION_BACKOFF_MS);
     } else if why
         .as_deref()
+        .map(is_bare_http_auth_refresh_failure)
+        .unwrap_or(false)
+    {
+        // 裸 401/403（HTML/空体、无吊销措辞）：不判吊销，只短防抖（xdpool 口径）。
+        mark_refresh_backoff(&latest, &rt_before, now_ms(), "bare_http", BARE_HTTP_HOLD_MS);
+    } else if why
+        .as_deref()
         .map(is_transport_refresh_failure)
         .unwrap_or(false)
     {
-        mark_refresh_backoff(&latest, &rt_before, now_ms(), "transport", TRANSPORT_BACKOFF_MS);
+        // 细分：超时/断连/残缺 = 结果不确定（5 分钟 RT 防重放）；
+        // 纯建连失败 = RT 未被消费（60 秒防抖即可）。
+        let uncertain = why
+            .as_deref()
+            .map(transport_outcome_uncertain)
+            .unwrap_or(true);
+        let (kind, hold) = if uncertain {
+            ("transport", TRANSPORT_BACKOFF_MS)
+        } else {
+            ("transport_not_sent", TRANSPORT_NOTSENT_HOLD_MS)
+        };
+        mark_refresh_backoff(&latest, &rt_before, now_ms(), kind, hold);
     }
     Ok((refreshed, why))
 }
@@ -2360,6 +2448,80 @@ mod tests {
         assert!(refresh_backoff_message(until, "transport").contains("响应丢失"));
         assert!(refresh_backoff_message(until, "revoked").contains("吊销"));
         assert!(refresh_backoff_message(until, "persist_lost").contains("写回账号库"));
+        assert!(refresh_backoff_message(until, "transport_not_sent").contains("没发出去"));
+        assert!(refresh_backoff_message(until, "bare_http").contains("裸 401"));
+    }
+
+    /// 刷新拒绝三分类（对齐 xdpool business 细分）：明确吊销措辞 → Revoked；
+    /// HTTP 401/403 无吊销措辞 → BareHttpAuth（不判死）；其余 → Business。
+    #[test]
+    fn refresh_rejection_classifies_bare_http_auth_separately() {
+        use RefreshRejection::*;
+        // 明确吊销
+        assert!(matches!(
+            classify_refresh_rejection(12153, "refresh token revoked"),
+            Revoked
+        ));
+        assert!(matches!(
+            classify_refresh_rejection(200, "invalid_grant: token already used"),
+            Revoked
+        ));
+        // 裸 HTTP 鉴权失败（边缘网关 HTML / 空体，无任何吊销措辞）
+        assert!(matches!(
+            classify_refresh_rejection(401, "<html>401 Authorization Required</html>"),
+            BareHttpAuth
+        ));
+        assert!(matches!(classify_refresh_rejection(403, ""), BareHttpAuth));
+        // 401 + 吊销措辞 → 仍是吊销
+        assert!(matches!(
+            classify_refresh_rejection(401, "refresh token failed: revoked"),
+            Revoked
+        ));
+        // 其它业务拒绝
+        assert!(matches!(
+            classify_refresh_rejection(400, "bad request"),
+            Business
+        ));
+    }
+
+    /// 传输失败细分：超时/断连/残缺 = 结果不确定（RT 防重放）；
+    /// 纯建连失败 = RT 未被消费（短防抖）。
+    #[test]
+    fn transport_outcome_split_uncertain_vs_not_sent() {
+        // 结果不确定
+        for t in [
+            "error sending request: operation timed out",
+            "connection closed before message completed",
+            "connection reset by peer",
+            "http parse error: incomplete message",
+        ] {
+            assert!(transport_outcome_uncertain(t), "应判不确定：{t}");
+        }
+        // 没发出去
+        for t in [
+            "error sending request for url (https://x): dns error",
+            "proxy client creation failed",
+            "连接被拒绝 (os error 111)",
+        ] {
+            assert!(!transport_outcome_uncertain(t), "应判没发出去：{t}");
+        }
+        // 失败原因 → 退避档位联动：不确定走 transport/5min，没发出去走 transport_not_sent
+        let uncertain_why = "请求没能与服务端完成交互（https://x）：{\"code\":-1,\"message\":\"operation timed out\"}";
+        assert!(is_transport_refresh_failure(uncertain_why));
+        assert!(transport_outcome_uncertain(uncertain_why));
+        let notsent_why =
+            "请求没能与服务端完成交互（https://x）：{\"code\":-1,\"message\":\"dns error\"}";
+        assert!(is_transport_refresh_failure(notsent_why));
+        assert!(!transport_outcome_uncertain(notsent_why));
+        // 成功码缺 token（结果不确定标记）也走防重放退避
+        assert!(is_transport_refresh_failure(
+            "服务端回了成功码（code=200）但响应里没有新的 accessToken。请求已发出、结果不确定（服务端可能已轮换令牌，重复提交会判令牌复用）。"
+        ));
+        // 裸 401 不判吊销（文案刻意避开 revoked/登录已失效/12153 等判据词）
+        let bare_why = "疑似边缘网关裸 401（响应体未带任何吊销措辞，同账号其它请求可能仍正常）：不判凭据死亡，短暂防抖后可重试。上游原文：<html>401 Authorization Required</html>";
+        assert!(!is_revoked_refresh_failure(bare_why));
+        assert!(is_bare_http_auth_refresh_failure(bare_why));
+        assert!(!is_transport_refresh_failure(bare_why));
     }
 
     #[test]

@@ -177,6 +177,10 @@ pub fn effective_ua() -> String {
 }
 
 /// 本机客户端版本 `(appVersion, CLI 版本)`；解析不到回落默认常量。
+///
+/// 探测要走 `probe_exe`（枚举进程 + 读安装文件），而 UA / `x-ide-version` 是每请求
+/// 热路径 ⇒ 带 TTL 缓存（2027-01-01 审查 #32）。命中 60s；探测失败（回落常量）
+/// 只缓存 15s，客户端刚装好/刚升级能较快跟上。
 pub fn effective_client_versions() -> (String, String) {
     if cfg!(test) {
         return (
@@ -184,8 +188,49 @@ pub fn effective_client_versions() -> (String, String) {
             FALLBACK_CLI_VERSION.to_string(),
         );
     }
-    let app = client_app_version().unwrap_or_else(|| FALLBACK_PRODUCT_VERSION.to_string());
-    let cli = client_cli_version().unwrap_or_else(|| FALLBACK_CLI_VERSION.to_string());
+    let mut g = lock_recover(&VERSION_CACHE);
+    cached_versions(
+        &mut g,
+        Instant::now(),
+        Duration::from_secs(VERSION_CACHE_TTL_SECS),
+        Duration::from_secs(VERSION_FALLBACK_TTL_SECS),
+        || {
+            let app = client_app_version();
+            let cli = client_cli_version();
+            let ok = app.is_some() && cli.is_some();
+            (
+                app.unwrap_or_else(|| FALLBACK_PRODUCT_VERSION.to_string()),
+                cli.unwrap_or_else(|| FALLBACK_CLI_VERSION.to_string()),
+                ok,
+            )
+        },
+    )
+}
+
+/// 版本探测命中缓存时长。
+const VERSION_CACHE_TTL_SECS: u64 = 60;
+/// 探测失败（回落常量）时的短缓存时长。
+const VERSION_FALLBACK_TTL_SECS: u64 = 15;
+
+/// 版本缓存：(探测时刻, app 版本, CLI 版本, 是否探测成功)。
+static VERSION_CACHE: Mutex<Option<(Instant, String, String, bool)>> = Mutex::new(None);
+
+/// 带 TTL 的版本缓存（纯逻辑，便于单测）：命中到期前不重复探测。
+fn cached_versions(
+    slot: &mut Option<(Instant, String, String, bool)>,
+    now: Instant,
+    ttl_hit: Duration,
+    ttl_fallback: Duration,
+    fetch: impl FnOnce() -> (String, String, bool),
+) -> (String, String) {
+    if let Some((at, app, cli, ok)) = slot.as_ref() {
+        let ttl = if *ok { ttl_hit } else { ttl_fallback };
+        if now.saturating_duration_since(*at) < ttl {
+            return (app.clone(), cli.clone());
+        }
+    }
+    let (app, cli, ok) = fetch();
+    *slot = Some((now, app.clone(), cli.clone(), ok));
     (app, cli)
 }
 
@@ -817,5 +862,48 @@ mod tests {
             ("5.13.2".to_string(), "2.185.0".to_string())
         );
         assert_eq!(current_token(), None);
+    }
+
+    /// #32：版本探测命中 TTL 内不重复调用；失败回落只按短 TTL 缓存。
+    #[test]
+    fn version_cache_respects_ttl_and_fallback_window() {
+        let t0 = Instant::now();
+        let hit = Duration::from_secs(60);
+        let fallback = Duration::from_secs(15);
+        let mut slot = None;
+        let mut calls = 0usize;
+        let first = cached_versions(&mut slot, t0, hit, fallback, || {
+            calls += 1;
+            ("5.14.2".to_string(), "2.191.1".to_string(), true)
+        });
+        assert_eq!(first, ("5.14.2".to_string(), "2.191.1".to_string()));
+        assert_eq!(calls, 1);
+        // TTL 内命中缓存，不再探测
+        let again = cached_versions(&mut slot, t0 + Duration::from_secs(30), hit, fallback, || {
+            panic!("命中缓存却再次探测")
+        });
+        assert_eq!(again, ("5.14.2".to_string(), "2.191.1".to_string()));
+        // 过期后重新探测
+        let refreshed =
+            cached_versions(&mut slot, t0 + Duration::from_secs(61), hit, fallback, || {
+                ("5.15.0".to_string(), "2.200.0".to_string(), true)
+            });
+        assert_eq!(refreshed, ("5.15.0".to_string(), "2.200.0".to_string()));
+
+        // 探测失败（回落常量）：15s 内仍缓存，之后重试
+        let mut slot_fail = None;
+        let fallback_v = cached_versions(&mut slot_fail, t0, hit, fallback, || {
+            ("5.13.2".to_string(), "2.185.0".to_string(), false)
+        });
+        assert_eq!(fallback_v, ("5.13.2".to_string(), "2.185.0".to_string()));
+        let still = cached_versions(&mut slot_fail, t0 + Duration::from_secs(10), hit, fallback, || {
+            panic!("回落窗口内不应重复探测")
+        });
+        assert_eq!(still, ("5.13.2".to_string(), "2.185.0".to_string()));
+        let retried =
+            cached_versions(&mut slot_fail, t0 + Duration::from_secs(16), hit, fallback, || {
+                ("5.14.2".to_string(), "2.191.1".to_string(), true)
+            });
+        assert_eq!(retried, ("5.14.2".to_string(), "2.191.1".to_string()));
     }
 }
